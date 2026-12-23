@@ -52,6 +52,12 @@
       "enabled": false,
       "threshold_minutes": 15
     },
+    "review_auto_resume": {
+      "enabled": true,
+      "max_retries": 3,
+      "transient_backoff_minutes": [30, 60, 120],
+      "quota_backoff_minutes": [60, 120, 300]
+    },
     "code_merge_to_no_deploy_close": {
       "enabled": true,
       "allowed_mergers": ["zxq1002"]

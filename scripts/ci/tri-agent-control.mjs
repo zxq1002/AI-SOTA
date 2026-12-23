@@ -17,18 +17,24 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   AGENTS,
+  ARCHIVE_STATE_SCHEMA,
   CI_CONTEXT,
   DEFAULT_PATCH_CONFIRM_GRACE_MS,
   GATE_CONTEXT,
   GitHubApi,
   PHASES,
+  RETRYABLE_REVIEWER_ERRORS,
+  REVIEWER_ERROR_CATEGORIES,
   appendEventBestEffort,
   appendEventsStepSummaryBestEffort,
   artifactName,
   businessDate,
   classifyManagement,
+  classifyReviewerFailure,
   compareReviewEpochs,
+  computeReviewPauseState,
   extractJsonObject,
+  findLatestArchiveState,
   findValidDesignConvergeComment,
   formatReviewEpoch,
   hasDesignConvergeCandidate,
@@ -38,12 +44,15 @@ import {
   isExpectedPendingStatus,
   legalReviewers,
   normalizeAgent,
+  normalizeReviewEpoch,
   parseArgs,
   parsePipelineBranch,
   parseUpstreamDispatchMarkers,
   readJson,
+  renderArchiveStateMarker,
   renderManagedMarker,
   renderUpstreamDispatchMarker,
+  resolveReviewAutoResumeConfig,
   runGit,
   slugifyTitle,
   stripManagedMarker,
@@ -59,13 +68,16 @@ import {
   validateCiFixAntiCheat,
 } from './tri-agent-ci-gate.mjs';
 
-function resolveTriggerMeta(action, { isBot = false, lite = false, fullReview = false, ciRecheck = false, resumeHeadSha = '' } = {}) {
+function resolveTriggerMeta(action, { isBot = false, lite = false, fullReview = false, ciRecheck = false, resumeHeadSha = '', upstreamSource = '' } = {}) {
   if (isBot) {
     if (action === 'draft_design' || (action === 'implement_code' && lite)) {
       return { actor_type: 'bot', trigger_type: 'auto_issue', intervention_kind: null };
     }
     if (action === 'implement_code') {
       return { actor_type: 'bot', trigger_type: 'auto_design_handoff', intervention_kind: null };
+    }
+    if (action === 'review_pr' && upstreamSource === 'review-resume') {
+      return { actor_type: 'bot', trigger_type: 'auto_review_resume', intervention_kind: null };
     }
     if (action === 'review_pr' && ciRecheck) {
       return { actor_type: 'bot', trigger_type: 'auto_ci_fix', intervention_kind: null };
@@ -1122,6 +1134,7 @@ async function authorizeBotStandardCode({ api, config, issueNumber, planPath, de
 
 const UPSTREAM_FAIL_CONCLUSIONS = new Set(['cancelled', 'failure', 'timed_out', 'action_required', 'startup_failure']);
 const CI_FIX_PUBLISH_STEP_NAME = '校验反作弊红线、推送 CI 自修并刷新 CI';
+const REVIEW_RESUME_JOB_NAME = 'resume paused reviews';
 
 async function verifyUpstreamReviewDispatch({
   api,
@@ -1153,6 +1166,126 @@ async function verifyUpstreamReviewDispatch({
   if (marker.pr_number !== pr.number || marker.head_sha !== pr.head.sha) {
     throw new Error(`上游接力评论 #${commentId} 登记的 PR/head_sha 与当前 PR #${pr.number} 不一致`);
   }
+
+  const maintainers = allowedMaintainers(config);
+  const attempts = Number.isInteger(retryAttempts) && retryAttempts > 0 ? retryAttempts : 3;
+  const delayMs = Number.isFinite(retryDelayMs) && retryDelayMs >= 0 ? retryDelayMs : 2000;
+  let lastDelayReason = '上游发布步骤状态尚未完成传播';
+
+  if (marker.source === 'review-resume') {
+    const resumeConfig = resolveReviewAutoResumeConfig(config);
+    if (!resumeConfig.enabled) {
+      throw new Error('review_auto_resume 未启用，拒绝自动续跑派发');
+    }
+    if (ciRecheck) {
+      throw new Error('review-resume 上游接力禁止启用 ci_recheck');
+    }
+    const currentEpoch = classification.review_epoch ?? null;
+    if (marker.review_epoch !== currentEpoch) {
+      throw new Error(`review-resume 登记的 review_epoch（${marker.review_epoch ?? '无'}）与当前 PR 轮次（${currentEpoch ?? '无'}）不一致`);
+    }
+    if (marker.retry_count < 1 || marker.retry_count > resumeConfig.max_retries) {
+      throw new Error(`review-resume 重试序号 ${marker.retry_count} 超出上限 ${resumeConfig.max_retries}`);
+    }
+    const prComments = await api.listIssueComments(pr.number, { requireComplete: true });
+    const latestArchive = findLatestArchiveState(prComments);
+    if (!latestArchive.found || latestArchive.invalid || latestArchive.legacy || latestArchive.marker?.status !== 'paused') {
+      throw new Error(`PR #${pr.number} 最新归档状态不是合法 paused，拒绝自动续跑`);
+    }
+    const pauseMarker = latestArchive.marker;
+    if (pauseMarker.pr_number !== pr.number || pauseMarker.head_sha !== pr.head.sha || pauseMarker.review_epoch !== currentEpoch) {
+      throw new Error(`PR #${pr.number} 最新 paused 记录与当前提交或复审轮次不一致，拒绝自动续跑`);
+    }
+    if (pauseMarker.auto_retry_count !== marker.retry_count - 1) {
+      throw new Error(`PR #${pr.number} 自动续跑序号不匹配（当前暂停计数 ${pauseMarker.auto_retry_count}，派发序号 ${marker.retry_count}）`);
+    }
+    if (!pauseMarker.missing_reviewers.every((r) => RETRYABLE_REVIEWER_ERRORS.has(pauseMarker.reviewer_errors[r]))) {
+      throw new Error(`PR #${pr.number} 存在不可自动重试的缺失 Reviewer 错误分类，拒绝自动续跑`);
+    }
+    const allowedReviewers = legalReviewers(classification.builder);
+    if (!pauseMarker.missing_reviewers.length
+        || !pauseMarker.missing_reviewers.every((r) => allowedReviewers.includes(r))) {
+      throw new Error(`PR #${pr.number} 暂停记录的 missing_reviewers 与法定 Reviewer 不匹配，拒绝自动续跑`);
+    }
+    const commentMs = Date.parse(comment.created_at || '');
+    const pauseMs = Date.parse(latestArchive.comment?.created_at || '');
+    if (!Number.isFinite(commentMs) || !Number.isFinite(pauseMs) || commentMs < pauseMs) {
+      throw new Error(`自动续跑登记评论 #${commentId} 早于当前暂停归档记录，拒绝续跑`);
+    }
+
+    for (let i = 0; i < attempts; i++) {
+      const run = await (typeof api.getWorkflowRunFresh === 'function'
+        ? api.getWorkflowRunFresh(marker.upstream_run_id)
+        : api.getWorkflowRun(marker.upstream_run_id));
+      if (!run || Number(run.id) !== marker.upstream_run_id) {
+        throw new Error(`未找到上游运行 #${marker.upstream_run_id}`);
+      }
+      const runRepo = String(run.repository?.full_name || '').trim();
+      if (!runRepo || runRepo !== repo) {
+        throw new Error(`上游运行 #${marker.upstream_run_id} 缺少或不匹配所属仓库 ${repo}`);
+      }
+      if (run.path !== '.github/workflows/tri-agent-auto.yml'
+          || run.event !== 'schedule'
+          || run.head_branch !== 'main') {
+        throw new Error(`上游运行 #${marker.upstream_run_id} 不是 main 上的受信 tri-agent-auto schedule`);
+      }
+      if (!Number.isSafeInteger(run.run_attempt) || run.run_attempt <= 0) {
+        throw new Error(`上游运行 #${marker.upstream_run_id} 缺少有效的 run_attempt`);
+      }
+      if (run.run_attempt !== marker.upstream_run_attempt) {
+        throw new Error(`上游运行 #${marker.upstream_run_id} 尝试号已变更为 ${run.run_attempt}，拒绝旧 attempt #${marker.upstream_run_attempt} 的登记`);
+      }
+      const runActor = String(run.actor?.login || '').trim().toLowerCase();
+      const runTrig = String(run.triggering_actor?.login || '').trim().toLowerCase();
+      if (!runActor || !runTrig) {
+        throw new Error(`上游运行 #${marker.upstream_run_id} 缺少 actor 或 triggering_actor 身份字段`);
+      }
+      if (runActor === 'github-actions[bot]') {
+        if (runTrig !== 'github-actions[bot]' && !maintainers.has(runTrig)) {
+          throw new Error(`上游运行 #${marker.upstream_run_id} 重跑触发者未获授权：${run.triggering_actor.login}`);
+        }
+      } else if (!maintainers.has(runActor) || !maintainers.has(runTrig)) {
+        throw new Error(`上游运行 #${marker.upstream_run_id} 触发身份未获授权`);
+      }
+      if (UPSTREAM_FAIL_CONCLUSIONS.has(run.conclusion)) {
+        throw new Error(`上游运行 #${marker.upstream_run_id} 已以 ${run.conclusion} 结束`);
+      }
+      const runMs = Date.parse(run.created_at || '');
+      if (!Number.isFinite(runMs) || commentMs < runMs) {
+        throw new Error(`上游接力评论 #${commentId} 与运行 #${marker.upstream_run_id} 时间顺序不合法`);
+      }
+
+      const jobs = await api.listWorkflowRunAttemptJobs(marker.upstream_run_id, marker.upstream_run_attempt);
+      const targetJobs = jobs.filter((job) => job?.name === REVIEW_RESUME_JOB_NAME);
+      if (targetJobs.length > 1) throw new Error(`上游运行 #${marker.upstream_run_id} 存在重复 ${REVIEW_RESUME_JOB_NAME} Job`);
+      if (targetJobs.length === 0) {
+        lastDelayReason = `尚未查询到上游 ${REVIEW_RESUME_JOB_NAME} Job`;
+      } else {
+        const targetJob = targetJobs[0];
+        if (UPSTREAM_FAIL_CONCLUSIONS.has(targetJob.conclusion)) {
+          throw new Error(`上游 ${REVIEW_RESUME_JOB_NAME} 结论为 ${targetJob.conclusion}`);
+        }
+        if (targetJob.status === 'in_progress'
+            || (targetJob.status === 'completed' && targetJob.conclusion === 'success')) {
+          return {
+            source: 'review-resume',
+            retry_count: marker.retry_count,
+            review_epoch: currentEpoch,
+            allowed_reviewers: [...pauseMarker.missing_reviewers],
+          };
+        }
+        if (targetJob.status === 'completed') {
+          throw new Error(`上游 ${REVIEW_RESUME_JOB_NAME} 结论为 ${targetJob.conclusion}`);
+        }
+        lastDelayReason = `上游 ${REVIEW_RESUME_JOB_NAME} 当前状态为 ${targetJob.status || '未知'}`;
+      }
+      if (i + 1 < attempts && delayMs > 0) {
+        await sleep(delayMs);
+      }
+    }
+    throw new Error(`上游运行 #${marker.upstream_run_id}#${marker.upstream_run_attempt} 未通过自动续跑核验：${lastDelayReason}`);
+  }
+
   if (marker.source === 'ci-fix') {
     if (classification.phase !== 'code' || !ciRecheck) {
       throw new Error('ci-fix 上游接力必须对应代码阶段且启用 ci_recheck');
@@ -1166,11 +1299,6 @@ async function verifyUpstreamReviewDispatch({
       || commit?.commit?.author?.email !== 'tri-agent[bot]@users.noreply.github.com') {
     throw new Error(`PR #${pr.number} 当前提交 ${pr.head.sha.slice(0, 7)} 的作者不是 tri-agent[bot]`);
   }
-
-  const maintainers = allowedMaintainers(config);
-  const attempts = Number.isInteger(retryAttempts) && retryAttempts > 0 ? retryAttempts : 3;
-  const delayMs = Number.isFinite(retryDelayMs) && retryDelayMs >= 0 ? retryDelayMs : 2000;
-  let lastDelayReason = '上游发布步骤状态尚未完成传播';
 
   for (let i = 0; i < attempts; i++) {
     const run = await (typeof api.getWorkflowRunFresh === 'function'
@@ -1273,7 +1401,7 @@ async function verifyUpstreamReviewDispatch({
       }
     }
 
-    if (prepareReady && targetReady) return;
+    if (prepareReady && targetReady) return { source: marker.source, retry_count: 0, review_epoch: classification.review_epoch ?? null };
     if (!prepareJobs.length) lastDelayReason = `尚未查询到上游 prepare Job`;
     else if (!prepareReady) lastDelayReason = `上游 prepare 状态为 ${prepareJobs[0].status || '未知'}`;
     if (i + 1 < attempts && delayMs > 0) {
@@ -1511,6 +1639,7 @@ export async function prepare(args, options = {}) {
     const upstreamCommentId = String(rawUpstreamCommentId ?? '').trim();
     const ciRecheck = String(args['ci-recheck'] ?? '') === 'true';
     const fullReview = String(args['full-review'] ?? '') === 'true';
+    let upstreamMeta = null;
     if (!dispatchAuth.isBot) {
       if (upstreamCommentId) throw new Error('人工触发 review_pr 时禁止传入 upstream_comment_id');
       if (ciRecheck) throw new Error('人工触发 review_pr 时禁止启用 ci_recheck');
@@ -1519,7 +1648,7 @@ export async function prepare(args, options = {}) {
       if (!/^[1-9][0-9]*$/.test(upstreamCommentId)) {
         throw new Error('自动化机器人触发 review_pr 必须提供正整数 upstream_comment_id');
       }
-      await verifyUpstreamReviewDispatch({
+      upstreamMeta = await verifyUpstreamReviewDispatch({
         api,
         config,
         pr,
@@ -1688,8 +1817,9 @@ export async function prepare(args, options = {}) {
       toRun.push(...reviewers);
       console.log(`ℹ️ 全量复审（${reviewEpoch}）：已确认门禁串行入口受理并作废 PR #${pr.number} 在 ${pr.head.sha.slice(0, 7)} 上的历史回执`);
     } else {
+      const foundByReviewer = {};
       for (const reviewer of reviewers) {
-        const found = await api.findReceipt({
+        foundByReviewer[reviewer] = await api.findReceipt({
           prNumber: pr.number,
           sha: pr.head.sha,
           phase: classification.phase,
@@ -1699,11 +1829,64 @@ export async function prepare(args, options = {}) {
           minRunId: classification.review_min_run_id,
           minRunAttempt: classification.review_min_run_attempt,
         });
-        if (found.ok && found.receipt.verdict === 'APPROVE' && found.receipt.blocking.length === 0) {
-          writeFileSync(join(existingDir, `${reviewer}.json`), `${JSON.stringify(found.receipt, null, 2)}\n`);
-        } else {
-          toRun.push(reviewer);
+      }
+      const validCount = reviewers.filter((reviewer) => foundByReviewer[reviewer]?.ok).length;
+      if (upstreamMeta?.source === 'review-resume') {
+        // 自动续跑严格限定补跑范围为可信暂停记录中的 missing_reviewers；
+        // 读取瞬态失败或集合外既有回执无法核实时直接中止，绝不扩大自动重跑范围。
+        const allowedSet = new Set(upstreamMeta.allowed_reviewers || []);
+        for (const reviewer of reviewers) {
+          const found = foundByReviewer[reviewer];
+          if (found?.transient === true) {
+            throw new Error(`自动续跑读取 ${reviewer} 既有回执发生瞬态异常（${found.reason || '临时失败'}），已中止本次续跑以防扩大重跑范围`);
+          }
+          if (!allowedSet.has(reviewer) && !found?.ok) {
+            throw new Error(`自动续跑无法核实非缺失方 ${reviewer} 的既有有效回执（${found?.reason || '回执不可用'}），禁止扩大重跑范围，已中止等待核查`);
+          }
+          if (found?.ok) {
+            writeFileSync(join(existingDir, `${reviewer}.json`), `${JSON.stringify(found.receipt, null, 2)}\n`);
+          } else {
+            toRun.push(reviewer);
+          }
         }
+      } else {
+        // 部分回执补审场景下，保留已有有效回执（含 blocking > 0 的 REQUEST_CHANGES）并仅补跑缺失方；
+        // 双方回执均已齐全且由维护者手动触发 review_pr 时，保持既有语义仅复用无阻塞 APPROVE。
+        const preserveBlockingReceipt = validCount > 0 && validCount < reviewers.length;
+        for (const reviewer of reviewers) {
+          const found = foundByReviewer[reviewer];
+          const canReuse = found?.ok && (
+            preserveBlockingReceipt
+              ? true
+              : (found.receipt.verdict === 'APPROVE' && found.receipt.blocking.length === 0)
+          );
+          if (canReuse) {
+            writeFileSync(join(existingDir, `${reviewer}.json`), `${JSON.stringify(found.receipt, null, 2)}\n`);
+          } else {
+            toRun.push(reviewer);
+          }
+        }
+      }
+    }
+    let autoRetryCount = 0;
+    if (upstreamMeta?.source === 'review-resume') {
+      autoRetryCount = upstreamMeta.retry_count;
+    } else if (!dispatchAuth.isBot && !fullReview && typeof api.listIssueComments === 'function') {
+      // 维护者手动触发 review_pr 不受退避冷却窗限制；若同 SHA/epoch 当前处于暂停态，沿用原计数以便刷新暂停记录而不撞幂等键。
+      try {
+        const comments = await api.listIssueComments(pr.number, { requireComplete: true });
+        const latestArchive = findLatestArchiveState(comments);
+        const currentEpoch = classification.review_epoch ?? null;
+        if (latestArchive.found && !latestArchive.invalid && !latestArchive.legacy
+            && latestArchive.marker?.status === 'paused'
+            && latestArchive.marker.pr_number === pr.number
+            && latestArchive.marker.head_sha === pr.head.sha
+            && latestArchive.marker.review_epoch === currentEpoch) {
+          autoRetryCount = latestArchive.marker.auto_retry_count;
+        }
+      } catch {
+        // 读评论失败不阻断人工优先补审，回退 0。
+        autoRetryCount = 0;
       }
     }
     let planPath = classification.plan_path;
@@ -1730,6 +1913,9 @@ export async function prepare(args, options = {}) {
       existing_reviewers: reviewers.filter((reviewer) => !toRun.includes(reviewer)),
       revisions_used: revisionsUsed,
       full_review: fullReview,
+      review_epoch: fullReview ? context.review_epoch : (classification.review_epoch ?? null),
+      auto_retry_count: autoRetryCount,
+      _upstream_source: upstreamMeta?.source || '',
     });
     if (!fullReview && toRun.length) {
       const prevReview = await readPreviousBlocking(api, pr, classification, reviewers, commitCache);
@@ -1994,12 +2180,15 @@ export async function prepare(args, options = {}) {
   const liteFlag = action === 'implement_code' && String(args['skip-design']) === 'true';
   const fullReviewFlag = String(args['full-review'] ?? '') === 'true';
   const ciRecheckFlag = String(args['ci-recheck'] ?? '') === 'true';
+  const upstreamSource = String(context._upstream_source || '');
+  delete context._upstream_source;
   const triggerMeta = resolveTriggerMeta(action, {
     isBot: dispatchAuth.isBot,
     lite: liteFlag,
     fullReview: fullReviewFlag,
     ciRecheck: ciRecheckFlag,
     resumeHeadSha,
+    upstreamSource,
   });
   context.trigger_type = triggerMeta.trigger_type;
   context.actor_type = triggerMeta.actor_type;
@@ -2092,6 +2281,8 @@ export async function prepare(args, options = {}) {
     trigger_type: context.trigger_type,
     review_min_run_id: Number.isInteger(context.review_min_run_id) ? String(context.review_min_run_id) : undefined,
     review_min_run_attempt: Number.isInteger(context.review_min_run_attempt) ? String(context.review_min_run_attempt) : undefined,
+    review_epoch: context.review_epoch || '',
+    auto_retry_count: String(context.auto_retry_count || 0),
     handoff_blocked: 'false',
   });
   console.log(JSON.stringify(context, null, 2));
@@ -2564,6 +2755,49 @@ function parseReceiptFile(file) {
   }
 }
 
+function readReviewerFailureForArchive({
+  rawDir,
+  reviewer,
+  prNumber,
+  sha,
+  expectedRunId,
+  expectedRunAttempt,
+  nowMs,
+}) {
+  const errFile = join(rawDir, `review-error-${reviewer}.json`);
+  if (existsSync(errFile)) {
+    try {
+      const parsed = JSON.parse(readText(errFile));
+      const attempt = Number.isInteger(parsed?.run_attempt) ? parsed.run_attempt : 1;
+      if (parsed && parsed.schema === 1
+          && parsed.pr_number === prNumber
+          && parsed.checked_out_sha === sha
+          && parsed.run_id === expectedRunId
+          && attempt === expectedRunAttempt
+          && parsed.reviewer === reviewer
+          && REVIEWER_ERROR_CATEGORIES.includes(parsed.category)) {
+        return {
+          category: parsed.category,
+          reset_at_utc: typeof parsed.reset_at_utc === 'string' ? parsed.reset_at_utc : null,
+        };
+      }
+    } catch {
+      // 分类产物损坏时回退日志重分类，无法判断则归入 other。
+    }
+  }
+  const logFile = join(rawDir, `raw-${reviewer}.txt.log`);
+  if (existsSync(logFile)) {
+    try {
+      const logText = readText(logFile);
+      const classified = classifyReviewerFailure({ agent: reviewer, exitCode: null, logText, nowMs });
+      return { category: classified.category, reset_at_utc: classified.reset_at_utc };
+    } catch {
+      // 忽略日志读取失败，保守回退 other。
+    }
+  }
+  return { category: 'other', reset_at_utc: null };
+}
+
 export function archive(args, options = {}) {
   const action = args.action;
   const phase = args.phase;
@@ -2599,6 +2833,30 @@ export function archive(args, options = {}) {
     && (id < reviewMin.run_id || (id === reviewMin.run_id && attempt < reviewMin.attempt));
   const revisionsUsed = Number(args['revisions-used'] || 0);
   const round = revisionsUsed + 1;
+  const rawEpochArg = typeof args['review-epoch'] === 'string' ? args['review-epoch'].trim() : '';
+  let reviewEpoch = null;
+  if (rawEpochArg) {
+    reviewEpoch = normalizeReviewEpoch(rawEpochArg);
+  } else if (reviewMin) {
+    reviewEpoch = formatReviewEpoch(reviewMin.run_id, reviewMin.attempt);
+  }
+  const rawAutoRetryCount = Number(args['auto-retry-count'] ?? 0);
+  const autoRetryCount = Number.isSafeInteger(rawAutoRetryCount) && rawAutoRetryCount >= 0 ? rawAutoRetryCount : 0;
+  const nowMs = options.now !== undefined ? Number(options.now) : Date.now();
+  let archiveConfig = options.config ?? null;
+  if (!archiveConfig && args['max-auto-retries'] !== undefined && args['max-auto-retries'] !== '') {
+    const overrideMax = Number(args['max-auto-retries']);
+    if (Number.isSafeInteger(overrideMax) && overrideMax >= 1 && overrideMax <= 10) {
+      archiveConfig = { automation: { review_auto_resume: { enabled: true, max_retries: overrideMax } } };
+    }
+  }
+  if (!archiveConfig) {
+    try {
+      archiveConfig = loadConfig();
+    } catch {
+      archiveConfig = null;
+    }
+  }
   const reviewers = legalReviewers(builder);
   const records = {};
   const rawSourceBelowMin = belowReviewMin(expectedReviewRunId, expectedReviewRunAttempt);
@@ -2690,6 +2948,36 @@ export function archive(args, options = {}) {
   const approvedCount = valid.filter((reviewer) => records[reviewer].receipt.verdict === 'APPROVE' && records[reviewer].receipt.blocking.length === 0).length;
   const approved = valid.length === reviewers.length && approvedCount === reviewers.length;
   const paused = valid.length < reviewers.length;
+  const missingReviewers = paused ? reviewers.filter((reviewer) => !records[reviewer]?.valid) : [];
+  let pauseState = null;
+  if (paused) {
+    const reviewerErrors = {};
+    const resetAtByReviewer = {};
+    for (const reviewer of missingReviewers) {
+      const failure = readReviewerFailureForArchive({
+        rawDir,
+        reviewer,
+        prNumber,
+        sha,
+        expectedRunId: expectedReviewRunId,
+        expectedRunAttempt: expectedReviewRunAttempt,
+        nowMs,
+      });
+      reviewerErrors[reviewer] = failure.category;
+      if (failure.reset_at_utc) resetAtByReviewer[reviewer] = failure.reset_at_utc;
+    }
+    pauseState = computeReviewPauseState({
+      prNumber,
+      headSha: sha,
+      reviewEpoch,
+      missingReviewers,
+      reviewerErrors,
+      resetAtByReviewer,
+      autoRetryCount,
+      config: archiveConfig,
+      nowMs,
+    });
+  }
   const maxRevisions = args['max-revisions'] === undefined ? 1 : Number(args['max-revisions']);
   let canRevise = !paused && !approved && revisionsUsed < maxRevisions && blockingTotal > 0;
   let escalated = !paused && !approved && !canRevise;
@@ -2729,6 +3017,9 @@ export function archive(args, options = {}) {
     checked_out_sha: sha,
     round,
     revisions_used: revisionsUsed,
+    review_epoch: reviewEpoch,
+    auto_retry_count: autoRetryCount,
+    auto_resume_exhausted: Boolean(pauseState?.exhausted),
     reviewers: records,
     valid_count: valid.length,
     blocking_count: blockingTotal,
@@ -2736,11 +3027,27 @@ export function archive(args, options = {}) {
     paused,
     revise: canRevise,
     escalated,
+    ...(pauseState ? { pause_state: pauseState.markerPayload } : {}),
     ...(headDrifted ? { head_drifted: true } : {}),
   };
   writeFileSync(args['summary-out'] || join(WORKSPACE(), '.tri-agent/summary.json'), `${JSON.stringify(summary, null, 2)}\n`);
 
+  const archiveStatus = approved ? 'approved' : (paused ? 'paused' : (headDrifted ? 'head_drifted' : (canRevise ? 'revise' : 'escalated')));
+  const archiveStateMarker = renderArchiveStateMarker(
+    pauseState
+      ? pauseState.markerPayload
+      : {
+        schema: ARCHIVE_STATE_SCHEMA,
+        status: archiveStatus,
+        pr_number: prNumber,
+        head_sha: sha,
+        review_epoch: reviewEpoch,
+        blocking_count: blockingTotal,
+      },
+  );
+
   const headerLines = [
+    archiveStateMarker,
     `## 三工具双审汇总（第 ${round} 轮）`,
     '',
     `- 目标提交：\`${sha}\``,
@@ -2772,6 +3079,19 @@ export function archive(args, options = {}) {
     footerLines.push('**双审通过**：两家 Reviewer 均对当前 head_sha 给出 APPROVE 且无阻塞意见。请维护者核对后进行人工合并。');
   } else if (paused) {
     footerLines.push('**暂停**：尚未收齐两位法定 Reviewer 的有效回执，本次不消耗自动修订额度。恢复后执行 `review_pr` 仅补跑缺席或失败方。');
+    if (pauseState) {
+      const errorDesc = pauseState.markerPayload.missing_reviewers
+        .map((r) => `${r}=\`${pauseState.markerPayload.reviewer_errors[r]}\``)
+        .join('、');
+      footerLines.push(`- 缺失方异常分类：${errorDesc}`);
+      if (!pauseState.retryable) {
+        footerLines.push(`- **直转人工**：${pauseState.nonRetryableReviewers.join('、')} 属于不可自动重试错误，已停止自动续跑；请排查后由维护者手动执行 \`review_pr\`。`);
+      } else if (pauseState.exhausted) {
+        footerLines.push(`- **自动续跑已达上限（${pauseState.markerPayload.auto_retry_count}/${pauseState.maxRetries}）**：已停止自动重试并触发去重人工告警；请核查后手动执行 \`review_pr\`。`);
+      } else {
+        footerLines.push(`- **自动续跑计划（已用 ${pauseState.markerPayload.auto_retry_count}/${pauseState.maxRetries}）**：不早于 \`${pauseState.markerPayload.next_retry_after_utc}\` 由定时巡检自动派发 \`review_pr\` 仅补跑缺失方；维护者随时可手动触发 \`review_pr\`（不受冷却窗限制）。`);
+      }
+    }
   } else if (headDrifted) {
     footerLines.push(`**已停止自动修订（HEAD 漂移）**：${headDriftReason}，已跳过向旧基线派发自动修订并拒绝生成 \`revision-request.json\`。请核对 PR 当前提交后运行 \`review_pr\`。`);
   } else if (canRevise) {
@@ -2891,7 +3211,18 @@ export function archive(args, options = {}) {
         run_id: runId || null,
         run_attempt: runAttempt || null,
         outcome: 'partial_receipt',
-        detail: { round, revisions_used: revisionsUsed, valid_count: valid.length, missing_reviewers: missingReviewers, pause_reason: 'partial_receipt', job: 'archive' },
+        detail: {
+          round,
+          revisions_used: revisionsUsed,
+          valid_count: valid.length,
+          missing_reviewers: missingReviewers,
+          reviewer_errors: pauseState?.markerPayload.reviewer_errors || {},
+          auto_retry_count: autoRetryCount,
+          next_retry_after_utc: pauseState?.markerPayload.next_retry_after_utc || null,
+          auto_resume_exhausted: Boolean(pauseState?.exhausted),
+          pause_reason: 'partial_receipt',
+          job: 'archive',
+        },
       });
     } else if (headDrifted) {
       appendEventBestEffort(eventsFile, {
@@ -2953,6 +3284,7 @@ export function archive(args, options = {}) {
     revise: String(canRevise),
     escalated: String(escalated),
     head_drifted: String(headDrifted),
+    auto_resume_exhausted: String(Boolean(pauseState?.exhausted)),
     valid_count: String(valid.length),
     blocking_count: String(blockingTotal),
   });
