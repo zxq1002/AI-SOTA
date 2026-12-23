@@ -456,6 +456,16 @@ with tempfile.TemporaryDirectory(prefix="ast-snap-") as tmp:
         assert exc.category == "SNAPSHOT_REJECTED"
 
     # 7) 命令参数注入与越界校验
+    (checkout / "discuss").mkdir(exist_ok=True)
+    (checkout / "discuss" / "test_sample.py").write_text("import unittest\\n", encoding="utf-8")
+    os.symlink("/etc/passwd", str(checkout / "discuss" / "test_link.py"))
+    assert mod.validate_run_op("test-file", "discuss/test_sample.py", snapshot_dir=checkout) == "discuss/test_sample.py"
+    try:
+        mod.validate_run_op("test-file", "discuss/test_link.py", snapshot_dir=checkout)
+        raise AssertionError("必须拒绝 discuss/ 符号链接测试文件")
+    except mod.WrapperError as exc:
+        assert exc.category == "INVALID_REQUEST"
+    (checkout / "discuss" / "test_link.py").unlink()
     bad_ops = [
         ("bash", "src/a.js"),
         ("test-all", "test/a.test.js"),
@@ -463,6 +473,13 @@ with tempfile.TemporaryDirectory(prefix="ast-snap-") as tmp:
         ("test-file", "../a.test.js"),
         ("test-file", "test/.hidden.test.js"),
         ("test-file", "test/sub/a.test.js"),
+        ("test-file", "discuss/worker.py"),
+        ("test-file", "discuss/.test_hidden.py"),
+        ("test-file", "discuss/sub/test_a.py"),
+        ("test-file", "discuss/test_.py"),
+        ("test-file", "discuss/test_a.b.py"),
+        ("test-file", "discuss/--opt.py"),
+        ("test-file", "scripts/test_a.py"),
         ("js-check", "/etc/passwd"),
         ("js-check", "--option.js"),
         ("js-check", "src/a.js;id"),
@@ -528,6 +545,8 @@ with tempfile.TemporaryDirectory(prefix="ast-exec-", dir="/tmp") as tmp:
     (checkout / "src" / "ok.js").write_text("export const x = 1;\\n", encoding="utf-8")
     (checkout / "scripts" / "tool.py").write_text("x = 1\\n", encoding="utf-8")
     (checkout / "test" / "sample.test.js").write_text("import test from 'node:test'; test('ok', ()=>{});\\n", encoding="utf-8")
+    (checkout / "discuss").mkdir(exist_ok=True)
+    (checkout / "discuss" / "test_sample.py").write_text("import unittest\\n", encoding="utf-8")
 
     cfg = mod.HostConfig(
         repo="zxq1002/AI-SOTA",
@@ -748,15 +767,15 @@ with tempfile.TemporaryDirectory(prefix="ast-exec-", dir="/tmp") as tmp:
         else:
             probe.write_text(saved)
 
-    # 1) 测试 4 种 op，验证冷拉 1 次后热复用 0 次 pull，验证容器限额/挂载与输出脱敏
-    for idx, (op, path) in enumerate([("js-check", "src/ok.js"), ("py-check", "scripts/tool.py"), ("test-file", "test/sample.test.js"), ("test-all", None)], start=1):
+    # 1) 测试 4 种 op（含 discuss/test_*.py 定向测试），验证冷拉 1 次后热复用 0 次 pull，验证容器限额/挂载与输出脱敏
+    for idx, (op, path) in enumerate([("js-check", "src/ok.js"), ("py-check", "scripts/tool.py"), ("test-file", "test/sample.test.js"), ("test-file", "discuss/test_sample.py"), ("test-all", None)], start=1):
         rec = eng._execute_run(admission=adm, seq=idx, req={"type": "run", "request_id": f"op-{idx}", "op": op, **({"path": path} if path else {})}, peer=peer, cancel_event=cancel_ev)
         assert rec["ok"] is True and rec["category"] == "PASS" and rec["exit_code"] == 0, rec
         assert "[:][: ]error" in rec["summary"]
         assert "ghp_1234567890abcdef" not in rec["summary"]
         assert "[已脱敏:GitHub令牌]" in rec["summary"]
     assert docker.pulls == 1, f"期望只冷拉一次，实际 {docker.pulls}"
-    assert len(docker.creates) == 4
+    assert len(docker.creates) == 5
     c0 = docker.creates[0]
     assert "--read-only" in c0 and "--network=none" in c0 and "--cap-drop=ALL" in c0
     assert "--security-opt=no-new-privileges:true" in c0 and "--restart=no" in c0 and "--log-driver=none" in c0
@@ -767,7 +786,8 @@ with tempfile.TemporaryDirectory(prefix="ast-exec-", dir="/tmp") as tmp:
     assert any(a.endswith(",size=192m,uid=1000,gid=1000") and a.startswith("/work:") for a in c0)
     assert any(a.endswith(",size=128m,uid=1000,gid=1000") and a.startswith("/tmp:") for a in c0)
     assert c0[-2:] == ["js-check", "src/ok.js"]
-    assert docker.creates[3][-1] == "test-all"
+    assert docker.creates[3][-2:] == ["test-file", "discuss/test_sample.py"]
+    assert docker.creates[4][-1] == "test-all"
     assert "unrelated-prod" in docker.containers
 
     # 冷拉/快照后再查，两块盘在不同挂载点，创建前不足须回收准备账本。
@@ -775,7 +795,7 @@ with tempfile.TemporaryDirectory(prefix="ast-exec-", dir="/tmp") as tmp:
     with patch.object(eng, "disk_free_fn", side_effect=lambda _: next(free)):
         denied = run_all()
     assert denied["category"] == "RESOURCE_UNAVAILABLE" and denied["image_digest"] == expected_digest
-    assert len(docker.creates) == 4 and not list((state_dir / "ledger").iterdir())
+    assert len(docker.creates) == 5 and not list((state_dir / "ledger").iterdir())
 
     original_stdout = docker.next_stdout
     docker.next_stdout = b"pass\\n" * 30000 + b"FAIL sample.test.js AssertionError: expected 2"

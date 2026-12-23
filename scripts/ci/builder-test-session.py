@@ -243,9 +243,15 @@ def _sanitize_field(value: Any, fallback: str = "-") -> str:
 class _ControlClient:
     """在单条独占控制连接上串行发送、按消息类型和 request_id 多路复用等待响应的线程安全客户端。"""
 
-    def __init__(self, sock: socket.socket) -> None:
+    def __init__(
+        self,
+        sock: socket.socket,
+        *,
+        send_coordinator: Callable[[dict[str, Any], Callable[[], Any]], Any] | None = None,
+    ) -> None:
         self._sock = sock
         self._sock.settimeout(None)
+        self._send_coordinator = send_coordinator
         self._send_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._waiters: dict[tuple[str, str], tuple[threading.Event, dict[str, Any]]] = {}
@@ -313,7 +319,10 @@ class _ControlClient:
         except Exception as exc:
             self._fail_all(f"控制连接读取失败: {exc}")
 
-    def request(self, payload: dict[str, Any], *, timeout: float | None = None) -> dict[str, Any]:
+    def _send_and_register(
+        self,
+        payload: dict[str, Any],
+    ) -> tuple[tuple[str, str], threading.Event, dict[str, Any]] | dict[str, Any]:
         rid = payload.get("request_id")
         with self._state_lock:
             if self._closed:
@@ -334,12 +343,29 @@ class _ControlClient:
                 self._waiters.pop(key, None)
             self._fail_all(f"发送控制请求失败: {exc}")
             return {"ok": False, "category": "SESSION_CLOSED", "error": "控制连接发送失败"}
+        return (key, ev, box)
 
+    def _wait_response(
+        self,
+        pending: tuple[tuple[str, str], threading.Event, dict[str, Any]],
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        key, ev, box = pending
         if not ev.wait(timeout=timeout):
             with self._state_lock:
                 self._waiters.pop(key, None)
             return {"ok": False, "category": "SESSION_TIMEOUT", "error": "控制入口响应超时"}
         return box.get("resp", {"ok": False, "category": "SESSION_CLOSED", "error": "无响应"})
+
+    def request(self, payload: dict[str, Any], *, timeout: float | None = None) -> dict[str, Any]:
+        if self._send_coordinator is not None and payload.get("type") in ("run", "cancel"):
+            pending_or_resp = self._send_coordinator(payload, lambda: self._send_and_register(payload))
+        else:
+            pending_or_resp = self._send_and_register(payload)
+        if isinstance(pending_or_resp, dict):
+            return pending_or_resp
+        return self._wait_response(pending_or_resp, timeout=timeout)
 
     def close(self) -> None:
         with self._state_lock:
@@ -1315,6 +1341,273 @@ def _run_antigravity_acp_turn(
 
 
 KNOWN_OPS = ("js-check", "py-check", "test-file", "test-all")
+QUEUEABLE_OPS = frozenset({"js-check", "py-check"})
+QUICK_CHECK_QUEUE_MAX_WAIT_SEC = 15.0
+QUICK_CHECK_QUEUE_MAX_DEPTH = 16
+
+
+class _QueuedRun:
+    __slots__ = ("request_id", "op", "enqueued_mono", "deadline_mono", "granted", "cancelled", "expired", "closed")
+
+    def __init__(self, request_id: str, op: str, now_mono: float, max_wait_sec: float) -> None:
+        self.request_id = request_id
+        self.op = op
+        self.enqueued_mono = now_mono
+        self.deadline_mono = now_mono + max_wait_sec
+        self.granted = False
+        self.cancelled = False
+        self.expired = False
+        self.closed = False
+
+
+class _SessionRunQueue:
+    """会话级轻量快检（js-check/py-check）有界 FIFO 串行队列；非轻量检查并发直接返回 BUSY。"""
+
+    def __init__(
+        self,
+        *,
+        max_wait_sec: float = QUICK_CHECK_QUEUE_MAX_WAIT_SEC,
+        max_depth: int = QUICK_CHECK_QUEUE_MAX_DEPTH,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._max_wait_sec = float(max_wait_sec)
+        self._max_depth = int(max_depth)
+        self._clock = clock
+        # 锁顺序固定：_handoff_lock -> _cond -> client._state_lock / client._send_lock。
+        # _handoff_lock 仅覆盖状态判定与控制套接字单行写入，绝不持锁等待条件变量或远端回执。
+        self._handoff_lock = threading.Lock()
+        self._cond = threading.Condition()
+        self._active_request_id: str | None = None
+        self._active_enqueued_mono: float | None = None
+        self._active_deadline_mono: float | None = None
+        self._active_forwarded = False
+        self._active_cancelled_before_forward = False
+        self._waiters: collections.deque[_QueuedRun] = collections.deque()
+        self._waiters_by_id: dict[str, _QueuedRun] = {}
+        self._early_cancelled: dict[str, float] = {}
+        self._closed = False
+
+    def _prune_early_cancelled(self, now_mono: float) -> None:
+        cutoff = now_mono - 60.0
+        stale = [rid for rid, ts in self._early_cancelled.items() if ts < cutoff]
+        for rid in stale:
+            self._early_cancelled.pop(rid, None)
+
+    def _release_locked(self, request_id: str) -> None:
+        if self._active_request_id != request_id:
+            return
+        self._active_request_id = None
+        self._active_enqueued_mono = None
+        self._active_deadline_mono = None
+        self._active_forwarded = False
+        self._active_cancelled_before_forward = False
+        now = self._clock()
+        while self._waiters:
+            nxt = self._waiters.popleft()
+            self._waiters_by_id.pop(nxt.request_id, None)
+            if nxt.cancelled or nxt.closed or self._closed:
+                continue
+            if now >= nxt.deadline_mono:
+                nxt.expired = True
+                continue
+            self._active_request_id = nxt.request_id
+            self._active_enqueued_mono = nxt.enqueued_mono
+            self._active_deadline_mono = nxt.deadline_mono
+            self._active_forwarded = False
+            self._active_cancelled_before_forward = False
+            nxt.granted = True
+            self._cond.notify_all()
+            return
+        self._cond.notify_all()
+
+    def acquire(
+        self,
+        request_id: str,
+        op: str,
+        *,
+        is_stopped: Callable[[], bool] | None = None,
+    ) -> tuple[str, int | None, str]:
+        with self._cond:
+            now = self._clock()
+            self._prune_early_cancelled(now)
+            if self._closed or (is_stopped and is_stopped()):
+                return "closed", None, "控制连接已关闭"
+            if request_id in self._early_cancelled:
+                self._early_cancelled.pop(request_id, None)
+                if op in QUEUEABLE_OPS:
+                    return "busy_cancelled", 0, "轻量检查在执行前已被调用方取消，已中止并返回 BUSY"
+                return "cancelled_early", None, "请求在执行前已被调用方取消"
+            if request_id == self._active_request_id or request_id in self._waiters_by_id:
+                return "busy_immediate", None, "重复的请求标识"
+            if self._active_request_id is None and not self._waiters:
+                self._active_request_id = request_id
+                self._active_enqueued_mono = None
+                self._active_deadline_mono = None
+                self._active_forwarded = False
+                self._active_cancelled_before_forward = False
+                return "acquired", None, ""
+            if op not in QUEUEABLE_OPS:
+                return "busy_immediate", None, "当前会话已有测试正在运行，非轻量检查不排队并立即返回 BUSY"
+            if len(self._waiters) >= self._max_depth:
+                return "busy_immediate", 0, "轻量检查排队队列已满，立即返回 BUSY"
+
+            entry = _QueuedRun(request_id, op, now, self._max_wait_sec)
+            self._waiters.append(entry)
+            self._waiters_by_id[request_id] = entry
+            try:
+                while True:
+                    if entry.cancelled:
+                        waited_ms = max(0, int(round((self._clock() - entry.enqueued_mono) * 1000)))
+                        return "busy_cancelled", waited_ms, "轻量检查排队期间已被调用方取消，已中止并返回 BUSY"
+                    if entry.expired:
+                        waited_ms = max(0, int(round((self._clock() - entry.enqueued_mono) * 1000)))
+                        return (
+                            "busy_timeout",
+                            waited_ms,
+                            f"轻量检查排队等待超过 {self._max_wait_sec:g} 秒上限，已中止并返回 BUSY",
+                        )
+                    if entry.granted:
+                        now_wake = self._clock()
+                        waited_ms = max(0, int(round((now_wake - entry.enqueued_mono) * 1000)))
+                        if self._active_request_id == request_id and self._active_cancelled_before_forward:
+                            self._release_locked(request_id)
+                            return "busy_cancelled", waited_ms, "轻量检查排队期间已被调用方取消，已中止并返回 BUSY"
+                        if now_wake >= entry.deadline_mono:
+                            self._release_locked(request_id)
+                            return (
+                                "busy_timeout",
+                                waited_ms,
+                                f"轻量检查排队等待超过 {self._max_wait_sec:g} 秒上限，已中止并返回 BUSY",
+                            )
+                        return "acquired", waited_ms, ""
+                    if self._closed or entry.closed or (is_stopped and is_stopped()):
+                        waited_ms = max(0, int(round((self._clock() - entry.enqueued_mono) * 1000)))
+                        return "closed", waited_ms, "控制连接已关闭"
+                    remaining = entry.deadline_mono - self._clock()
+                    if remaining <= 0:
+                        waited_ms = max(0, int(round((self._clock() - entry.enqueued_mono) * 1000)))
+                        return (
+                            "busy_timeout",
+                            waited_ms,
+                            f"轻量检查排队等待超过 {self._max_wait_sec:g} 秒上限，已中止并返回 BUSY",
+                        )
+                    self._cond.wait(timeout=min(remaining, 0.2))
+            finally:
+                if not entry.granted and request_id in self._waiters_by_id:
+                    self._waiters_by_id.pop(request_id, None)
+                    try:
+                        self._waiters.remove(entry)
+                    except ValueError:
+                        pass
+
+    def coordinate_send(self, payload: dict[str, Any], send_fn: Callable[[], Any]) -> Any:
+        """在 _handoff_lock 下原子协调 run/cancel 的状态判定与控制套接字写入顺序。"""
+        msg_type = payload.get("type")
+        rid = str(payload.get("request_id") or "")
+        if msg_type == "cancel":
+            with self._handoff_lock:
+                with self._cond:
+                    entry = self._waiters_by_id.pop(rid, None)
+                    if entry is not None:
+                        entry.cancelled = True
+                        try:
+                            self._waiters.remove(entry)
+                        except ValueError:
+                            pass
+                        self._cond.notify_all()
+                        return {"type": "cancel", "ok": True, "request_id": rid, "category": "CANCELLED"}
+                    if self._active_request_id == rid and not self._active_forwarded:
+                        self._active_cancelled_before_forward = True
+                        self._cond.notify_all()
+                        return {"type": "cancel", "ok": True, "request_id": rid, "category": "CANCELLED"}
+                    if self._active_request_id != rid:
+                        now = self._clock()
+                        self._prune_early_cancelled(now)
+                        self._early_cancelled[rid] = now
+                return send_fn()
+
+        if msg_type == "run":
+            op = payload.get("op")
+            path_val = payload.get("path")
+            with self._handoff_lock:
+                with self._cond:
+                    enq = self._active_enqueued_mono
+                    deadline = self._active_deadline_mono
+                    now = self._clock()
+                    waited_ms = max(0, int(round((now - enq) * 1000))) if enq is not None else None
+                    if self._closed or self._active_request_id != rid:
+                        resp: dict[str, Any] = {
+                            "type": "run",
+                            "ok": False,
+                            "request_id": rid,
+                            "op": op,
+                            "path": path_val,
+                            "started": False,
+                            "exit_code": None,
+                            "signal": None,
+                            "category": "SESSION_CLOSED",
+                            "duration_ms": 0,
+                            "truncated": False,
+                            "summary": "控制连接已关闭",
+                        }
+                        if waited_ms is not None:
+                            resp["queue_wait_ms"] = waited_ms
+                        return resp
+                    if self._active_cancelled_before_forward:
+                        resp = {
+                            "type": "run",
+                            "ok": False,
+                            "request_id": rid,
+                            "op": op,
+                            "path": path_val,
+                            "started": False,
+                            "exit_code": None,
+                            "signal": None,
+                            "category": "BUSY" if op in QUEUEABLE_OPS else "CANCELLED",
+                            "duration_ms": 0,
+                            "truncated": False,
+                            "summary": "轻量检查排队期间已被调用方取消，已中止并返回 BUSY" if op in QUEUEABLE_OPS else "请求在执行前已被调用方取消",
+                        }
+                        if waited_ms is not None:
+                            resp["queue_wait_ms"] = waited_ms
+                        return resp
+                    if deadline is not None and now >= deadline:
+                        return {
+                            "type": "run",
+                            "ok": False,
+                            "request_id": rid,
+                            "op": op,
+                            "path": path_val,
+                            "started": False,
+                            "exit_code": None,
+                            "signal": None,
+                            "category": "BUSY",
+                            "duration_ms": 0,
+                            "truncated": False,
+                            "queue_wait_ms": waited_ms,
+                            "summary": f"轻量检查排队等待超过 {self._max_wait_sec:g} 秒上限，已中止并返回 BUSY",
+                        }
+                pending_or_err = send_fn()
+                if not isinstance(pending_or_err, dict):
+                    with self._cond:
+                        if self._active_request_id == rid:
+                            self._active_forwarded = True
+                return pending_or_err
+
+        return send_fn()
+
+    def release(self, request_id: str) -> None:
+        with self._cond:
+            self._release_locked(request_id)
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            while self._waiters:
+                entry = self._waiters.popleft()
+                self._waiters_by_id.pop(entry.request_id, None)
+                entry.closed = True
+            self._cond.notify_all()
 
 
 def _write_stats_best_effort(stats_out: str | None, payload: dict[str, Any]) -> None:
@@ -1424,7 +1717,11 @@ def _run_with_session(
     token_file = os.path.join(bridge_dir, "token")
     session_token = secrets.token_hex(32)
     server_sock: socket.socket | None = None
-    client = _ControlClient(ctrl_sock)
+    run_queue = _SessionRunQueue(
+        max_wait_sec=QUICK_CHECK_QUEUE_MAX_WAIT_SEC,
+        max_depth=QUICK_CHECK_QUEUE_MAX_DEPTH,
+    )
+    client = _ControlClient(ctrl_sock, send_coordinator=run_queue.coordinate_send)
     stats_lock = threading.Lock()
     stats: dict[str, Any] = {
         "calls": 0,
@@ -1450,6 +1747,7 @@ def _run_with_session(
 
     def _on_signal(signum: int, _frame: Any) -> None:
         stop_event.set()
+        run_queue.close()
         prog = proc_state.get("proc")
         if prog is not None and prog.poll() is None:
             try:
@@ -1495,7 +1793,57 @@ def _run_with_session(
                 forwarded = {"type": "cancel", "request_id": request_id}
 
             t0 = time.monotonic()
-            resp = client.request(forwarded, timeout=10 if msg_type == "cancel" else BRIDGE_CALL_TIMEOUT_SEC)
+            if msg_type == "cancel":
+                resp = client.request(forwarded, timeout=10)
+            else:
+                op = forwarded["op"]
+                path_for_resp = forwarded.get("path")
+                status, waited_ms, reason = run_queue.acquire(
+                    request_id,
+                    op,
+                    is_stopped=lambda: stop_event.is_set() or client._closed,
+                )
+                if status == "acquired":
+                    try:
+                        resp = client.request(forwarded, timeout=BRIDGE_CALL_TIMEOUT_SEC)
+                        if waited_ms is not None and resp.get("queue_wait_ms") is None:
+                            resp = {**resp, "queue_wait_ms": waited_ms}
+                    finally:
+                        run_queue.release(request_id)
+                elif status in ("busy_immediate", "busy_timeout", "busy_cancelled"):
+                    resp = {
+                        "type": "run",
+                        "ok": False,
+                        "request_id": request_id,
+                        "op": op,
+                        "path": path_for_resp,
+                        "started": False,
+                        "exit_code": None,
+                        "signal": None,
+                        "category": "BUSY",
+                        "duration_ms": 0,
+                        "truncated": False,
+                        "summary": reason,
+                    }
+                    if waited_ms is not None:
+                        resp["queue_wait_ms"] = waited_ms
+                else:
+                    resp = {
+                        "type": "run",
+                        "ok": False,
+                        "request_id": request_id,
+                        "op": op,
+                        "path": path_for_resp,
+                        "started": False,
+                        "exit_code": None,
+                        "signal": None,
+                        "category": "CANCELLED" if status == "cancelled_early" else "SESSION_CLOSED",
+                        "duration_ms": 0,
+                        "truncated": False,
+                        "summary": reason,
+                    }
+                    if waited_ms is not None:
+                        resp["queue_wait_ms"] = waited_ms
             elapsed_ms = max(0, int(round((time.monotonic() - t0) * 1000)))
             if msg_type == "run":
                 raw_dur = resp.get("duration_ms")
@@ -1631,6 +1979,7 @@ def _run_with_session(
                         out_fh.close()
 
         stop_event.set()
+        run_queue.close()
         try:
             server_sock.close()
         except OSError:
@@ -1705,6 +2054,7 @@ def _run_with_session(
                     "final_snapshot_sha256": "-",
                 })
         stop_event.set()
+        run_queue.close()
         if is_main_thread and old_sigterm is not None:
             signal.signal(signal.SIGTERM, old_sigterm)
         if is_main_thread and old_sigint is not None:

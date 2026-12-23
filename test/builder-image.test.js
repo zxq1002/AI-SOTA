@@ -551,7 +551,13 @@ spec = importlib.util.spec_from_file_location("crun", sys.argv[1])
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 assert mod.INTERNAL_TIMEOUTS == {"js-check":30, "py-check":30, "test-file":180, "test-all":1200}
-for op, p in [("js-check", "scripts/vendor.mjs"), ("py-check", "scripts/builder-test/fingerprint.py"), ("test-file", "test/version.test.js")]:
+for op, p in [
+    ("js-check", "scripts/vendor.mjs"),
+    ("py-check", "scripts/builder-test/fingerprint.py"),
+    ("test-file", "test/version.test.js"),
+    ("test-file", "discuss/test_preflight_scope.py"),
+    ("test-file", "discuss/test_discussion_compat.py"),
+]:
     assert mod.validate_rel_path(op, p) == p
 assert mod.validate_rel_path("test-all", None) is None
 for op, bad in [
@@ -568,6 +574,13 @@ for op, bad in [
     ("test-file", "test/sub/a.test.js"),
     ("test-file", "test/.hidden.test.js"),
     ("test-file", "src/a.test.js"),
+    ("test-file", "discuss/worker.py"),
+    ("test-file", "discuss/test_.py"),
+    ("test-file", "discuss/.test_hidden.py"),
+    ("test-file", "discuss/sub/test_a.py"),
+    ("test-file", "discuss/test_a.b.py"),
+    ("test-file", "discuss/test_-x.py"),
+    ("test-file", "scripts/test_a.py"),
     ("test-all", "test/version.test.js"),
 ]:
     try:
@@ -761,4 +774,36 @@ sys.exit(0 if rc == 124 else 1)
     { encoding: 'utf8', timeout: 10000 },
   );
   assert.equal(timeoutRes.status, 0, `内部超时必须终止子进程组并返回 124: ${timeoutRes.stderr}`);
+
+  // 7. discuss/test_*.py 离线 unittest 执行、跨仓跳过提示与符号链接拒绝
+  const pySnap = join(dir, 'py-snap');
+  const pyWork = join(dir, 'py-work');
+  cpSync(join(ROOT, 'discuss'), join(pySnap, 'discuss'), {
+    recursive: true,
+    filter: (src) => !src.includes('__pycache__'),
+  });
+  const pyPreflightRes = spawnSync(
+    'python3',
+    ['-B', '-c', runOpProbe, scriptPath, 'test-file', 'discuss/test_preflight_scope.py', pySnap, pyWork, tmpWork, process.execPath],
+    { encoding: 'utf8', timeout: 30000 },
+  );
+  assert.equal(pyPreflightRes.status, 0, `discuss/test_preflight_scope.py 应通过:\n${pyPreflightRes.stdout}\n${pyPreflightRes.stderr}`);
+  assert.match(pyPreflightRes.stderr, /\bOK\b/);
+
+  const pyCompatRes = spawnSync(
+    'python3',
+    ['-B', '-c', runOpProbe, scriptPath, 'test-file', 'discuss/test_discussion_compat.py', pySnap, pyWork, tmpWork, process.execPath],
+    { encoding: 'utf8', timeout: 30000 },
+  );
+  assert.equal(pyCompatRes.status, 0, `discuss/test_discussion_compat.py 离线 fixture 应通过:\n${pyCompatRes.stdout}\n${pyCompatRes.stderr}`);
+  assert.match(pyCompatRes.stderr, /真实跨仓兼容校验（DISCUSSION_GROUP_DIR）已跳过/);
+  assert.match(pyCompatRes.stderr, /OK \(skipped=/);
+
+  symlinkSync('/etc/passwd', join(pySnap, 'discuss', 'test_link.py'));
+  const pyLinkRes = spawnSync(
+    'python3',
+    ['-B', '-c', runOpProbe, scriptPath, 'test-file', 'discuss/test_link.py', pySnap, pyWork, tmpWork, process.execPath],
+    { encoding: 'utf8' },
+  );
+  assert.notEqual(pyLinkRes.status, 0, 'discuss/ 符号链接测试文件必须被拒绝');
 });

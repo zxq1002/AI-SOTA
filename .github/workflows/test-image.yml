@@ -268,6 +268,8 @@ jobs:
           run_in_container test-version 180 test-file test/version.test.js | tee "$version_out"
           grep -Eq '(^|[^0-9a-zA-Z])skipped 0$' "$version_out"
 
+          run_in_container test-discuss-py 180 test-file discuss/test_preflight_scope.py
+
           start_ts=$(date +%s)
           run_in_container test-all 1200 test-all
           elapsed=$(( $(date +%s) - start_ts ))

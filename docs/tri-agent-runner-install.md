@@ -1,7 +1,7 @@
 # AI-SOTA 自托管 Runner 安装与操作手册
 
-> 适用项目版本 v1.68.0 · 更新日期 2026-12-19 · 见 [研发工作流](tri-agent-dev-workflow.md)
-> 手册版本 v1.3.9 · 修订日期 2026-12-20
+> 适用项目版本 v1.81.0 · 更新日期 2026-12-23 · 见 [研发工作流](tri-agent-dev-workflow.md)
+> 手册版本 v1.4.0 · 修订日期 2026-12-23
 
 ## 1. 准备主机和仓库
 
@@ -155,7 +155,9 @@ ora2 的真实试跑中，冷安装和三家订阅短调用通过；实际流水
 
 仅当维护者完成审批与实机前置核验后，方可在专用非生产主机（如 `ora2`）安装隔离自测入口；生产同机 Runner 严禁接入。该入口保留原 Runner 服务 `NoNewPrivileges=yes` 与零 `sudo` 边界，通过 systemd `Accept=yes` 按连接激活 root 模板服务，仅由包装器隔离调用系统 Docker。
 
-自测串行执行，优先检查语法（30 秒）和相关单文件（180 秒），按需运行全量（1,200 秒）。同一快照全量超时后记录结果并交正式 CI，不原样重跑。MCP 与桥接调用上限为 1,500 秒，取消仍限 10 秒，会话期限不变。Dockerfile 变动后，须待主干构建并审入与新指纹匹配的镜像锁再启用，禁止将旧 digest 配上新指纹。
+自测串行执行，优先检查语法（30 秒）和相关单文件（180 秒；支持 `test/` 直属 `*.test.js` 与本仓 `discuss/` 直属 `test_*.py`，后者走 `python3 -B -s -m unittest`，`discuss/test_discussion_compat.py` 仅运行本地 fixture 并显式提示跳过真实跨仓 `DISCUSSION_GROUP_DIR` 校验），按需运行全量（1,200 秒，仅枚举 `test/*.test.js`）。会话桥接层 `builder-test-session.py` 仅对轻量快检（`js-check`/`py-check`）提供 ≤15 秒有界 FIFO 串行排队，超时或取消中止返回 `BUSY` 并记入 `queue_wait_ms`；宿主机 `ai-sota-test` 保持 `LOCK_NB` 单活跃文件锁，`test-file`/`test-all` 与 `--cleanup-if-idle` 并发仍立即返回 `BUSY`，不阻塞 `ai-sota-test.socket` 连接槽位。同一快照全量超时后记录结果并交正式 CI，不原样重跑。MCP 与桥接调用上限为 1,500 秒，取消仍限 10 秒，会话期限不变。Dockerfile 变动后，须待主干 `test-image.yml` 构建并产出候选锁、再经独立 PR 审入与新指纹匹配的 `.github/test-image.lock` 后才更新 `ora2` 启用，禁止将旧 digest 配上新指纹。
+
+合入 #305 且主干换锁 PR 完成后，维护者在 `ora2` 同步更新 `/usr/local/bin/ai-sota-test` 与 `/usr/local/lib/ai-sota-test/mcp.py`（核对 `sha256sum`、`root:root` `0755` 与 `NoNewPrivileges=yes` 状态不变），并拉取新锁定的测试镜像（核对 digest 与 `.github/test-image.lock` 一致）；随后使用受控夹具完成一次 `discuss/test_*.py` 断网只读执行与一次同会话双并发 `js-check` 有界排队回收核验，确认任务结束后容器与账本归零。
 
 启动 socket 前，systemd 创建权限为 `0700` 的状态目录和 Docker 客户端配置目录，再执行阻塞式 `--cleanup`。对账失败时禁止开始监听。每个连接的服务启动前与停止后使用 `--cleanup-if-idle`，仅当其他任务持锁时跳过本次清理。实际执行仍须取得独占锁并对账，锁忙返回 `BUSY`，清理失败保留账本。
 
@@ -185,6 +187,7 @@ Antigravity ACP 1.5.32 的单次工具调用限时 180 秒。同步安装新版 
 
 | 版本 | 日期 | 概要 |
 | --- | --- | --- |
+| v1.4.0 | 2026-12-23 | 同步 Issue #305：说明 `test-file` 扩展支持本仓 `discuss/test_*.py`（`test_discussion_compat.py` 仅跑本地 fixture 并提示跳过跨仓校验）、会话层 `js-check`/`py-check` ≤15 秒有界串行排队与宿主机 `LOCK_NB` 隔离边界，补充主干重建换锁后的 `ora2` 更新与夹具核验步骤。 |
 | v1.3.9 | 2026-12-20 | 同步 #233 v1.12 的最小核验与后续观察范围。 |
 | v1.3.8 | 2026-12-18 | 明确启用前从可信主干核对工作流摘要与镜像锁。 |
 | v1.3.7 | 2026-12-16 | 说明 Antigravity 全量续等与终态回执核验。 |
