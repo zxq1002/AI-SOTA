@@ -506,7 +506,8 @@ test('tri-agent-dev.yml：prepare 输出复审下限并完整传到 archive', ()
   assert.match(workflow, /--revision-number "\$REVISION_NUMBER"/);
 
   const archiveJob = workflow.slice(workflow.indexOf('\n  archive:'), workflow.indexOf('\n  revise:'));
-  assert.equal((archiveJob.match(/actions\/upload-artifact@/g) || []).length, 4);
+  // 3 份权威回执 + 1 份自动修订请求 + 1 份轻量结构化事件产物（无 overwrite: true）。
+  assert.equal((archiveJob.match(/actions\/upload-artifact@/g) || []).length, 5);
   assert.equal((archiveJob.match(/overwrite: true/g) || []).length, 4);
   const refreshStep = archiveJob.slice(archiveJob.indexOf('- name: 显式刷新 tri-agent-gate'));
   assert.match(refreshStep, /if: \$\{\{ always\(\) && env\.PR_NUMBER && env\.HEAD_SHA \}\}/);

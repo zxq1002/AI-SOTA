@@ -15,7 +15,7 @@ import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { GitHubApi, REQUIRE_DEPLOY_LABEL } from './tri-agent-lib.mjs';
+import { appendEventBestEffort, appendEventsStepSummaryBestEffort, GitHubApi, REQUIRE_DEPLOY_LABEL } from './tri-agent-lib.mjs';
 import {
   classifyPull, deployRules, isDesignDeliveryPr, isRelatedIssuePr, listDeliveryPages, relatedIssueNumbers, requireDeployLabel,
 } from './tri-agent-delivery.mjs';
@@ -337,6 +337,139 @@ function issueComment({ issueNumber, deployedSha, version, runUrl, health, resul
   return `${lines.join('\n')}\n`;
 }
 
+export function emitDeployVerifyEvents({
+  eventsFile = process.env.TRI_AGENT_EVENTS_FILE ?? '',
+  deployedSha = '',
+  previousSha = null,
+  version = null,
+  health = null,
+  closedEntries = [],
+  failed = false,
+  issueNumbers = [],
+} = {}) {
+  if (!eventsFile) return;
+  const httpOk = typeof health?.http?.ok === 'boolean' ? health.http.ok : null;
+  const workerOk = typeof health?.worker?.ok === 'boolean' ? health.worker.ok : null;
+  if (failed) {
+    appendEventBestEffort(eventsFile, {
+      event: 'deploy_accepted',
+      issue: issueNumbers.length === 1 ? issueNumbers[0] : null,
+      head_sha: deployedSha || null,
+      phase: 'deploy',
+      stage: 'deploy',
+      actor_type: 'bot',
+      trigger_type: 'manual_deploy',
+      outcome: 'failed',
+      detail: {
+        deployed_sha: deployedSha || null,
+        previous_sha: previousSha || null,
+        version: version || null,
+        health_http_ok: httpOk,
+        health_worker_ok: workerOk,
+        associated_issues: issueNumbers,
+        job: 'verify-issues',
+      },
+    });
+    return;
+  }
+  const allPrs = [...new Set(closedEntries.flatMap((entry) => (entry.includedPrs || []).map((pr) => pr.number)).filter((n) => Number.isSafeInteger(n) && n > 0))];
+  if (!closedEntries.length) {
+    appendEventBestEffort(eventsFile, {
+      event: 'deploy_accepted',
+      head_sha: deployedSha || null,
+      phase: 'deploy',
+      stage: 'deploy',
+      actor_type: 'bot',
+      trigger_type: 'manual_deploy',
+      outcome: 'ok',
+      detail: {
+        deployed_sha: deployedSha || null,
+        previous_sha: previousSha || null,
+        version: version || null,
+        health_http_ok: httpOk,
+        health_worker_ok: workerOk,
+        associated_issues: issueNumbers,
+        associated_prs: allPrs,
+        job: 'verify-issues',
+      },
+    });
+    return;
+  }
+  for (const entry of closedEntries) {
+    const includedPrs = entry.includedPrs || [];
+    const prIds = includedPrs.map((pr) => pr.number);
+    const targets = includedPrs.length ? includedPrs : [entry.pr].filter(Boolean);
+    if (targets.length) {
+      for (const pr of targets) {
+        appendEventBestEffort(eventsFile, {
+          event: 'deploy_accepted',
+          issue: entry.issueNumber,
+          pr: pr.number,
+          head_sha: pr.head?.sha || null,
+          phase: 'deploy',
+          stage: 'deploy',
+          actor_type: 'bot',
+          trigger_type: 'manual_deploy',
+          outcome: 'ok',
+          detail: {
+            deployed_sha: deployedSha || null,
+            previous_sha: previousSha || null,
+            merge_commit_sha: pr.merge_commit_sha || null,
+            version: version || null,
+            health_http_ok: httpOk,
+            health_worker_ok: workerOk,
+            associated_prs: prIds.length ? prIds : allPrs,
+            associated_issues: issueNumbers,
+            job: 'verify-issues',
+          },
+        });
+      }
+    } else {
+      appendEventBestEffort(eventsFile, {
+        event: 'deploy_accepted',
+        issue: entry.issueNumber,
+        head_sha: deployedSha || null,
+        phase: 'deploy',
+        stage: 'deploy',
+        actor_type: 'bot',
+        trigger_type: 'manual_deploy',
+        outcome: 'ok',
+        detail: {
+          deployed_sha: deployedSha || null,
+          previous_sha: previousSha || null,
+          version: version || null,
+          health_http_ok: httpOk,
+          health_worker_ok: workerOk,
+          associated_issues: issueNumbers,
+          associated_prs: allPrs,
+          job: 'verify-issues',
+        },
+      });
+    }
+    if (entry.closed) {
+      appendEventBestEffort(eventsFile, {
+        event: 'issue_closed',
+        issue: entry.issueNumber,
+        pr: entry.pr?.number || null,
+        head_sha: entry.pr?.head?.sha || deployedSha || null,
+        phase: 'deploy',
+        stage: 'close',
+        actor_type: 'bot',
+        trigger_type: 'manual_deploy',
+        outcome: 'closed',
+        detail: {
+          close_mode: 'deploy_verified',
+          deployed_sha: deployedSha || null,
+          merge_commit_sha: entry.pr?.merge_commit_sha || null,
+          version: version || null,
+          associated_prs: prIds.length ? prIds : allPrs,
+          job: 'verify-issues',
+        },
+      });
+    }
+  }
+}
+
 async function main() {
   const dryRun = process.argv.includes('--dry-run');
   const repo = process.env.GITHUB_REPOSITORY;
@@ -416,7 +549,15 @@ async function main() {
         console.error(`❌ 回写 Issue #${issueNumber} 的待核验原因失败，保持打开：${error.message}`);
       }
     }
-    if (!dryRun) throw new Error('部署健康核验失败，保持关联 Issue 打开');
+    if (!dryRun) {
+      emitDeployVerifyEvents({
+        deployedSha, previousSha, version, health, failed: true, issueNumbers,
+      });
+      if (process.env.TRI_AGENT_EVENTS_FILE) {
+        appendEventsStepSummaryBestEffort(process.env.TRI_AGENT_EVENTS_FILE, { title: '部署验收与关单事件摘要' });
+      }
+      throw new Error('部署健康核验失败，保持关联 Issue 打开');
+    }
     return;
   }
 
@@ -437,6 +578,7 @@ async function main() {
     }
   }
 
+  const closedEntries = [];
   for (const issueNumber of issueNumbers) {
     const issue = api ? await api(`/repos/${repo}/issues/${issueNumber}`) : null;
     if (api && (issue?.number !== issueNumber || issue.state !== 'open' || issue.pull_request)) {
@@ -466,8 +608,13 @@ async function main() {
       await api(`/repos/${repo}/issues/${issueNumber}/comments`, { method: 'POST', body: { body } });
       if (result.close) {
         const final = await closeVerifiedIssue({ api, repo, issueNumber, resolve, automatic, verifyRelease });
-        if (final.close) report(`✅ 已关闭 Issue #${issueNumber}`);
-        else {
+        if (final.close) {
+          const includedPrs = Array.isArray(final.linked)
+            ? final.linked.filter((pr) => isAncestor(pr.merge_commit_sha, deployedSha))
+            : [];
+          closedEntries.push({ issueNumber, closed: true, pr: final.pr, includedPrs });
+          report(`✅ 已关闭 Issue #${issueNumber}`);
+        } else {
           await api(`/repos/${repo}/issues/${issueNumber}/comments`, {
             method: 'POST', body: { body: `**保持打开**：${final.reason}` },
           });
@@ -479,6 +626,14 @@ async function main() {
     } catch (error) {
       console.error(`❌ 回写 Issue #${issueNumber} 失败，保持打开：${error.message}`);
       throw error;
+    }
+  }
+  if (!dryRun) {
+    emitDeployVerifyEvents({
+      deployedSha, previousSha, version, health, closedEntries, failed: false, issueNumbers,
+    });
+    if (process.env.TRI_AGENT_EVENTS_FILE) {
+      appendEventsStepSummaryBestEffort(process.env.TRI_AGENT_EVENTS_FILE, { title: '部署验收与关单事件摘要' });
     }
   }
 }

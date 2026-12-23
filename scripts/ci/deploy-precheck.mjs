@@ -13,7 +13,7 @@
 import { execFileSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { GitHubApi, parseManualVerification } from './tri-agent-lib.mjs';
+import { appendEventBestEffort, appendEventsStepSummaryBestEffort, GitHubApi, parseManualVerification } from './tri-agent-lib.mjs';
 import { discoverReleaseIssues, parseIssueNumbers, releaseCommits } from './verify-deploy-issues.mjs';
 
 export const DEPLOY_WORKFLOW_PATH = '.github/workflows/deploy.yml';
@@ -199,7 +199,9 @@ function confirmBusinessScope(located, targetSha, explicit, cwd) {
 export async function runDeployPrecheck({
   env = process.env, api, repo = env.GITHUB_REPOSITORY, cwd = process.cwd(),
   now = () => new Date().toISOString(), maxPages = 10,
+  eventsFile = env.TRI_AGENT_EVENTS_FILE ?? '',
 } = {}) {
+  const startedMs = Date.now();
   if (!api) {
     api = new GitHubApi({ repo, token: env.GITHUB_TOKEN || env.GH_TOKEN });
   }
@@ -313,6 +315,50 @@ export async function runDeployPrecheck({
         ? commentTargets.map((number) => `#${number}`).join('、')
         : (locationError ? '无（未定位到打开的关联 Issue，仅运行摘要/日志留痕）' : '无（无待核验项，不写入 Issue 评论）')}`,
     ].join('\n');
+    if (eventsFile) {
+      const durationMs = Math.max(0, Date.now() - startedMs);
+      const issueIds = verified.map((entry) => entry.number);
+      const targets = issueIds.length ? issueIds : [null];
+      for (const issueId of targets) {
+        appendEventBestEffort(eventsFile, {
+          event: 'deploy_precheck',
+          issue: issueId,
+          head_sha: targetSha,
+          phase: 'deploy',
+          stage: 'precheck',
+          actor_type: 'human',
+          trigger_type: 'manual_force_skip',
+          duration_ms: durationMs,
+          outcome: 'forced-skip',
+          detail: {
+            deploy_mode: located.mode,
+            previous_sha: located.previousSha,
+            target_sha: targetSha,
+            force_skip: true,
+            pending_verification_count: pendingIssues.length,
+            associated_issues: issueIds,
+            job: 'precheck',
+          },
+        });
+      }
+      appendEventBestEffort(eventsFile, {
+        event: 'human_intervention',
+        issue: issueIds.length === 1 ? issueIds[0] : null,
+        head_sha: targetSha,
+        phase: 'deploy',
+        stage: 'precheck',
+        actor_type: 'human',
+        trigger_type: 'manual_force_skip',
+        outcome: 'recorded',
+        detail: {
+          intervention_kind: 'manual_force_skip',
+          force_skip: true,
+          pending_verification_count: pendingIssues.length,
+          associated_issues: issueIds,
+          job: 'precheck',
+        },
+      });
+    }
     return {
       ok: true, outcome: 'forced-skip', targetSha, mode: located.mode, previousSha: located.previousSha,
       issueNumbers: verified.map((entry) => entry.number), pendingIssues, skipped: located.skipped,
@@ -333,6 +379,32 @@ export async function runDeployPrecheck({
       '',
       '请在 Issue「维护者预核验」段完成核验并将对应 `- [ ]` 改为 `- [x]` 后重新触发部署；确需绕过时由维护者在工作流显式启用强制跳过并填写原因。此次正常拦截不触发生产部署故障告警。',
     ].join('\n');
+    if (eventsFile) {
+      const durationMs = Math.max(0, Date.now() - startedMs);
+      const issueIds = verified.map((entry) => entry.number);
+      for (const issueId of (issueIds.length ? issueIds : [null])) {
+        appendEventBestEffort(eventsFile, {
+          event: 'deploy_precheck',
+          issue: issueId,
+          head_sha: targetSha,
+          phase: 'deploy',
+          stage: 'precheck',
+          actor_type: 'human',
+          trigger_type: 'manual_deploy',
+          duration_ms: durationMs,
+          outcome: 'blocked',
+          detail: {
+            deploy_mode: located.mode,
+            previous_sha: located.previousSha,
+            target_sha: targetSha,
+            force_skip: false,
+            pending_verification_count: pendingIssues.length,
+            associated_issues: issueIds,
+            job: 'precheck',
+          },
+        });
+      }
+    }
     return {
       ok: false, outcome: 'blocked', targetSha, mode: located.mode, previousSha: located.previousSha,
       issueNumbers: verified.map((entry) => entry.number), pendingIssues, skipped: located.skipped, summary,
@@ -346,6 +418,32 @@ export async function runDeployPrecheck({
     `- 目标提交：\`${targetSha}\``,
     '- 结论：关联 Issue 均无未确认的人工核验项',
   ].join('\n');
+  if (eventsFile) {
+    const durationMs = Math.max(0, Date.now() - startedMs);
+    const issueIds = verified.map((entry) => entry.number);
+    for (const issueId of (issueIds.length ? issueIds : [null])) {
+      appendEventBestEffort(eventsFile, {
+        event: 'deploy_precheck',
+        issue: issueId,
+        head_sha: targetSha,
+        phase: 'deploy',
+        stage: 'precheck',
+        actor_type: 'human',
+        trigger_type: 'manual_deploy',
+        duration_ms: durationMs,
+        outcome: 'pass',
+        detail: {
+          deploy_mode: located.mode,
+          previous_sha: located.previousSha,
+          target_sha: targetSha,
+          force_skip: false,
+          pending_verification_count: 0,
+          associated_issues: issueIds,
+          job: 'precheck',
+        },
+      });
+    }
+  }
   return {
     ok: true, outcome: 'pass', targetSha, mode: located.mode, previousSha: located.previousSha,
     issueNumbers: verified.map((entry) => entry.number), pendingIssues: [], skipped: located.skipped, summary,
@@ -363,6 +461,9 @@ async function main() {
       appendFileSync(process.env.GITHUB_OUTPUT, `previous_sha=${result.previousSha}\n`);
     }
     writeSummary(result.summary);
+    if (process.env.TRI_AGENT_EVENTS_FILE) {
+      appendEventsStepSummaryBestEffort(process.env.TRI_AGENT_EVENTS_FILE, { title: '部署预检事件摘要' });
+    }
     console.log(result.summary);
     if (!result.ok) {
       console.error('❌ 部署前人工核验检查未通过：存在未确认的人工核验项，已阻断部署');

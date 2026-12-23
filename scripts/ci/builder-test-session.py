@@ -1314,6 +1314,51 @@ def _run_antigravity_acp_turn(
             shutil.rmtree(acp_home, ignore_errors=True)
 
 
+KNOWN_OPS = ("js-check", "py-check", "test-file", "test-all")
+
+
+def _write_stats_best_effort(stats_out: str | None, payload: dict[str, Any]) -> None:
+    """将自测会话统计 JSON 旁路落盘；写入失败仅告警，绝不中断主流程。"""
+    if not stats_out:
+        return
+    try:
+        parent = os.path.dirname(os.path.abspath(stats_out))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(stats_out, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+    except Exception as exc:
+        print(f"[builder-test] 自测统计写入失败（已降级忽略）：{type(exc).__name__}", file=sys.stderr)
+
+
+def _fallback_stats_payload(
+    *,
+    stage: str,
+    phase: str,
+    run_id: int,
+    run_attempt: int,
+    reason: str,
+) -> dict[str, Any]:
+    return {
+        "schema": 1,
+        "stage": _sanitize_field(stage),
+        "phase": _sanitize_field(phase),
+        "run_id": int(run_id) if isinstance(run_id, int) and run_id > 0 else None,
+        "run_attempt": int(run_attempt) if isinstance(run_attempt, int) and run_attempt > 0 else None,
+        "status": "fallback_plain",
+        "fallback_reason": _sanitize_field(reason, "session_unavailable"),
+        "calls": None,
+        "total_duration_ms": None,
+        "queue_wait_ms": None,
+        "pass_count": None,
+        "test_failed_count": None,
+        "busy_count": None,
+        "other_count": None,
+        "by_op": {},
+    }
+
+
 def _run_with_session(
     *,
     stage: str,
@@ -1330,6 +1375,7 @@ def _run_with_session(
     plain_run: Callable[[], int],
     build_launch: LaunchBuilder | None = None,
     custom_run: CustomSessionRunner | None = None,
+    stats_out: str | None = None,
 ) -> int:
     """建立独占控制会话与私有桥接套接字，按 CLI 适配器启动进程并在退出后复核快照。"""
     ctrl_sock: socket.socket | None = None
@@ -1345,6 +1391,13 @@ def _run_with_session(
                 ctrl_sock.close()
             except OSError:
                 pass
+        _write_stats_best_effort(
+            stats_out,
+            _fallback_stats_payload(
+                stage=stage, phase=phase, run_id=run_id, run_attempt=run_attempt,
+                reason=f"handshake_{type(exc).__name__}",
+            ),
+        )
         print(f"[builder-test] 控制握手不可用（{type(exc).__name__}），降级为原 CI 路径", file=sys.stderr)
         return plain_run()
 
@@ -1355,6 +1408,13 @@ def _run_with_session(
         except OSError:
             pass
         cat = _sanitize_field(handshake_resp.get("category") if isinstance(handshake_resp, dict) else "", "ADMISSION_DENIED")
+        _write_stats_best_effort(
+            stats_out,
+            _fallback_stats_payload(
+                stage=stage, phase=phase, run_id=run_id, run_attempt=run_attempt,
+                reason=cat,
+            ),
+        )
         print(f"[builder-test] 控制准入未放行（category={cat}），降级为原 CI 路径", file=sys.stderr)
         return plain_run()
 
@@ -1368,11 +1428,19 @@ def _run_with_session(
     stats_lock = threading.Lock()
     stats: dict[str, Any] = {
         "calls": 0,
+        "pass_count": 0,
+        "test_failed_count": 0,
+        "busy_count": 0,
+        "other_count": 0,
+        "total_duration_ms": 0,
+        "queue_wait_ms": None,
+        "by_op": {},
         "last_op": "-",
         "last_category": "-",
         "last_exit": "-",
         "last_test_snapshot_sha256": "-",
     }
+    stats_written = False
     stop_event = threading.Event()
     proc_state: dict[str, Any] = {"proc": None}
 
@@ -1426,12 +1494,57 @@ def _run_with_session(
             else:
                 forwarded = {"type": "cancel", "request_id": request_id}
 
+            t0 = time.monotonic()
             resp = client.request(forwarded, timeout=10 if msg_type == "cancel" else BRIDGE_CALL_TIMEOUT_SEC)
+            elapsed_ms = max(0, int(round((time.monotonic() - t0) * 1000)))
             if msg_type == "run":
+                raw_dur = resp.get("duration_ms")
+                call_dur_ms = (
+                    raw_dur
+                    if (isinstance(raw_dur, int) and not isinstance(raw_dur, bool) and raw_dur >= 0)
+                    else elapsed_ms
+                )
+                raw_qw = resp.get("queue_wait_ms")
+                call_qw_ms = (
+                    raw_qw
+                    if (isinstance(raw_qw, int) and not isinstance(raw_qw, bool) and raw_qw >= 0)
+                    else None
+                )
+                cat = _sanitize_field(resp.get("category"))
+                op_sanitized = _sanitize_field(forwarded["op"])
+                op_key = op_sanitized if op_sanitized in KNOWN_OPS else "other"
                 with stats_lock:
                     stats["calls"] += 1
-                    stats["last_op"] = _sanitize_field(forwarded["op"])
-                    stats["last_category"] = _sanitize_field(resp.get("category"))
+                    stats["total_duration_ms"] += call_dur_ms
+                    if call_qw_ms is not None:
+                        stats["queue_wait_ms"] = (stats["queue_wait_ms"] or 0) + call_qw_ms
+                    op_bucket = stats["by_op"].setdefault(op_key, {
+                        "calls": 0,
+                        "pass": 0,
+                        "test_failed": 0,
+                        "busy": 0,
+                        "other": 0,
+                        "duration_ms": 0,
+                        "queue_wait_ms": None,
+                    })
+                    op_bucket["calls"] += 1
+                    op_bucket["duration_ms"] += call_dur_ms
+                    if call_qw_ms is not None:
+                        op_bucket["queue_wait_ms"] = (op_bucket["queue_wait_ms"] or 0) + call_qw_ms
+                    if cat == "PASS":
+                        stats["pass_count"] += 1
+                        op_bucket["pass"] += 1
+                    elif cat == "TEST_FAILED":
+                        stats["test_failed_count"] += 1
+                        op_bucket["test_failed"] += 1
+                    elif cat == "BUSY":
+                        stats["busy_count"] += 1
+                        op_bucket["busy"] += 1
+                    else:
+                        stats["other_count"] += 1
+                        op_bucket["other"] += 1
+                    stats["last_op"] = op_sanitized
+                    stats["last_category"] = cat
                     exit_code = resp.get("exit_code")
                     stats["last_exit"] = (
                         str(exit_code) if (isinstance(exit_code, int) and not isinstance(exit_code, bool)) else "-"
@@ -1534,6 +1647,28 @@ def _run_with_session(
                 final_snapshot_sha256 = vsha
 
         with stats_lock:
+            stats_payload = {
+                "schema": 1,
+                "stage": _sanitize_field(stage),
+                "phase": _sanitize_field(phase),
+                "run_id": int(run_id) if isinstance(run_id, int) and run_id > 0 else None,
+                "run_attempt": int(run_attempt) if isinstance(run_attempt, int) and run_attempt > 0 else None,
+                "status": "ok" if stats["calls"] > 0 else "no_calls",
+                "calls": stats["calls"],
+                "total_duration_ms": stats["total_duration_ms"],
+                "queue_wait_ms": stats["queue_wait_ms"],
+                "pass_count": stats["pass_count"],
+                "test_failed_count": stats["test_failed_count"],
+                "busy_count": stats["busy_count"],
+                "other_count": stats["other_count"],
+                "by_op": stats["by_op"],
+                "last_op": stats["last_op"],
+                "last_category": stats["last_category"],
+                "last_exit": stats["last_exit"],
+                "verify_snapshot": verify_status,
+                "last_test_snapshot_sha256": stats["last_test_snapshot_sha256"],
+                "final_snapshot_sha256": final_snapshot_sha256,
+            }
             print(
                 f"[builder-test] session stage={_sanitize_field(stage)} calls={stats['calls']} "
                 f"last_op={stats['last_op']} last_category={stats['last_category']} "
@@ -1541,8 +1676,34 @@ def _run_with_session(
                 f"verify_snapshot={verify_status} final_snapshot_sha256={final_snapshot_sha256}",
                 file=sys.stderr,
             )
+        _write_stats_best_effort(stats_out, stats_payload)
+        stats_written = True
         return exit_code
     finally:
+        if not stats_written and stats_out:
+            with stats_lock:
+                _write_stats_best_effort(stats_out, {
+                    "schema": 1,
+                    "stage": _sanitize_field(stage),
+                    "phase": _sanitize_field(phase),
+                    "run_id": int(run_id) if isinstance(run_id, int) and run_id > 0 else None,
+                    "run_attempt": int(run_attempt) if isinstance(run_attempt, int) and run_attempt > 0 else None,
+                    "status": "ok" if stats["calls"] > 0 else "no_calls",
+                    "calls": stats["calls"],
+                    "total_duration_ms": stats["total_duration_ms"],
+                    "queue_wait_ms": stats["queue_wait_ms"],
+                    "pass_count": stats["pass_count"],
+                    "test_failed_count": stats["test_failed_count"],
+                    "busy_count": stats["busy_count"],
+                    "other_count": stats["other_count"],
+                    "by_op": stats["by_op"],
+                    "last_op": stats["last_op"],
+                    "last_category": stats["last_category"],
+                    "last_exit": stats["last_exit"],
+                    "verify_snapshot": "SKIPPED",
+                    "last_test_snapshot_sha256": stats["last_test_snapshot_sha256"],
+                    "final_snapshot_sha256": "-",
+                })
         stop_event.set()
         if is_main_thread and old_sigterm is not None:
             signal.signal(signal.SIGTERM, old_sigterm)
@@ -1571,13 +1732,22 @@ def run_opencode_with_session(
     control_socket: str = CONTROL_SOCKET,
     mcp_script: str = MCP_SCRIPT,
     python_bin: str | None = None,
+    stats_out: str | None = None,
 ) -> int:
     """运行受控 OpenCode 会话；入口未就绪或握手被拒时安全回退无 MCP 的原配置。"""
     if stage not in ("build", "revise") or phase != "code" or run_id <= 0 or run_attempt <= 0:
+        _write_stats_best_effort(
+            stats_out,
+            _fallback_stats_payload(stage=stage, phase=phase, run_id=run_id, run_attempt=run_attempt, reason="non_target_stage"),
+        )
         print("[builder-test] 非目标阶段或运行参数，保持无本地工具原路径", file=sys.stderr)
         return _run_plain_opencode(opencode_cmd, workdir, out_file, log_file, build_opencode_base_config())
 
     if not os.path.isfile(mcp_script):
+        _write_stats_best_effort(
+            stats_out,
+            _fallback_stats_payload(stage=stage, phase=phase, run_id=run_id, run_attempt=run_attempt, reason="missing_mcp_script"),
+        )
         print("[builder-test] 未检测到本地 MCP 程序，保持原路径", file=sys.stderr)
         return _run_plain_opencode(opencode_cmd, workdir, out_file, log_file, build_opencode_base_config())
 
@@ -1608,6 +1778,7 @@ def run_opencode_with_session(
             opencode_cmd, workdir, out_file, log_file, build_opencode_base_config()
         ),
         build_launch=build_launch,
+        stats_out=stats_out,
     )
 
 
@@ -1626,17 +1797,30 @@ def run_codex_with_session(
     control_socket: str = CONTROL_SOCKET,
     mcp_script: str = MCP_SCRIPT,
     python_bin: str | None = None,
+    stats_out: str | None = None,
 ) -> int:
     """运行受控 Codex 会话；入口未就绪或握手被拒时回退原始 exec 参数与用户配置。"""
     if stage not in ("build", "revise") or phase != "code" or run_id <= 0 or run_attempt <= 0:
+        _write_stats_best_effort(
+            stats_out,
+            _fallback_stats_payload(stage=stage, phase=phase, run_id=run_id, run_attempt=run_attempt, reason="non_target_stage"),
+        )
         print("[builder-test] 非目标阶段或运行参数，保持无本地工具原路径", file=sys.stderr)
         return _run_plain_codex(codex_cmd, workdir, out_file, log_file, prompt_file)
 
     if not os.path.isfile(mcp_script):
+        _write_stats_best_effort(
+            stats_out,
+            _fallback_stats_payload(stage=stage, phase=phase, run_id=run_id, run_attempt=run_attempt, reason="missing_mcp_script"),
+        )
         print("[builder-test] 未检测到本地 MCP 程序，保持原路径", file=sys.stderr)
         return _run_plain_codex(codex_cmd, workdir, out_file, log_file, prompt_file)
 
     if len(codex_cmd) < 2 or codex_cmd[1] != "exec":
+        _write_stats_best_effort(
+            stats_out,
+            _fallback_stats_payload(stage=stage, phase=phase, run_id=run_id, run_attempt=run_attempt, reason="invalid_codex_cmd"),
+        )
         print("[builder-test] Codex 会话命令缺少 exec 子命令，保持原路径", file=sys.stderr)
         return _run_plain_codex(codex_cmd, workdir, out_file, log_file, prompt_file)
 
@@ -1664,6 +1848,7 @@ def run_codex_with_session(
         python_bin=python_bin,
         plain_run=lambda: _run_plain_codex(codex_cmd, workdir, out_file, log_file, prompt_file),
         build_launch=build_launch,
+        stats_out=stats_out,
     )
 
 
@@ -1682,16 +1867,25 @@ def run_antigravity_with_session(
     control_socket: str = CONTROL_SOCKET,
     mcp_script: str = MCP_SCRIPT,
     python_bin: str | None = None,
+    stats_out: str | None = None,
 ) -> int:
     """运行受控 Antigravity ACP 会话；入口未就绪或握手被拒时回退原 --print 路径。"""
     def plain_run() -> int:
         return _run_plain_antigravity(agy_bin, workdir, prompt_file, out_file, log_file)
 
     if stage not in ("build", "revise") or phase != "code" or run_id <= 0 or run_attempt <= 0:
+        _write_stats_best_effort(
+            stats_out,
+            _fallback_stats_payload(stage=stage, phase=phase, run_id=run_id, run_attempt=run_attempt, reason="non_target_stage"),
+        )
         print("[builder-test] 非目标阶段或运行参数，保持无本地工具原路径", file=sys.stderr)
         return plain_run()
 
     if not os.path.isfile(mcp_script):
+        _write_stats_best_effort(
+            stats_out,
+            _fallback_stats_payload(stage=stage, phase=phase, run_id=run_id, run_attempt=run_attempt, reason="missing_mcp_script"),
+        )
         print("[builder-test] 未检测到本地 MCP 程序，保持原路径", file=sys.stderr)
         return plain_run()
 
@@ -1734,6 +1928,7 @@ def run_antigravity_with_session(
         python_bin=python_bin,
         plain_run=plain_run,
         custom_run=custom_run,
+        stats_out=stats_out,
     )
 
 
@@ -1749,6 +1944,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--log", required=True)
     parser.add_argument("--runner-temp", default="")
     parser.add_argument("--stdin-file", default="")
+    parser.add_argument("--stats-out", default="")
     parser.add_argument("cmd", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     cmd = list(args.cmd)
@@ -1757,6 +1953,7 @@ def main(argv: list[str] | None = None) -> int:
     if not cmd:
         print("缺少要执行的 Builder CLI 命令", file=sys.stderr)
         return 2
+    stats_out = args.stats_out or None
     # 生产 CLI 强制只使用硬编码系统控制路径，不从环境或命令行读取路径覆写。
     if args.cli == "codex":
         if not args.stdin_file or not os.path.isfile(args.stdin_file):
@@ -1775,6 +1972,7 @@ def main(argv: list[str] | None = None) -> int:
             runner_temp=args.runner_temp or None,
             control_socket=CONTROL_SOCKET,
             mcp_script=MCP_SCRIPT,
+            stats_out=stats_out,
         )
     if args.cli == "antigravity":
         if not args.stdin_file or not os.path.isfile(args.stdin_file):
@@ -1796,6 +1994,7 @@ def main(argv: list[str] | None = None) -> int:
             runner_temp=args.runner_temp or None,
             control_socket=CONTROL_SOCKET,
             mcp_script=MCP_SCRIPT,
+            stats_out=stats_out,
         )
     return run_opencode_with_session(
         stage=args.stage,
@@ -1809,6 +2008,7 @@ def main(argv: list[str] | None = None) -> int:
         runner_temp=args.runner_temp or None,
         control_socket=CONTROL_SOCKET,
         mcp_script=MCP_SCRIPT,
+        stats_out=stats_out,
     )
 
 

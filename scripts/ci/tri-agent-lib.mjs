@@ -14,8 +14,10 @@
  *   post-status     仅在目标 SHA 仍是 PR 当前 head 时写入 Commit Status
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { stripVTControlCharacters } from 'node:util';
 import { inflateRawSync } from 'node:zlib';
 
 export const AGENTS = ['codex', 'antigravity', 'opencode'];
@@ -1706,6 +1708,642 @@ export function slugifyTitle(title) {
   return ascii || 'plan';
 }
 
+// ---------- 结构化运行事件（schema: 1，零 npm 依赖，只追加 JSONL） ----------
+
+export const EVENT_SCHEMA = 1;
+export const EVENT_FIELDS = [
+  'schema',
+  'ts_utc',
+  'event',
+  'issue',
+  'pr',
+  'head_sha',
+  'phase',
+  'stage',
+  'actor_type',
+  'builder',
+  'reviewer',
+  'trigger_type',
+  'run_id',
+  'run_attempt',
+  'ci_run_id',
+  'duration_ms',
+  'outcome',
+  'detail',
+];
+export const EVENT_PHASES = ['design', 'code', 'deploy'];
+export const EVENT_STAGES = [
+  'build',
+  'revise',
+  'review',
+  'archive',
+  'ci_wait',
+  'ci_fix',
+  'auto_merge',
+  'precheck',
+  'deploy',
+  'close',
+];
+export const EVENT_ACTOR_TYPES = ['bot', 'human'];
+export const EVENT_NAMES = [
+  'run_prepared',
+  'stage_completed',
+  'builder_selftest_summary',
+  'pr_published',
+  'ci_wait_completed',
+  'ci_fix_dispatched',
+  'ci_fix_published',
+  'review_archived',
+  'review_paused',
+  'revision_dispatched',
+  'quota_paused',
+  'human_intervention',
+  'pr_merged',
+  'auto_handoff_dispatched',
+  'deploy_precheck',
+  'deploy_accepted',
+  'issue_closed',
+];
+export const EVENT_TRIGGER_TYPES = [
+  'auto_issue',
+  'auto_design_handoff',
+  'auto_publish',
+  'auto_revision',
+  'auto_ci_fix',
+  'auto_merge',
+  'manual_dispatch',
+  'manual_review_pr',
+  'manual_full_review',
+  'manual_resume_head_sha',
+  'manual_supplement_design',
+  'manual_push',
+  'manual_merge',
+  'manual_deploy',
+  'manual_force_skip',
+  'no_deploy_close',
+];
+export const SELFTEST_OP_KEYS = ['js-check', 'py-check', 'test-file', 'test-all', 'other'];
+export const SELFTEST_STATS_STATUSES = ['ok', 'no_calls', 'fallback_plain', 'collection_failed'];
+
+// 与 src/lib/rules-builtin.js 保持一致的零依赖脱敏辅助校验。
+const EVENT_PLACEHOLDER_RE = /^(?:x{3,}|\*{3,}|\.{3,}|-+|<.*|\$\{.*|\{\{.*|%.*|your[_-]?.*|my[_-]?.*|example.*|sample.*|changeme|change[_-]?me|placeholder|redacted|null|none|nil|true|false|undefined|string|str|required|optional|secret|password|passwd|pass|pwd|token|口令|密码|\[已脱敏.*)$/i;
+const EVENT_ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/;
+const EVENT_SHA40_RE = /^[0-9a-f]{40}$/;
+
+function eventValidIdCard(id) {
+  const w = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2];
+  const codes = '10X98765432';
+  let sum = 0;
+  for (let i = 0; i < 17; i++) sum += Number(id[i]) * w[i];
+  return codes[sum % 11] === id[17].toUpperCase();
+}
+
+function eventLuhn(num) {
+  let sum = 0;
+  let dbl = false;
+  for (let i = num.length - 1; i >= 0; i--) {
+    let d = Number(num[i]);
+    if (dbl) { d *= 2; if (d > 9) d -= 9; }
+    sum += d;
+    dbl = !dbl;
+  }
+  return sum % 10 === 0;
+}
+
+function eventIpOctets(s) {
+  const parts = s.split('.');
+  if (parts.length !== 4) return null;
+  const nums = parts.map(Number);
+  return nums.every((n, i) => Number.isInteger(n) && n >= 0 && n <= 255 && String(n) === parts[i]) ? nums : null;
+}
+
+/**
+ * 零依赖事件短字段脱敏：剥离 ANSI/控制字符，并对全部 13 类内置敏感信息规则及
+ * Bearer/Basic 认证头做掩码处理，最后按 maxLen 截断。
+ */
+export function sanitizeEventString(value, maxLen = 160) {
+  if (value === null || value === undefined) return null;
+  const limit = Number.isInteger(maxLen) && maxLen > 0 ? maxLen : 160;
+  let text = stripVTControlCharacters(String(value))
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[\x00-\x1f\x7f]/g, ' ')
+    // 1. 私钥块
+    .replace(/-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z]+ )?PRIVATE KEY-----/g, '[已脱敏:私钥]')
+    // 认证头
+    .replace(/\b(?:Bearer|Basic)\s+[^\s,;]+/gi, '[已脱敏]')
+    // 2. 云厂商 AccessKey
+    .replace(/\b(?:(?:AKIA|ASIA)[0-9A-Z]{16}|LTAI[0-9A-Za-z]{12,20}|AKID[0-9A-Za-z]{32})\b/g, (m) => `${m.slice(0, 4)}[已脱敏]`)
+    // 3. 代码托管令牌
+    .replace(/\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,}|glpat-[A-Za-z0-9_-]{20,})\b/g, (m) => `${m.split(/[_-]/)[0]}_[已脱敏]`)
+    // 4. 模型服务 API Key
+    .replace(/\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{24,}|AIza[0-9A-Za-z_-]{35})(?![A-Za-z0-9_-])/g, (m) => `${m.startsWith('AIza') ? 'AIza' : 'sk-'}[已脱敏]`)
+    // 5. Slack / 飞书 / 钉钉 / 企微机器人凭据
+    .replace(/\bxox[abprs]-[A-Za-z0-9-]{10,}|https:\/\/(?:open\.feishu\.cn\/open-apis\/bot\/v2\/hook|oapi\.dingtalk\.com\/robot\/send\?access_token=|qyapi\.weixin\.qq\.com\/cgi-bin\/webhook\/send\?key=)[/]?[A-Za-z0-9-]{16,}/g, (m) => (m.startsWith('xox') ? `${m.slice(0, 5)}[已脱敏]` : m.replace(/[A-Za-z0-9-]{16,}$/, '[已脱敏]')))
+    // 6. JWT
+    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, '[已脱敏:JWT]')
+    // 7. URL 内嵌账号密码
+    .replace(/\b([a-z][a-z0-9+.-]{1,20}:\/\/)([^\s:/@'"`]{1,64}):([^\s@/'"`]{1,128})@/gi, (m, scheme, user, pass) => (
+      !EVENT_PLACEHOLDER_RE.test(pass) && pass !== '****' ? `${scheme}${user}:****@` : m
+    ))
+    // 8. 密码 / 密钥赋值
+    .replace(/(\b(?:password|passwd|pwd|secret|client_secret|secret_key|access_key|access_token|refresh_token|api_key|apikey|auth_token|private_key|token)\b|密码|口令|密钥)(\s*["']?\s*(?:[:=：]|=>)\s*["']?)([^\s"'`,;，；<>()[\]{}|]{6,128})/gi, (m, key, sep, val) => {
+      if (EVENT_PLACEHOLDER_RE.test(val)) return m;
+      if (/^[A-Za-z_]+$/.test(val) && val.length < 16) return m;
+      if (/^[A-Za-z_][\w]*(?:\.[A-Za-z_][\w]*)+(?:\(.*)?$/.test(val)) return m;
+      if (/^[\u3400-\u9fff]/.test(val)) return m;
+      return `${key}${sep}******`;
+    })
+    // 9. 居民身份证号
+    .replace(/(?<![0-9A-Za-z])[1-9]\d{5}(?:18|19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?![0-9A-Za-z])/g, (m) => (
+      eventValidIdCard(m) ? `${m.slice(0, 3)}***********${m.slice(-4)}` : m
+    ))
+    // 10. 手机号码
+    .replace(/(?<![\d.\-/])(?:\+?86[- ]?)?1[3-9]\d{9}(?![\d.\-/])/g, (m) => {
+      const d = m.slice(-11);
+      return `${m.slice(0, m.length - 11)}${d.slice(0, 3)}****${d.slice(-4)}`;
+    })
+    // 11. 银行卡号
+    .replace(/(?<![\d.])[3-6]\d{3}(?:[ -]?\d){12,15}(?![\d.]|[ -]\d)/g, (m) => {
+      const d = m.replace(/[ -]/g, '');
+      return d.length >= 16 && d.length <= 19 && eventLuhn(d)
+        ? `${d.slice(0, 4)}${'*'.repeat(Math.max(1, d.length - 8))}${d.slice(-4)}`
+        : m;
+    })
+    // 12. 电子邮箱
+    .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,24}\b/g, (m) => {
+      const [local, domain] = m.split('@');
+      if (/^git$/i.test(local)) return m;
+      if (/^(?:no-?reply|donotreply|user|username|someone|test|foo|name)$/i.test(local)) return m;
+      if (/(^|\.)(?:example\.(?:com|org|net)|example|test|localhost|invalid|users\.noreply\.github\.com)$/i.test(domain)) return m;
+      if (/\.(?:png|jpe?g|gif|svg|webp|js|css|md)$/i.test(domain)) return m;
+      return `${local[0]}***@${domain}`;
+    })
+    // 13. IPv4 地址
+    .replace(/(?<!(?:[\d.]|[^/]\/|[vV]))(?:\d{1,3}\.){3}\d{1,3}(?![\d.]|\/\d)/g, (m) => {
+      const o = eventIpOctets(m);
+      if (!o) return m;
+      if (o[0] === 127 || o[0] === 0 || o[0] >= 224) return m;
+      if (o[3] === 0 || o[3] === 255) return m;
+      if ((o[0] === 192 && o[1] === 0 && o[2] === 2)
+        || (o[0] === 198 && o[1] === 51 && o[2] === 100)
+        || (o[0] === 203 && o[1] === 0 && o[2] === 113)) return m;
+      return `${o[0]}.*.*.*`;
+    })
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text) return null;
+  if (text.length > limit) {
+    text = text.slice(0, Math.max(0, limit - 1)).trimEnd() + '…';
+  }
+  return text;
+}
+
+const posIntOrNull = (value) => {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+};
+
+const nonNegIntOrNull = (value) => {
+  if (value === null || value === undefined || value === '') return null;
+  if (typeof value === 'boolean') return null;
+  const n = Number(value);
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+};
+
+const intOrNull = (value) => {
+  if (value === null || value === undefined || value === '') return null;
+  if (typeof value === 'boolean') return null;
+  const n = Number(value);
+  return Number.isSafeInteger(n) ? n : null;
+};
+
+const boolOrNull = (value) => (typeof value === 'boolean' ? value : null);
+const sha40OrNull = (value) => (typeof value === 'string' && EVENT_SHA40_RE.test(value) ? value : null);
+const isoUtcOrNull = (value) => (typeof value === 'string' && EVENT_ISO_UTC_RE.test(value) ? value : null);
+const enumOrNull = (allowed, value) => (typeof value === 'string' && allowed.includes(value) ? value : null);
+const shortStrOrNull = (max = 80) => (value) => sanitizeEventString(value, max);
+
+const posIntArray = (value) => {
+  if (!Array.isArray(value)) return null;
+  const out = [...new Set(value.map(posIntOrNull).filter((v) => v !== null))].slice(0, 100);
+  return out;
+};
+
+const agentArray = (value) => {
+  if (!Array.isArray(value)) return null;
+  return [...new Set(value.filter((v) => typeof v === 'string' && AGENTS.includes(v)))];
+};
+
+function sanitizeByOp(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = {};
+  for (const [key, entry] of Object.entries(raw)) {
+    const opKey = SELFTEST_OP_KEYS.includes(key) ? key : 'other';
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const prev = out[opKey] || {
+      calls: 0,
+      pass: 0,
+      test_failed: 0,
+      busy: 0,
+      other: 0,
+      duration_ms: 0,
+      queue_wait_ms: null,
+    };
+    prev.calls += nonNegIntOrNull(entry.calls) ?? 0;
+    prev.pass += nonNegIntOrNull(entry.pass) ?? 0;
+    prev.test_failed += nonNegIntOrNull(entry.test_failed) ?? 0;
+    prev.busy += nonNegIntOrNull(entry.busy) ?? 0;
+    prev.other += nonNegIntOrNull(entry.other) ?? 0;
+    prev.duration_ms += nonNegIntOrNull(entry.duration_ms) ?? 0;
+    const qw = nonNegIntOrNull(entry.queue_wait_ms);
+    if (qw !== null) prev.queue_wait_ms = (prev.queue_wait_ms ?? 0) + qw;
+    out[opKey] = prev;
+  }
+  return out;
+}
+
+// detail 字段严格白名单；刻意排除 source / code / diff / patch / prompt / body / token / secret / log / stdout / stderr 等。
+export const DETAIL_WHITELIST = {
+  // 自测统计
+  stats_status: (v) => enumOrNull(SELFTEST_STATS_STATUSES, v),
+  calls: nonNegIntOrNull,
+  total_duration_ms: nonNegIntOrNull,
+  queue_wait_ms: nonNegIntOrNull,
+  pass_count: nonNegIntOrNull,
+  test_failed_count: nonNegIntOrNull,
+  busy_count: nonNegIntOrNull,
+  other_count: nonNegIntOrNull,
+  by_op: sanitizeByOp,
+  verify_snapshot: shortStrOrNull(32),
+  last_op: shortStrOrNull(32),
+  last_category: shortStrOrNull(32),
+  fallback_reason: shortStrOrNull(64),
+  exit_code: intOrNull,
+  // 评审 / 归档 / 暂停 / 修订 / CI
+  round: nonNegIntOrNull,
+  revisions_used: nonNegIntOrNull,
+  max_revisions: nonNegIntOrNull,
+  valid_count: nonNegIntOrNull,
+  blocking_count: nonNegIntOrNull,
+  approved_count: nonNegIntOrNull,
+  verdict: (v) => enumOrNull(['APPROVE', 'REQUEST_CHANGES', 'MISSING'], v),
+  receipt_source: (v) => enumOrNull(['本轮', '既有', 'revision', 'ci-fix'], v),
+  missing_reviewers: agentArray,
+  pause_reason: shortStrOrNull(64),
+  dispatch_source: (v) => enumOrNull(['revision', 'ci-fix', 'issue_to_design', 'design_merge_to_code', 'authorization'], v),
+  ci_fix_number: nonNegIntOrNull,
+  max_ci_fixes: nonNegIntOrNull,
+  ci_category: shortStrOrNull(64),
+  alert_kind: shortStrOrNull(64),
+  decision: shortStrOrNull(64),
+  is_bot_commit: boolOrNull,
+  full_review: boolOrNull,
+  ci_recheck: boolOrNull,
+  revision_number: nonNegIntOrNull,
+  workflow_action: shortStrOrNull(64),
+  // 人工介入 / 合入 / 部署 / 关单 / 时间戳
+  intervention_kind: shortStrOrNull(64),
+  merge_mode: (v) => enumOrNull(['auto', 'human'], v),
+  merge_commit_sha: sha40OrNull,
+  classification: (v) => enumOrNull(['deploy', 'no-deploy', 'manual'], v),
+  deploy_mode: (v) => enumOrNull(['discover', 'manual'], v),
+  previous_sha: sha40OrNull,
+  deployed_sha: sha40OrNull,
+  target_sha: sha40OrNull,
+  associated_issues: posIntArray,
+  associated_prs: posIntArray,
+  pending_verification_count: nonNegIntOrNull,
+  force_skip: boolOrNull,
+  version: shortStrOrNull(32),
+  health_http_ok: boolOrNull,
+  health_worker_ok: boolOrNull,
+  close_mode: (v) => enumOrNull(['no_deploy', 'deploy_verified'], v),
+  queued_at_utc: isoUtcOrNull,
+  started_at_utc: isoUtcOrNull,
+  completed_at_utc: isoUtcOrNull,
+  job: shortStrOrNull(48),
+};
+
+export function sanitizeEventDetail(detail) {
+  if (!detail || typeof detail !== 'object' || Array.isArray(detail)) return {};
+  const out = {};
+  for (const [key, value] of Object.entries(detail)) {
+    if (!Object.hasOwn(DETAIL_WHITELIST, key)) continue;
+    if (value === undefined) continue;
+    if (value === null) {
+      out[key] = null;
+      continue;
+    }
+    const clean = DETAIL_WHITELIST[key](value);
+    if (clean !== null && clean !== undefined) out[key] = clean;
+  }
+  return out;
+}
+
+export function buildEvent(input = {}, { now = () => new Date().toISOString() } = {}) {
+  const eventName = enumOrNull(EVENT_NAMES, input.event);
+  if (!eventName) {
+    throw new Error(`未知事件名称：${String(input.event ?? '')}`);
+  }
+  const tsCandidate = input.ts_utc ? String(input.ts_utc) : now();
+  const tsUtc = EVENT_ISO_UTC_RE.test(tsCandidate) ? tsCandidate : now();
+  const rawRunId = input.run_id !== undefined ? input.run_id : process.env.GITHUB_RUN_ID;
+  const rawRunAttempt = input.run_attempt !== undefined ? input.run_attempt : process.env.GITHUB_RUN_ATTEMPT;
+  return {
+    schema: EVENT_SCHEMA,
+    ts_utc: tsUtc,
+    event: eventName,
+    issue: posIntOrNull(input.issue),
+    pr: posIntOrNull(input.pr),
+    head_sha: sha40OrNull(input.head_sha),
+    phase: enumOrNull(EVENT_PHASES, input.phase),
+    stage: enumOrNull(EVENT_STAGES, input.stage),
+    actor_type: enumOrNull(EVENT_ACTOR_TYPES, input.actor_type),
+    builder: enumOrNull(AGENTS, input.builder),
+    reviewer: enumOrNull(AGENTS, input.reviewer),
+    trigger_type: enumOrNull(EVENT_TRIGGER_TYPES, input.trigger_type),
+    run_id: posIntOrNull(rawRunId),
+    run_attempt: posIntOrNull(rawRunAttempt),
+    ci_run_id: posIntOrNull(input.ci_run_id),
+    duration_ms: nonNegIntOrNull(input.duration_ms),
+    outcome: sanitizeEventString(input.outcome, 64),
+    detail: sanitizeEventDetail(input.detail),
+  };
+}
+
+export function validateEvent(record) {
+  const errors = [];
+  if (!record || typeof record !== 'object' || Array.isArray(record)) {
+    return { ok: false, errors: ['事件必须是 JSON 对象'], event: null };
+  }
+  const allowedTop = new Set(EVENT_FIELDS);
+  for (const key of Object.keys(record)) {
+    if (!allowedTop.has(key)) errors.push(`存在未在白名单内的顶层字段：${key}`);
+  }
+  if (record.schema !== EVENT_SCHEMA) errors.push(`schema 必须为 ${EVENT_SCHEMA}`);
+  if (typeof record.ts_utc !== 'string' || !EVENT_ISO_UTC_RE.test(record.ts_utc)) {
+    errors.push('ts_utc 必须是合法 ISO-8601 UTC 时间戳');
+  }
+  if (!EVENT_NAMES.includes(record.event)) errors.push(`event 无效：${String(record.event ?? '')}`);
+  for (const key of ['issue', 'pr', 'run_id', 'run_attempt', 'ci_run_id']) {
+    const v = record[key];
+    if (v !== null && v !== undefined && (!Number.isSafeInteger(v) || v <= 0)) {
+      errors.push(`${key} 必须为正整数或 null`);
+    }
+  }
+  if (record.head_sha !== null && record.head_sha !== undefined && !EVENT_SHA40_RE.test(String(record.head_sha))) {
+    errors.push('head_sha 必须为 40 位小写十六进制 SHA 或 null');
+  }
+  if (record.phase !== null && record.phase !== undefined && !EVENT_PHASES.includes(record.phase)) {
+    errors.push(`phase 无效：${record.phase}`);
+  }
+  if (record.stage !== null && record.stage !== undefined && !EVENT_STAGES.includes(record.stage)) {
+    errors.push(`stage 无效：${record.stage}`);
+  }
+  if (record.actor_type !== null && record.actor_type !== undefined && !EVENT_ACTOR_TYPES.includes(record.actor_type)) {
+    errors.push(`actor_type 无效：${record.actor_type}`);
+  }
+  if (record.builder !== null && record.builder !== undefined && !AGENTS.includes(record.builder)) {
+    errors.push(`builder 无效：${record.builder}`);
+  }
+  if (record.reviewer !== null && record.reviewer !== undefined && !AGENTS.includes(record.reviewer)) {
+    errors.push(`reviewer 无效：${record.reviewer}`);
+  }
+  if (record.trigger_type !== null && record.trigger_type !== undefined && !EVENT_TRIGGER_TYPES.includes(record.trigger_type)) {
+    errors.push(`trigger_type 无效：${record.trigger_type}`);
+  }
+  if (record.duration_ms !== null && record.duration_ms !== undefined && (!Number.isSafeInteger(record.duration_ms) || record.duration_ms < 0)) {
+    errors.push('duration_ms 必须为非负整数或 null');
+  }
+  if (record.outcome !== null && record.outcome !== undefined && (typeof record.outcome !== 'string' || record.outcome.length > 64)) {
+    errors.push('outcome 必须为 ≤64 字符的字符串或 null');
+  }
+  if (!record.detail || typeof record.detail !== 'object' || Array.isArray(record.detail)) {
+    errors.push('detail 必须是对象');
+  } else {
+    for (const key of Object.keys(record.detail)) {
+      if (!Object.hasOwn(DETAIL_WHITELIST, key)) {
+        errors.push(`detail 包含未在白名单内的字段：${key}`);
+      }
+    }
+    if (record.detail.by_op !== undefined && record.detail.by_op !== null) {
+      if (typeof record.detail.by_op !== 'object' || Array.isArray(record.detail.by_op)) {
+        errors.push('detail.by_op 必须是对象');
+      } else {
+        for (const opKey of Object.keys(record.detail.by_op)) {
+          if (!SELFTEST_OP_KEYS.includes(opKey)) {
+            errors.push(`detail.by_op 包含非法操作名：${opKey}`);
+          }
+        }
+      }
+    }
+  }
+  return { ok: errors.length === 0, errors, event: errors.length === 0 ? record : null };
+}
+
+export function appendEventBestEffort(filePath, input, { now, warn = (msg) => console.warn(msg) } = {}) {
+  const target = String(filePath ?? process.env.TRI_AGENT_EVENTS_FILE ?? '').trim();
+  if (!target) return { ok: false, skipped: true };
+  try {
+    const ev = buildEvent(input, now ? { now } : undefined);
+    mkdirSync(dirname(target), { recursive: true });
+    appendFileSync(target, `${JSON.stringify(ev)}\n`, 'utf8');
+    return { ok: true, event: ev, file: target };
+  } catch (error) {
+    warn(`::warning::结构化事件写入失败（已降级忽略，不阻断主流程）：${error.message}`);
+    return { ok: false, error: error.message, file: target };
+  }
+}
+
+export function buildSelftestEventFromFile(statsPath, baseFields = {}, { expected = false, now } = {}) {
+  const base = {
+    event: 'builder_selftest_summary',
+    phase: 'code',
+    stage: baseFields.stage || 'build',
+    actor_type: 'bot',
+    issue: baseFields.issue,
+    pr: baseFields.pr,
+    head_sha: baseFields.head_sha,
+    builder: baseFields.builder,
+    reviewer: null,
+    trigger_type: baseFields.trigger_type,
+    run_id: baseFields.run_id,
+    run_attempt: baseFields.run_attempt,
+    ci_run_id: null,
+  };
+  let parsed = null;
+  let readFailed = false;
+  if (statsPath && existsSync(statsPath)) {
+    try {
+      const raw = JSON.parse(readFileSync(statsPath, 'utf8'));
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) parsed = raw;
+      else readFailed = true;
+    } catch {
+      readFailed = true;
+    }
+  }
+  if (parsed && parsed.status === 'ok') {
+    const calls = nonNegIntOrNull(parsed.calls) ?? 0;
+    const totalDuration = nonNegIntOrNull(parsed.total_duration_ms);
+    return buildEvent({
+      ...base,
+      duration_ms: totalDuration,
+      outcome: 'ok',
+      detail: {
+        stats_status: calls > 0 ? 'ok' : 'no_calls',
+        calls,
+        total_duration_ms: totalDuration,
+        queue_wait_ms: nonNegIntOrNull(parsed.queue_wait_ms),
+        pass_count: nonNegIntOrNull(parsed.pass_count) ?? 0,
+        test_failed_count: nonNegIntOrNull(parsed.test_failed_count) ?? 0,
+        busy_count: nonNegIntOrNull(parsed.busy_count) ?? 0,
+        other_count: nonNegIntOrNull(parsed.other_count) ?? 0,
+        by_op: parsed.by_op || {},
+        verify_snapshot: parsed.verify_snapshot ?? null,
+        last_op: parsed.last_op ?? null,
+        last_category: parsed.last_category ?? null,
+      },
+    }, now ? { now } : undefined);
+  }
+  if (parsed && parsed.status === 'no_calls') {
+    return buildEvent({
+      ...base,
+      duration_ms: 0,
+      outcome: 'ok',
+      detail: {
+        stats_status: 'no_calls',
+        calls: 0,
+        total_duration_ms: 0,
+        queue_wait_ms: nonNegIntOrNull(parsed.queue_wait_ms),
+        pass_count: 0,
+        test_failed_count: 0,
+        busy_count: 0,
+        other_count: 0,
+        by_op: {},
+        verify_snapshot: parsed.verify_snapshot ?? null,
+      },
+    }, now ? { now } : undefined);
+  }
+  if (parsed && parsed.status === 'fallback_plain') {
+    return buildEvent({
+      ...base,
+      duration_ms: null,
+      outcome: 'skipped',
+      detail: {
+        stats_status: 'fallback_plain',
+        calls: null,
+        total_duration_ms: null,
+        queue_wait_ms: null,
+        fallback_reason: parsed.fallback_reason ?? 'session_unavailable',
+      },
+    }, now ? { now } : undefined);
+  }
+  if (readFailed || expected || (parsed && parsed.status === 'collection_failed')) {
+    return buildEvent({
+      ...base,
+      duration_ms: null,
+      outcome: 'collection_failed',
+      detail: {
+        stats_status: 'collection_failed',
+        calls: null,
+        total_duration_ms: null,
+        queue_wait_ms: null,
+        fallback_reason: readFailed ? 'invalid_stats_file' : (parsed?.fallback_reason ?? 'missing_stats_file'),
+      },
+    }, now ? { now } : undefined);
+  }
+  return buildEvent({
+    ...base,
+    duration_ms: null,
+    outcome: 'skipped',
+    detail: {
+      stats_status: 'fallback_plain',
+      calls: null,
+      total_duration_ms: null,
+      queue_wait_ms: null,
+      fallback_reason: 'selftest_disabled',
+    },
+  }, now ? { now } : undefined);
+}
+
+function formatMsShort(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return '—';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+function readJsonlEventsSafe(filePath) {
+  if (!filePath || !existsSync(filePath)) return [];
+  const text = readFileSync(filePath, 'utf8');
+  const events = [];
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && parsed.schema === EVENT_SCHEMA) events.push(parsed);
+    } catch {
+      // 忽略单行损坏，避免阻断摘要输出。
+    }
+  }
+  return events;
+}
+
+export function formatEventSummaryMarkdown(events, { title = '三工具运行事件摘要' } = {}) {
+  const list = Array.isArray(events) ? events : [];
+  if (!list.length) return '';
+  const lines = [
+    `### ${sanitizeEventString(title, 80) || '三工具运行事件摘要'}`,
+    '',
+    '| 时间 (UTC) | 事件 | 阶段 | 执行方 | 结果 | 耗时 | 关联 | 摘要 |',
+    '|---|---|---|---|---|---|---|---|',
+  ];
+  for (const ev of list.slice(-50)) {
+    const actor = [ev.actor_type, ev.reviewer || ev.builder].filter(Boolean).join('/') || '—';
+    const refParts = [];
+    if (ev.issue) refParts.push(`#${ev.issue}`);
+    if (ev.pr) refParts.push(`PR#${ev.pr}`);
+    if (ev.head_sha) refParts.push(ev.head_sha.slice(0, 7));
+    if (ev.ci_run_id) refParts.push(`CI#${ev.ci_run_id}`);
+    const detailParts = [];
+    const d = ev.detail || {};
+    if (d.stats_status) detailParts.push(`stats=${d.stats_status}`);
+    if (d.calls !== undefined && d.calls !== null) detailParts.push(`calls=${d.calls}`);
+    if (d.pass_count) detailParts.push(`pass=${d.pass_count}`);
+    if (d.test_failed_count) detailParts.push(`fail=${d.test_failed_count}`);
+    if (d.busy_count) detailParts.push(`busy=${d.busy_count}`);
+    if (d.queue_wait_ms !== undefined && d.queue_wait_ms !== null) detailParts.push(`qw=${formatMsShort(d.queue_wait_ms)}`);
+    if (d.intervention_kind) detailParts.push(d.intervention_kind);
+    if (d.merge_mode) detailParts.push(`merge=${d.merge_mode}`);
+    if (d.pause_reason) detailParts.push(d.pause_reason);
+    if (d.verdict) detailParts.push(d.verdict);
+    if (d.close_mode) detailParts.push(d.close_mode);
+    const cell = (v) => String(v ?? '—').replace(/\|/g, '/').replace(/[\r\n]+/g, ' ');
+    lines.push(`| ${cell(ev.ts_utc)} | ${cell(ev.event)} | ${cell(ev.stage || ev.phase || '—')} | ${cell(actor)} | ${cell(ev.outcome || '—')} | ${cell(formatMsShort(ev.duration_ms))} | ${cell(refParts.join(' ') || '—')} | ${cell(detailParts.join(', ') || '—')} |`);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+export function appendEventsStepSummaryBestEffort(eventsOrFile, {
+  summaryFile = process.env.GITHUB_STEP_SUMMARY,
+  title = '三工具运行事件摘要',
+  warn = (msg) => console.warn(msg),
+} = {}) {
+  if (!summaryFile) return { ok: false, skipped: true };
+  try {
+    const events = typeof eventsOrFile === 'string' ? readJsonlEventsSafe(eventsOrFile) : eventsOrFile;
+    const md = formatEventSummaryMarkdown(events, { title });
+    if (!md) return { ok: false, skipped: true };
+    mkdirSync(dirname(summaryFile), { recursive: true });
+    appendFileSync(summaryFile, `\n${md}\n`, 'utf8');
+    return { ok: true, count: events.length };
+  } catch (error) {
+    warn(`::warning::写入事件 Job Summary 失败（已降级忽略）：${error.message}`);
+    return { ok: false, error: error.message };
+  }
+}
+
 async function inspectPull(api, prNumber) {
   const pr = await api.getPull(prNumber);
   const classification = classifyManagement(pr);
@@ -1841,6 +2479,75 @@ async function main() {
       planPath: meta.plan_path || null,
     });
     console.log(JSON.stringify(result));
+    return;
+  }
+  if (command === 'record-event') {
+    const bestEffort = Boolean(args['best-effort']);
+    let detail = {};
+    if (args['detail-json']) {
+      try {
+        detail = JSON.parse(String(args['detail-json']));
+      } catch (err) {
+        if (bestEffort) {
+          console.warn(`::warning::事件 detail JSON 解析失败，使用空对象：${err.message}`);
+          detail = {};
+        } else {
+          throw err;
+        }
+      }
+    }
+    const result = appendEventBestEffort(args.file, {
+      event: args.event,
+      issue: args.issue,
+      pr: args.pr,
+      head_sha: args.sha,
+      phase: args.phase,
+      stage: args.stage,
+      actor_type: args['actor-type'],
+      builder: args.builder,
+      reviewer: args.reviewer,
+      trigger_type: args['trigger-type'],
+      run_id: args['run-id'],
+      run_attempt: args['run-attempt'],
+      ci_run_id: args['ci-run-id'],
+      duration_ms: args['duration-ms'],
+      outcome: args.outcome,
+      detail,
+    });
+    if (!result.ok && !result.skipped && !bestEffort) {
+      throw new Error(result.error || '写入事件失败');
+    }
+    return;
+  }
+  if (command === 'selftest-event') {
+    const bestEffort = Boolean(args['best-effort']);
+    const expected = args.expected === true || String(args.expected || '').toLowerCase() === 'enabled' || String(args.expected || '').toLowerCase() === 'true';
+    try {
+      const ev = buildSelftestEventFromFile(args['stats-file'], {
+        stage: args.stage || 'build',
+        issue: args.issue,
+        pr: args.pr,
+        head_sha: args.sha,
+        builder: args.builder,
+        trigger_type: args['trigger-type'],
+        run_id: args['run-id'],
+        run_attempt: args['run-attempt'],
+      }, { expected });
+      const result = appendEventBestEffort(args.file, ev);
+      if (!result.ok && !result.skipped && !bestEffort) {
+        throw new Error(result.error || '写入自测事件失败');
+      }
+    } catch (error) {
+      console.warn(`::warning::生成自测摘要事件失败（已降级忽略）：${error.message}`);
+      if (!bestEffort) throw error;
+    }
+    return;
+  }
+  if (command === 'summarize-events') {
+    appendEventsStepSummaryBestEffort(args.file || process.env.TRI_AGENT_EVENTS_FILE, {
+      summaryFile: args['summary-file'] || process.env.GITHUB_STEP_SUMMARY,
+      title: args.title || '三工具运行事件摘要',
+    });
     return;
   }
   throw new Error(`未知子命令：${command}`);

@@ -22,6 +22,8 @@ import {
   GATE_CONTEXT,
   GitHubApi,
   PHASES,
+  appendEventBestEffort,
+  appendEventsStepSummaryBestEffort,
   artifactName,
   businessDate,
   classifyManagement,
@@ -52,9 +54,38 @@ import {
 } from './tri-agent-lib.mjs';
 import {
   formatCiStatusSummary,
+  isBotCommit,
   sanitizeUntrustedText,
   validateCiFixAntiCheat,
 } from './tri-agent-ci-gate.mjs';
+
+function resolveTriggerMeta(action, { isBot = false, lite = false, fullReview = false, ciRecheck = false, resumeHeadSha = '' } = {}) {
+  if (isBot) {
+    if (action === 'draft_design' || (action === 'implement_code' && lite)) {
+      return { actor_type: 'bot', trigger_type: 'auto_issue', intervention_kind: null };
+    }
+    if (action === 'implement_code') {
+      return { actor_type: 'bot', trigger_type: 'auto_design_handoff', intervention_kind: null };
+    }
+    if (action === 'review_pr' && ciRecheck) {
+      return { actor_type: 'bot', trigger_type: 'auto_ci_fix', intervention_kind: null };
+    }
+    return { actor_type: 'bot', trigger_type: 'auto_revision', intervention_kind: null };
+  }
+  if (action === DESIGN_SUPPLEMENT) {
+    return { actor_type: 'human', trigger_type: 'manual_supplement_design', intervention_kind: 'supplement_design' };
+  }
+  if (resumeHeadSha) {
+    return { actor_type: 'human', trigger_type: 'manual_resume_head_sha', intervention_kind: 'resume_head_sha' };
+  }
+  if (action === 'review_pr' && fullReview) {
+    return { actor_type: 'human', trigger_type: 'manual_full_review', intervention_kind: 'manual_full_review' };
+  }
+  if (action === 'review_pr') {
+    return { actor_type: 'human', trigger_type: 'manual_review_pr', intervention_kind: 'manual_review_pr' };
+  }
+  return { actor_type: 'human', trigger_type: 'manual_dispatch', intervention_kind: null };
+}
 
 // 四份提示词共用。规则变更时对照 scripts/check-pre-merge.mjs 与 docs/security.md。
 const PROJECT_RULES = [
@@ -1710,6 +1741,23 @@ export async function prepare(args, options = {}) {
         context.previous_review = null;
       }
     }
+    // 复用已加载的提交缓存判断是否人工推送，避免对首轮/本地可追溯 PR 产生额外 listPullCommits 请求。
+    if (commitCache.loaded && Array.isArray(commitCache.rows)) {
+      const headRow = commitCache.rows.find((row) => row?.sha === pr.head.sha);
+      if (headRow && !isBotCommit(headRow)) context._manual_push_head = true;
+    }
+    if (!context._manual_push_head && /^[0-9a-f]{40}$/.test(pr.head?.sha || '')) {
+      const localIdentity = runGit(['show', '-s', '--format=%an%n%ae%n%cn%n%ce', pr.head.sha], { cwd: WORKSPACE(), allowFailure: true });
+      if (localIdentity) {
+        const lines = localIdentity.split(/\r?\n/);
+        if (lines.length >= 4 && !isBotCommit({
+          author: { name: lines[0], email: lines[1] },
+          committer: { name: lines[2], email: lines[3] },
+        })) {
+          context._manual_push_head = true;
+        }
+      }
+    }
     if (fullReview) {
       // 全量复审在门禁受理后才推进轮次，以本次运行/尝试作为归档读取原始回执的轮次下限。
       context.review_min_run_id = context.run_id;
@@ -1942,8 +1990,91 @@ export async function prepare(args, options = {}) {
     }
   }
 
+  const eventsFile = options.eventsFile ?? args['events-out'] ?? process.env.TRI_AGENT_EVENTS_FILE ?? '';
+  const liteFlag = action === 'implement_code' && String(args['skip-design']) === 'true';
+  const fullReviewFlag = String(args['full-review'] ?? '') === 'true';
+  const ciRecheckFlag = String(args['ci-recheck'] ?? '') === 'true';
+  const triggerMeta = resolveTriggerMeta(action, {
+    isBot: dispatchAuth.isBot,
+    lite: liteFlag,
+    fullReview: fullReviewFlag,
+    ciRecheck: ciRecheckFlag,
+    resumeHeadSha,
+  });
+  context.trigger_type = triggerMeta.trigger_type;
+  context.actor_type = triggerMeta.actor_type;
+
+
+
+  const manualPushHead = Boolean(context._manual_push_head);
+  delete context._manual_push_head;
   ensureDir(dirname(contextOut));
   writeFileSync(contextOut, `${JSON.stringify(context, null, 2)}\n`);
+  if (eventsFile) {
+    appendEventBestEffort(eventsFile, {
+      event: 'run_prepared',
+      issue: context.issue_number,
+      pr: context.pr_number,
+      head_sha: context.head_sha || context.retry_sha || null,
+      phase: context.phase,
+      stage: action === 'review_pr' ? 'review' : 'build',
+      actor_type: triggerMeta.actor_type,
+      builder: context.builder,
+      reviewer: null,
+      trigger_type: triggerMeta.trigger_type,
+      run_id: context.run_id,
+      run_attempt: context.run_attempt,
+      outcome: 'ok',
+      detail: {
+        workflow_action: action,
+        full_review: Boolean(context.full_review),
+        revisions_used: context.revisions_used || 0,
+        job: 'prepare',
+      },
+    });
+    if (triggerMeta.intervention_kind) {
+      appendEventBestEffort(eventsFile, {
+        event: 'human_intervention',
+        issue: context.issue_number,
+        pr: context.pr_number,
+        head_sha: context.head_sha || context.retry_sha || null,
+        phase: context.phase,
+        stage: action === 'review_pr' ? 'review' : 'build',
+        actor_type: 'human',
+        builder: context.builder,
+        trigger_type: triggerMeta.trigger_type,
+        run_id: context.run_id,
+        run_attempt: context.run_attempt,
+        outcome: 'recorded',
+        detail: {
+          intervention_kind: triggerMeta.intervention_kind,
+          workflow_action: action,
+          job: 'prepare',
+        },
+      });
+    }
+    if (manualPushHead) {
+      appendEventBestEffort(eventsFile, {
+        event: 'human_intervention',
+        issue: context.issue_number,
+        pr: context.pr_number,
+        head_sha: context.head_sha,
+        phase: context.phase,
+        stage: 'review',
+        actor_type: 'human',
+        builder: context.builder,
+        trigger_type: 'manual_push',
+        run_id: context.run_id,
+        run_attempt: context.run_attempt,
+        outcome: 'recorded',
+        detail: {
+          intervention_kind: 'manual_push',
+          is_bot_commit: false,
+          job: 'prepare',
+        },
+      });
+    }
+  }
   writeGitHubOutput({
     action: context.action,
     phase: context.phase,
@@ -1958,6 +2089,7 @@ export async function prepare(args, options = {}) {
     max_auto_revisions: String(context.max_auto_revisions),
     revisions_used: String(context.revisions_used || 0),
     full_review: String(Boolean(context.full_review)),
+    trigger_type: context.trigger_type,
     review_min_run_id: Number.isInteger(context.review_min_run_id) ? String(context.review_min_run_id) : undefined,
     review_min_run_attempt: Number.isInteger(context.review_min_run_attempt) ? String(context.review_min_run_attempt) : undefined,
     handoff_blocked: 'false',
@@ -2226,6 +2358,25 @@ export async function publish(args, options = {}) {
     throw new Error('设计补修只允许修改原方案文档');
   }
   if ((revision || ciFix) && !changed.length) {
+    const eventsFile = options.eventsFile ?? args['events-out'] ?? process.env.TRI_AGENT_EVENTS_FILE ?? '';
+    if (eventsFile) {
+      appendEventBestEffort(eventsFile, {
+        event: ciFix ? 'ci_fix_published' : 'pr_published',
+        issue: issueNumber,
+        pr: pr.number,
+        head_sha: remoteHead,
+        phase,
+        stage: ciFix ? 'ci_fix' : 'revise',
+        actor_type: 'bot',
+        builder,
+        trigger_type: context.trigger_type || (ciFix ? 'auto_ci_fix' : 'auto_revision'),
+        outcome: 'no_changes',
+        detail: {
+          revisions_used: revisionsUsed,
+          job: ciFix ? 'publish-ci-fix' : 'publish-revision',
+        },
+      });
+    }
     writeGitHubOutput({
       publish_result: 'no_changes',
       pr_number: String(pr.number),
@@ -2369,6 +2520,27 @@ export async function publish(args, options = {}) {
   // ci 在推送后立即接力；tri-agent-gate 由 archive 在权威回执归档后再接力，
   // 避免「无回执的早期运行」与「回执齐全后的成功状态」互相覆盖。
   await api.dispatchWorkflow('ci.yml', 'main', { pr_number: String(pr.number), head_sha: headSha });
+
+  const eventsFile = options.eventsFile ?? args['events-out'] ?? process.env.TRI_AGENT_EVENTS_FILE ?? '';
+  if (eventsFile) {
+    appendEventBestEffort(eventsFile, {
+      event: ciFix ? 'ci_fix_published' : 'pr_published',
+      issue: issueNumber,
+      pr: pr.number,
+      head_sha: headSha,
+      phase,
+      stage: ciFix ? 'ci_fix' : (revision ? 'revise' : 'build'),
+      actor_type: 'bot',
+      builder,
+      trigger_type: context.trigger_type || (ciFix ? 'auto_ci_fix' : (revision ? 'auto_revision' : 'auto_publish')),
+      outcome: 'published',
+      detail: {
+        revisions_used: revisionsUsed,
+        ...(revision ? { revision_number: revisionsUsed } : {}),
+        job: ciFix ? 'publish-ci-fix' : (revision ? 'publish-revision' : 'publish'),
+      },
+    });
+  }
 
   writeGitHubOutput({
     publish_result: 'published',
@@ -2655,6 +2827,126 @@ export function archive(args, options = {}) {
     writeFileSync(args['revision-out'] || join(WORKSPACE(), '.tri-agent/revision-request.json'), `${JSON.stringify(request, null, 2)}\n`);
   }
 
+  const eventsFile = options.eventsFile ?? args['events-out'] ?? process.env.TRI_AGENT_EVENTS_FILE ?? '';
+  if (eventsFile) {
+    const triggerType = args['trigger-type'] || null;
+    for (const reviewer of reviewers) {
+      const record = records[reviewer];
+      appendEventBestEffort(eventsFile, {
+        event: 'review_archived',
+        issue: issueNumber,
+        pr: prNumber,
+        head_sha: sha,
+        phase,
+        stage: 'archive',
+        actor_type: 'bot',
+        builder,
+        reviewer,
+        trigger_type: triggerType,
+        run_id: runId || null,
+        run_attempt: runAttempt || null,
+        outcome: record?.valid
+          ? (record.receipt.verdict === 'APPROVE' ? 'approved' : 'changes_requested')
+          : 'partial_receipt',
+        detail: {
+          round,
+          revisions_used: revisionsUsed,
+          verdict: record?.valid ? record.receipt.verdict : 'MISSING',
+          blocking_count: record?.valid ? record.receipt.blocking.length : null,
+          ...(record?.source ? { receipt_source: record.source } : {}),
+          job: 'archive',
+        },
+      });
+    }
+    const missingReviewers = reviewers.filter((r) => !records[r]?.valid);
+    if (approved) {
+      appendEventBestEffort(eventsFile, {
+        event: 'review_archived',
+        issue: issueNumber,
+        pr: prNumber,
+        head_sha: sha,
+        phase,
+        stage: 'archive',
+        actor_type: 'bot',
+        builder,
+        reviewer: null,
+        trigger_type: triggerType,
+        run_id: runId || null,
+        run_attempt: runAttempt || null,
+        outcome: 'approved',
+        detail: { round, revisions_used: revisionsUsed, max_revisions: maxRevisions, valid_count: valid.length, approved_count: approvedCount, blocking_count: blockingTotal, job: 'archive' },
+      });
+    } else if (paused) {
+      appendEventBestEffort(eventsFile, {
+        event: 'review_paused',
+        issue: issueNumber,
+        pr: prNumber,
+        head_sha: sha,
+        phase,
+        stage: 'archive',
+        actor_type: 'bot',
+        builder,
+        reviewer: null,
+        trigger_type: triggerType,
+        run_id: runId || null,
+        run_attempt: runAttempt || null,
+        outcome: 'partial_receipt',
+        detail: { round, revisions_used: revisionsUsed, valid_count: valid.length, missing_reviewers: missingReviewers, pause_reason: 'partial_receipt', job: 'archive' },
+      });
+    } else if (headDrifted) {
+      appendEventBestEffort(eventsFile, {
+        event: 'review_paused',
+        issue: issueNumber,
+        pr: prNumber,
+        head_sha: sha,
+        phase,
+        stage: 'archive',
+        actor_type: 'bot',
+        builder,
+        reviewer: null,
+        trigger_type: triggerType,
+        run_id: runId || null,
+        run_attempt: runAttempt || null,
+        outcome: 'head_drifted',
+        detail: { round, revisions_used: revisionsUsed, pause_reason: 'head_drifted', job: 'archive' },
+      });
+    } else if (canRevise) {
+      appendEventBestEffort(eventsFile, {
+        event: 'revision_dispatched',
+        issue: issueNumber,
+        pr: prNumber,
+        head_sha: sha,
+        phase,
+        stage: 'archive',
+        actor_type: 'bot',
+        builder,
+        reviewer: null,
+        trigger_type: triggerType,
+        run_id: runId || null,
+        run_attempt: runAttempt || null,
+        outcome: 'revise',
+        detail: { round, revisions_used: revisionsUsed, max_revisions: maxRevisions, blocking_count: blockingTotal, revision_number: round, job: 'archive' },
+      });
+    } else {
+      appendEventBestEffort(eventsFile, {
+        event: 'review_archived',
+        issue: issueNumber,
+        pr: prNumber,
+        head_sha: sha,
+        phase,
+        stage: 'archive',
+        actor_type: 'bot',
+        builder,
+        reviewer: null,
+        trigger_type: triggerType,
+        run_id: runId || null,
+        run_attempt: runAttempt || null,
+        outcome: 'escalated',
+        detail: { round, revisions_used: revisionsUsed, max_revisions: maxRevisions, blocking_count: blockingTotal, job: 'archive' },
+      });
+    }
+  }
+
   writeGitHubOutput({
     approved: String(approved),
     paused: String(paused),
@@ -2714,6 +3006,28 @@ export async function dispatchReview(args, options = {}) {
     upstream_comment_id: String(commentId),
     ...(ciRecheck ? { ci_recheck: 'true' } : {}),
   });
+  const eventsFile = options.eventsFile ?? args['events-out'] ?? process.env.TRI_AGENT_EVENTS_FILE ?? '';
+  if (eventsFile) {
+    appendEventBestEffort(eventsFile, {
+      event: isCiFix ? 'ci_fix_dispatched' : 'revision_dispatched',
+      issue: Number(args.issue) || null,
+      pr: prNumber,
+      head_sha: sha,
+      phase: args.phase || null,
+      stage: isCiFix ? 'ci_fix' : 'revise',
+      actor_type: 'bot',
+      trigger_type: isCiFix ? 'auto_ci_fix' : 'auto_revision',
+      run_id: runId,
+      run_attempt: runAttempt,
+      outcome: 'dispatched',
+      detail: {
+        dispatch_source: source,
+        ci_recheck: ciRecheck,
+        ...(args['revision-number'] ? { revision_number: Number(args['revision-number']) } : {}),
+        job: isCiFix ? 'publish-ci-fix' : 'dispatch-review',
+      },
+    });
+  }
   console.log(`已触发 tri-agent-dev review_pr（PR #${prNumber} @ ${sha}，comment_id=${commentId}${ciRecheck ? '，ci_recheck=true' : ''}）`);
 }
 

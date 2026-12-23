@@ -103,7 +103,17 @@ jobs:
           SKIP_MANUAL_VERIFICATION: ${{ inputs.skip_manual_verification }}
           SKIP_MANUAL_VERIFICATION_REASON: ${{ inputs.skip_manual_verification_reason }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          TRI_AGENT_EVENTS_FILE: ${{ runner.temp }}/tri-agent-events.jsonl
         run: node scripts/ci/deploy-precheck.mjs
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        continue-on-error: true
+        with:
+          name: tri-agent-events-${{ github.run_id }}-${{ github.run_attempt }}-precheck
+          path: ${{ runner.temp }}/tri-agent-events.jsonl
+          if-no-files-found: ignore
+          retention-days: 90
 
   deploy:
     needs: precheck
@@ -205,6 +215,10 @@ jobs:
           SKIP_AGENTS: ${{ inputs.skip_agents }}
         run: |
           set -euo pipefail
+          started_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          started=$SECONDS
+          echo "started_at_utc=${started_at_utc}" >> "$GITHUB_OUTPUT"
+          echo "started_epoch=${started}" >> "$GITHUB_OUTPUT"
           if [ -z "$CONFIRMED_SHA" ]; then
             [[ "$PRECHECK_BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "缺少预检基线，请核对并填写 target_sha" >&2; exit 1; }
             export EXPECTED_RUNNING_SHA="$PRECHECK_BASE_SHA"
@@ -216,7 +230,50 @@ jobs:
           if [ "$HAS_DISCUSS_KEY" = "true" ]; then
             args+=(--discuss-repo "$GITHUB_WORKSPACE/_discuss/repo" --discuss-ref "$(git -C _discuss/repo rev-parse HEAD)")
           fi
-          ./deploy/deploy.sh "${args[@]}"
+          code=0
+          ./deploy/deploy.sh "${args[@]}" || code=$?
+          echo "duration_ms=$(( (SECONDS - started) * 1000 ))" >> "$GITHUB_OUTPUT"
+          echo "completed_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+          exit "$code"
+
+      - name: 记录部署执行事件
+        if: always()
+        env:
+          DEPLOY_OUTCOME: ${{ steps.release.outcome }}
+          DEPLOYED_SHA: ${{ steps.release.outputs.accepted_sha || inputs.target_sha || github.sha }}
+          PREVIOUS_SHA: ${{ steps.release.outputs.previous_accepted_sha || needs.precheck.outputs.previous_sha }}
+          DURATION_MS: ${{ steps.release.outputs.duration_ms }}
+          STARTED_AT_UTC: ${{ steps.release.outputs.started_at_utc }}
+          COMPLETED_AT_UTC: ${{ steps.release.outputs.completed_at_utc }}
+          SKIP_MANUAL_VERIFICATION: ${{ inputs.skip_manual_verification }}
+        run: |
+          if [ ! -f scripts/ci/tri-agent-lib.mjs ]; then exit 0; fi
+          events_file="$RUNNER_TEMP/tri-agent-events.jsonl"
+          outcome="failed"
+          [ "$DEPLOY_OUTCOME" = "success" ] && outcome="ok"
+          detail=$(node -e 'console.log(JSON.stringify({ deployed_sha: process.env.DEPLOYED_SHA || null, previous_sha: process.env.PREVIOUS_SHA || null, force_skip: process.env.SKIP_MANUAL_VERIFICATION === "true", started_at_utc: process.env.STARTED_AT_UTC || null, completed_at_utc: process.env.COMPLETED_AT_UTC || null, job: "deploy" }))' || echo '{}')
+          node scripts/ci/tri-agent-lib.mjs record-event \
+            --file "$events_file" \
+            --event deploy_accepted \
+            --phase deploy \
+            --stage deploy \
+            --actor-type human \
+            --trigger-type manual_deploy \
+            --sha "$DEPLOYED_SHA" \
+            --duration-ms "$DURATION_MS" \
+            --outcome "$outcome" \
+            --detail-json "$detail" \
+            --best-effort || true
+          node scripts/ci/tri-agent-lib.mjs summarize-events --file "$events_file" --title "Deploy 发布事件摘要" || true
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        continue-on-error: true
+        with:
+          name: tri-agent-events-${{ github.run_id }}-${{ github.run_attempt }}-deploy
+          path: ${{ runner.temp }}/tri-agent-events.jsonl
+          if-no-files-found: ignore
+          retention-days: 90
 
       - name: 清理凭据
         if: always()
@@ -267,10 +324,20 @@ jobs:
           PREVIOUS_ACCEPTED_SHA: ${{ needs.deploy.outputs.previous_accepted_sha }}
           RELEASE_OWNER: gha-${{ github.run_id }}-${{ github.run_attempt }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          TRI_AGENT_EVENTS_FILE: ${{ runner.temp }}/tri-agent-events.jsonl
         run: |
           umask 077
           printf '%s\n' "$DEPLOY_ENV" > deploy/deploy.env
           node scripts/ci/verify-deploy-issues.mjs
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        continue-on-error: true
+        with:
+          name: tri-agent-events-${{ github.run_id }}-${{ github.run_attempt }}-verify-issues
+          path: ${{ runner.temp }}/tri-agent-events.jsonl
+          if-no-files-found: ignore
+          retention-days: 90
 
       - name: 清理 SSH 凭据
         if: always()

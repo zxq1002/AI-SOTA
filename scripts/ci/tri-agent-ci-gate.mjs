@@ -12,6 +12,8 @@ import { stripVTControlCharacters } from 'node:util';
 import {
   CI_CONTEXT,
   GitHubApi,
+  appendEventBestEffort,
+  appendEventsStepSummaryBestEffort,
   isTransientError,
   parseArgs,
   truncate,
@@ -343,6 +345,7 @@ export async function waitForCodeCi({
   now = () => Date.now(),
 } = {}) {
   const deadline = now() + Math.max(0, Number(timeoutMs) || 0);
+  const startedMs = now();
   let transientErrors = 0;
 
   while (true) {
@@ -380,13 +383,18 @@ export async function waitForCodeCi({
 
     // 1. 精确 SHA 的 CI 已通过
     if (ciStatus?.state === 'success') {
+      const runUrl = ciStatus.target_url || latestRun?.html_url || '';
+      const ciRunId = extractRunIdFromUrl(runUrl) || latestRun?.id || null;
       return {
         decision: 'proceed_review',
         sha,
+        ci_run_id: ciRunId,
+        duration_ms: Math.max(0, now() - startedMs),
         ci_status: {
           sha,
           state: 'success',
-          run_url: ciStatus.target_url || latestRun?.html_url || '',
+          ci_run_id: ciRunId,
+          run_url: runUrl,
           description: ciStatus.description || 'CI 通过',
         },
       };
@@ -401,6 +409,8 @@ export async function waitForCodeCi({
           reason: `CI 取消且 PR #${prNumber} 的 head 已前进为 ${recheckPr.head.sha.slice(0, 7)}，静默中止旧 SHA 等待`,
           sha,
           new_sha: recheckPr.head.sha,
+          ci_run_id: extractRunIdFromUrl(latestRun.html_url || '') || latestRun?.id || null,
+          duration_ms: Math.max(0, now() - startedMs),
         };
       }
       return {
@@ -408,6 +418,8 @@ export async function waitForCodeCi({
         alert_kind: 'ci_wait_failed',
         reason: `PR #${prNumber}（${sha.slice(0, 7)}）的 CI 运行已被取消，请重跑 CI 后再执行 review_pr`,
         run_url: latestRun.html_url || '',
+        ci_run_id: extractRunIdFromUrl(latestRun.html_url || '') || latestRun?.id || null,
+        duration_ms: Math.max(0, now() - startedMs),
         sha,
       };
     }
@@ -418,6 +430,8 @@ export async function waitForCodeCi({
       const details = await collectFailureDetails(api, sha, targetUrl);
       const { headCommit, consecutiveCiFixes } = await readHeadAndConsecutiveCiFixes(api, prNumber, sha);
       const botCommit = isBotCommit(headCommit);
+      const ciRunId = details.runId || extractRunIdFromUrl(details.runUrl) || latestRun?.id || null;
+      const durationMs = Math.max(0, now() - startedMs);
 
       // 维护者手动触发的 review_pr（含 full_review）一律直接拦截提示，不反向触发自动自修。
       if (entry !== 'auto_publish' || fullReview) {
@@ -431,6 +445,8 @@ export async function waitForCodeCi({
           is_bot_commit: botCommit,
           consecutive_ci_fixes: consecutiveCiFixes,
           run_url: details.runUrl,
+          ci_run_id: ciRunId,
+          duration_ms: durationMs,
           sha,
         };
       }
@@ -445,6 +461,8 @@ export async function waitForCodeCi({
           is_bot_commit: null,
           consecutive_ci_fixes: consecutiveCiFixes,
           run_url: details.runUrl,
+          ci_run_id: ciRunId,
+          duration_ms: durationMs,
           sha,
         };
       }
@@ -461,6 +479,8 @@ export async function waitForCodeCi({
           is_bot_commit: false,
           consecutive_ci_fixes: consecutiveCiFixes,
           run_url: details.runUrl,
+          ci_run_id: ciRunId,
+          duration_ms: durationMs,
           sha,
         };
       }
@@ -476,6 +496,8 @@ export async function waitForCodeCi({
           is_bot_commit: true,
           consecutive_ci_fixes: consecutiveCiFixes,
           run_url: details.runUrl,
+          ci_run_id: ciRunId,
+          duration_ms: durationMs,
           sha,
         };
       }
@@ -490,6 +512,8 @@ export async function waitForCodeCi({
           is_bot_commit: true,
           consecutive_ci_fixes: consecutiveCiFixes,
           run_url: details.runUrl,
+          ci_run_id: ciRunId,
+          duration_ms: durationMs,
           sha,
         };
       }
@@ -503,6 +527,8 @@ export async function waitForCodeCi({
         reason: details.classification.reason,
         summary: details.summary,
         run_url: details.runUrl,
+        ci_run_id: ciRunId,
+        duration_ms: durationMs,
         sha,
       };
     }
@@ -514,6 +540,8 @@ export async function waitForCodeCi({
         alert_kind: 'ci_wait_failed',
         reason: `等待 PR #${prNumber}（${sha.slice(0, 7)}）CI 结论超时，已 Fail-Closed 阻塞并跳过双审`,
         run_url: latestRun?.html_url || '',
+        ci_run_id: extractRunIdFromUrl(latestRun?.html_url || '') || latestRun?.id || null,
+        duration_ms: Math.max(0, now() - startedMs),
         sha,
       };
     }
@@ -541,6 +569,77 @@ async function main() {
   const pollIntervalMs = Number(process.env.TRI_AGENT_CI_POLL_INTERVAL_MS || DEFAULT_CI_POLL_INTERVAL_MS);
 
   const result = await waitForCodeCi({ api, prNumber, sha, entry, fullReview, timeoutMs, pollIntervalMs });
+  const eventsFile = args['events-out'] || process.env.TRI_AGENT_EVENTS_FILE || '';
+  if (eventsFile) {
+    const issueNum = Number(args.issue) || null;
+    const builder = args.builder || null;
+    const triggerType = args['trigger-type'] || (entry === 'auto_publish' ? 'auto_publish' : 'manual_review_pr');
+    const ciRunId = result.ci_run_id || result.ci_status?.ci_run_id || extractRunIdFromUrl(result.run_url || result.ci_status?.run_url || '');
+    appendEventBestEffort(eventsFile, {
+      event: 'ci_wait_completed',
+      issue: issueNum,
+      pr: prNumber,
+      head_sha: sha,
+      phase: 'code',
+      stage: 'ci_wait',
+      actor_type: 'bot',
+      builder,
+      trigger_type: triggerType,
+      ci_run_id: ciRunId,
+      duration_ms: result.duration_ms ?? null,
+      outcome: result.decision,
+      detail: {
+        decision: result.decision,
+        ci_category: result.category ?? null,
+        alert_kind: result.alert_kind ?? null,
+        ci_fix_number: result.ci_fix_number ?? null,
+        is_bot_commit: typeof result.is_bot_commit === 'boolean' ? result.is_bot_commit : null,
+        job: 'wait-ci',
+      },
+    });
+    if (result.decision === 'blocked' && result.is_bot_commit === false) {
+      appendEventBestEffort(eventsFile, {
+        event: 'human_intervention',
+        issue: issueNum,
+        pr: prNumber,
+        head_sha: sha,
+        phase: 'code',
+        stage: 'ci_wait',
+        actor_type: 'human',
+        builder,
+        trigger_type: 'manual_push',
+        ci_run_id: ciRunId,
+        outcome: 'recorded',
+        detail: {
+          intervention_kind: 'manual_push',
+          is_bot_commit: false,
+          job: 'wait-ci',
+        },
+      });
+    }
+    if (result.decision === 'ci_fix') {
+      appendEventBestEffort(eventsFile, {
+        event: 'ci_fix_dispatched',
+        issue: issueNum,
+        pr: prNumber,
+        head_sha: sha,
+        phase: 'code',
+        stage: 'ci_fix',
+        actor_type: 'bot',
+        builder,
+        trigger_type: 'auto_ci_fix',
+        ci_run_id: ciRunId,
+        outcome: 'ci_fix',
+        detail: {
+          ci_fix_number: result.ci_fix_number,
+          max_ci_fixes: result.max_ci_fixes,
+          ci_category: result.category ?? null,
+          job: 'wait-ci',
+        },
+      });
+    }
+    appendEventsStepSummaryBestEffort(eventsFile, { title: 'CI 等待事件摘要' });
+  }
 
   if (result.decision === 'proceed_review' && args['ci-status-out']) {
     mkdirSync(dirname(args['ci-status-out']), { recursive: true });

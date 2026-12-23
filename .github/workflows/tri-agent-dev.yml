@@ -112,6 +112,7 @@ jobs:
       review_min_run_id: ${{ steps.prepare.outputs.review_min_run_id }}
       review_min_run_attempt: ${{ steps.prepare.outputs.review_min_run_attempt }}
       handoff_blocked: ${{ steps.prepare.outputs.handoff_blocked }}
+      trigger_type: ${{ steps.prepare.outputs.trigger_type }}
     steps:
       - name: 仅允许从 main 触发
         run: |
@@ -144,7 +145,7 @@ jobs:
           RESUME_HEAD_SHA: ${{ inputs.resume_head_sha }}
         run: |
           set -euo pipefail
-          args=(prepare --action "$ACTION" --context-out ".tri-agent/context.json" --existing-dir ".tri-agent/existing")
+          args=(prepare --action "$ACTION" --context-out ".tri-agent/context.json" --existing-dir ".tri-agent/existing" --events-out "${RUNNER_TEMP}/tri-agent-events.jsonl")
           [ -n "$ISSUE" ] && args+=(--issue "$ISSUE")
           [ -n "$PR" ] && args+=(--pr "$PR")
           [ -n "$BUILDER" ] && args+=(--builder "$BUILDER")
@@ -157,6 +158,19 @@ jobs:
             args+=("--head-sha=$SUPPLEMENT_HEAD_SHA" "--contract=$SUPPLEMENT_CONTRACT")
           fi
           node scripts/ci/tri-agent-control.mjs "${args[@]}"
+
+      - name: 输出 prepare 事件摘要
+        if: always()
+        run: node scripts/ci/tri-agent-lib.mjs summarize-events --file "${RUNNER_TEMP}/tri-agent-events.jsonl" --title "Prepare 事件摘要" || true
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        continue-on-error: true
+        with:
+          name: tri-agent-events-${{ github.run_id }}-${{ github.run_attempt }}-prepare
+          path: ${{ runner.temp }}/tri-agent-events.jsonl
+          if-no-files-found: ignore
+          retention-days: 90
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -253,6 +267,7 @@ jobs:
           path: .tri-agent
 
       - name: 渲染方案/开发提示词
+        id: render
         env:
           PHASE: ${{ needs.prepare.outputs.phase }}
           BUILDER: ${{ needs.prepare.outputs.builder }}
@@ -270,6 +285,7 @@ jobs:
              && [ -S "/run/ai-sota-test/control.sock" ] && [ -f "/usr/local/lib/ai-sota-test/mcp.py" ]; then
             test_mode="enabled"
           fi
+          echo "test_mode=${test_mode}" >> "$GITHUB_OUTPUT"
           node "$RUNNER_TEMP/control/scripts/ci/tri-agent-control.mjs" render-prompt \
             --template "$template" \
             --context ".tri-agent/context.json" \
@@ -283,14 +299,23 @@ jobs:
           BUILDER: ${{ needs.prepare.outputs.builder }}
           PHASE: ${{ needs.prepare.outputs.phase }}
         run: |
+          started_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
           started=$SECONDS
           code=0
           extra_args=()
           if [ "$PHASE" = "code" ] && { [ "$BUILDER" = "opencode" ] || [ "$BUILDER" = "codex" ] || [ "$BUILDER" = "antigravity" ]; }; then
-            extra_args+=(--builder-test-stage build --builder-test-phase "$PHASE" --builder-test-run-id "$GITHUB_RUN_ID" --builder-test-run-attempt "${GITHUB_RUN_ATTEMPT:-1}")
+            extra_args+=(--builder-test-stage build --builder-test-phase "$PHASE" --builder-test-run-id "$GITHUB_RUN_ID" --builder-test-run-attempt "${GITHUB_RUN_ATTEMPT:-1}" --builder-test-stats-out "${RUNNER_TEMP}/builder-selftest-stats.json")
           fi
           bash "$RUNNER_TEMP/control/run-agent.sh" "$BUILDER" builder ".tri-agent/prompt.md" "$GITHUB_WORKSPACE" ".tri-agent/builder.out" ${extra_args[@]+"${extra_args[@]}"} || code=$?
+          duration_ms=$(( (SECONDS - started) * 1000 ))
+          completed_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
           printf 'Builder %s 耗时：%ss（退出码 %s）\n' "$BUILDER" "$((SECONDS - started))" "$code"
+          cat > "$RUNNER_TEMP/build-timing.env" <<EOF_TIMING
+          EXIT_CODE=${code}
+          DURATION_MS=${duration_ms}
+          STARTED_AT_UTC=${started_at_utc}
+          COMPLETED_AT_UTC=${completed_at_utc}
+          EOF_TIMING
           if [ "$code" -eq 10 ]; then echo "login=true" >> "$GITHUB_OUTPUT"; fi
           if [ "$code" -eq 11 ]; then echo "quota=true" >> "$GITHUB_OUTPUT"; fi
           exit "$code"
@@ -315,6 +340,91 @@ jobs:
           git diff --cached --name-only > .tri-agent/change.files
           git status --short > .tri-agent/change.status
           printf '变更文件数：%s\n' "$(wc -l < .tri-agent/change.files)"
+
+      - name: 记录构建与自测运行事件
+        if: always()
+        env:
+          PHASE: ${{ needs.prepare.outputs.phase }}
+          BUILDER: ${{ needs.prepare.outputs.builder }}
+          ISSUE: ${{ needs.prepare.outputs.issue_number }}
+          PR: ${{ needs.prepare.outputs.pr_number }}
+          TRIGGER_TYPE: ${{ needs.prepare.outputs.trigger_type }}
+          TEST_MODE: ${{ steps.render.outputs.test_mode }}
+        run: |
+          lib="$RUNNER_TEMP/control/scripts/ci/tri-agent-lib.mjs"
+          if [ ! -f "$lib" ]; then exit 0; fi
+          EXIT_CODE=""
+          DURATION_MS=""
+          STARTED_AT_UTC=""
+          COMPLETED_AT_UTC=""
+          [ -f "$RUNNER_TEMP/build-timing.env" ] && . "$RUNNER_TEMP/build-timing.env"
+          export EXIT_CODE DURATION_MS STARTED_AT_UTC COMPLETED_AT_UTC
+          events_file="$RUNNER_TEMP/tri-agent-events.jsonl"
+          start_sha=""
+          [ -f "$RUNNER_TEMP/tri-agent-start-sha" ] && start_sha=$(cat "$RUNNER_TEMP/tri-agent-start-sha" || true)
+          if [ "$PHASE" = "code" ] && { [ "$BUILDER" = "opencode" ] || [ "$BUILDER" = "codex" ] || [ "$BUILDER" = "antigravity" ]; }; then
+            node "$lib" selftest-event \
+              --file "$events_file" \
+              --stats-file "$RUNNER_TEMP/builder-selftest-stats.json" \
+              --expected "${TEST_MODE:-disabled}" \
+              --stage build \
+              --issue "$ISSUE" \
+              --pr "$PR" \
+              --sha "$start_sha" \
+              --builder "$BUILDER" \
+              --trigger-type "$TRIGGER_TYPE" \
+              --best-effort || true
+          fi
+          outcome="failed"
+          if [ "$EXIT_CODE" = "0" ]; then outcome="ok"
+          elif [ "$EXIT_CODE" = "10" ]; then outcome="login_required"
+          elif [ "$EXIT_CODE" = "11" ]; then outcome="quota_exhausted"
+          fi
+          detail=$(node -e 'console.log(JSON.stringify({ exit_code: process.env.EXIT_CODE !== "" ? Number(process.env.EXIT_CODE) : null, job: "build", started_at_utc: process.env.STARTED_AT_UTC || null, completed_at_utc: process.env.COMPLETED_AT_UTC || null }))' || echo '{}')
+          node "$lib" record-event \
+            --file "$events_file" \
+            --event stage_completed \
+            --phase "$PHASE" \
+            --stage build \
+            --actor-type bot \
+            --issue "$ISSUE" \
+            --pr "$PR" \
+            --sha "$start_sha" \
+            --builder "$BUILDER" \
+            --trigger-type "$TRIGGER_TYPE" \
+            --duration-ms "$DURATION_MS" \
+            --outcome "$outcome" \
+            --detail-json "$detail" \
+            --best-effort || true
+          if [ "$EXIT_CODE" = "10" ] || [ "$EXIT_CODE" = "11" ]; then
+            pause_reason="quota_exhausted"
+            [ "$EXIT_CODE" = "10" ] && pause_reason="login_required"
+            pdetail=$(node -e 'console.log(JSON.stringify({ pause_reason: process.argv[1], exit_code: Number(process.env.EXIT_CODE), job: "build" }))' "$pause_reason" || echo '{}')
+            node "$lib" record-event \
+              --file "$events_file" \
+              --event quota_paused \
+              --phase "$PHASE" \
+              --stage build \
+              --actor-type bot \
+              --issue "$ISSUE" \
+              --pr "$PR" \
+              --sha "$start_sha" \
+              --builder "$BUILDER" \
+              --trigger-type "$TRIGGER_TYPE" \
+              --outcome "$pause_reason" \
+              --detail-json "$pdetail" \
+              --best-effort || true
+          fi
+          node "$lib" summarize-events --file "$events_file" --title "Builder 构建事件摘要" || true
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        continue-on-error: true
+        with:
+          name: tri-agent-events-${{ github.run_id }}-${{ github.run_attempt }}-build
+          path: ${{ runner.temp }}/tri-agent-events.jsonl
+          if-no-files-found: ignore
+          retention-days: 90
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -384,7 +494,21 @@ jobs:
             --builder "$BUILDER" \
             --branch "$BRANCH" \
             --patch ".tri-agent/builder/change.patch" \
-            --context ".tri-agent/context.json"
+            --context ".tri-agent/context.json" \
+            --events-out "${RUNNER_TEMP}/tri-agent-events.jsonl"
+
+      - name: 输出 publish 事件摘要
+        if: always()
+        run: node scripts/ci/tri-agent-lib.mjs summarize-events --file "${RUNNER_TEMP}/tri-agent-events.jsonl" --title "Publish 事件摘要" || true
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        continue-on-error: true
+        with:
+          name: tri-agent-events-${{ github.run_id }}-${{ github.run_attempt }}-publish
+          path: ${{ runner.temp }}/tri-agent-events.jsonl
+          if-no-files-found: ignore
+          retention-days: 90
 
   wait-ci:
     name: wait for external CI (code)
@@ -422,16 +546,32 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           PR: ${{ needs.publish.outputs.pr_number || needs.prepare.outputs.pr_number }}
           SHA: ${{ needs.publish.outputs.head_sha || needs.prepare.outputs.head_sha }}
+          ISSUE: ${{ needs.prepare.outputs.issue_number }}
+          BUILDER: ${{ needs.prepare.outputs.builder }}
+          TRIGGER_TYPE: ${{ needs.prepare.outputs.trigger_type }}
           ENTRY: ${{ (needs.publish.outputs.publish_result == 'published' || inputs.ci_recheck == true) && 'auto_publish' || 'manual_review' }}
           FULL_REVIEW: ${{ inputs.full_review }}
         run: |
           node scripts/ci/tri-agent-ci-gate.mjs wait-ci \
             --pr "$PR" \
             --sha "$SHA" \
+            --issue "$ISSUE" \
+            --builder "$BUILDER" \
+            --trigger-type "$TRIGGER_TYPE" \
             --entry "$ENTRY" \
             --full-review "$FULL_REVIEW" \
+            --events-out "${RUNNER_TEMP}/tri-agent-events.jsonl" \
             --ci-status-out ".tri-agent/ci-status.json" \
             --ci-fix-out ".tri-agent/ci-fix-request.json"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        continue-on-error: true
+        with:
+          name: tri-agent-events-${{ github.run_id }}-${{ github.run_attempt }}-wait-ci
+          path: ${{ runner.temp }}/tri-agent-events.jsonl
+          if-no-files-found: ignore
+          retention-days: 90
 
       - name: 上传 CI 通过摘要
         if: steps.wait.outputs.decision == 'proceed_review' && hashFiles('.tri-agent/ci-status.json') != ''
@@ -536,10 +676,19 @@ jobs:
         env:
           BUILDER: ${{ needs.prepare.outputs.builder }}
         run: |
+          started_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
           started=$SECONDS
           code=0
           bash "$RUNNER_TEMP/control/run-agent.sh" "$BUILDER" builder ".tri-agent/prompt.md" "$GITHUB_WORKSPACE" ".tri-agent/cifix.out" || code=$?
+          duration_ms=$(( (SECONDS - started) * 1000 ))
+          completed_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
           printf 'CI-Fix Builder %s 耗时：%ss（退出码 %s）\n' "$BUILDER" "$((SECONDS - started))" "$code"
+          cat > "$RUNNER_TEMP/cifix-timing.env" <<EOF_TIMING
+          EXIT_CODE=${code}
+          DURATION_MS=${duration_ms}
+          STARTED_AT_UTC=${started_at_utc}
+          COMPLETED_AT_UTC=${completed_at_utc}
+          EOF_TIMING
           if [ "$code" -eq 10 ]; then echo "login=true" >> "$GITHUB_OUTPUT"; fi
           if [ "$code" -eq 11 ]; then echo "quota=true" >> "$GITHUB_OUTPUT"; fi
           exit "$code"
@@ -563,6 +712,75 @@ jobs:
           fi
           git diff --cached --name-only > .tri-agent/change.files
           git status --short > .tri-agent/change.status
+
+      - name: 记录 CI 自修运行事件
+        if: always()
+        env:
+          PHASE: ${{ needs.prepare.outputs.phase }}
+          BUILDER: ${{ needs.prepare.outputs.builder }}
+          ISSUE: ${{ needs.prepare.outputs.issue_number }}
+          PR: ${{ needs.publish.outputs.pr_number || needs.prepare.outputs.pr_number }}
+          BASE_SHA: ${{ steps.start.outputs.base_sha }}
+        run: |
+          lib="$RUNNER_TEMP/control/tri-agent-lib.mjs"
+          if [ ! -f "$lib" ]; then exit 0; fi
+          EXIT_CODE=""
+          DURATION_MS=""
+          STARTED_AT_UTC=""
+          COMPLETED_AT_UTC=""
+          [ -f "$RUNNER_TEMP/cifix-timing.env" ] && . "$RUNNER_TEMP/cifix-timing.env"
+          export EXIT_CODE DURATION_MS STARTED_AT_UTC COMPLETED_AT_UTC
+          events_file="$RUNNER_TEMP/tri-agent-events.jsonl"
+          outcome="failed"
+          if [ "$EXIT_CODE" = "0" ]; then outcome="ok"
+          elif [ "$EXIT_CODE" = "10" ]; then outcome="login_required"
+          elif [ "$EXIT_CODE" = "11" ]; then outcome="quota_exhausted"
+          fi
+          detail=$(node -e 'console.log(JSON.stringify({ exit_code: process.env.EXIT_CODE !== "" ? Number(process.env.EXIT_CODE) : null, job: "ci-fix", started_at_utc: process.env.STARTED_AT_UTC || null, completed_at_utc: process.env.COMPLETED_AT_UTC || null }))' || echo '{}')
+          node "$lib" record-event \
+            --file "$events_file" \
+            --event stage_completed \
+            --phase "$PHASE" \
+            --stage ci_fix \
+            --actor-type bot \
+            --issue "$ISSUE" \
+            --pr "$PR" \
+            --sha "$BASE_SHA" \
+            --builder "$BUILDER" \
+            --trigger-type auto_ci_fix \
+            --duration-ms "$DURATION_MS" \
+            --outcome "$outcome" \
+            --detail-json "$detail" \
+            --best-effort || true
+          if [ "$EXIT_CODE" = "10" ] || [ "$EXIT_CODE" = "11" ]; then
+            pause_reason="quota_exhausted"
+            [ "$EXIT_CODE" = "10" ] && pause_reason="login_required"
+            pdetail=$(node -e 'console.log(JSON.stringify({ pause_reason: process.argv[1], exit_code: Number(process.env.EXIT_CODE), job: "ci-fix" }))' "$pause_reason" || echo '{}')
+            node "$lib" record-event \
+              --file "$events_file" \
+              --event quota_paused \
+              --phase "$PHASE" \
+              --stage ci_fix \
+              --actor-type bot \
+              --issue "$ISSUE" \
+              --pr "$PR" \
+              --sha "$BASE_SHA" \
+              --builder "$BUILDER" \
+              --trigger-type auto_ci_fix \
+              --outcome "$pause_reason" \
+              --detail-json "$pdetail" \
+              --best-effort || true
+          fi
+          node "$lib" summarize-events --file "$events_file" --title "CI 自修事件摘要" || true
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        continue-on-error: true
+        with:
+          name: tri-agent-events-${{ github.run_id }}-${{ github.run_attempt }}-ci-fix
+          path: ${{ runner.temp }}/tri-agent-events.jsonl
+          if-no-files-found: ignore
+          retention-days: 90
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -633,12 +851,14 @@ jobs:
             --base-sha "$BASE_SHA" \
             --ci-fix \
             --patch ".tri-agent/ci-fix/change.patch" \
-            --context ".tri-agent/context.json"
+            --context ".tri-agent/context.json" \
+            --events-out "${RUNNER_TEMP}/tri-agent-events.jsonl"
 
       - name: 重入精确 head_sha 的 CI 等待
         if: steps.publish_ci_fix.outputs.publish_result == 'published'
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          PHASE: ${{ needs.prepare.outputs.phase }}
           PR: ${{ steps.publish_ci_fix.outputs.pr_number }}
           SHA: ${{ steps.publish_ci_fix.outputs.head_sha }}
           ISSUE: ${{ needs.prepare.outputs.issue_number }}
@@ -647,10 +867,25 @@ jobs:
             --pr "$PR" \
             --sha "$SHA" \
             --issue "$ISSUE" \
+            --phase "$PHASE" \
             --run-id "$GITHUB_RUN_ID" \
             --run-attempt "${GITHUB_RUN_ATTEMPT:-1}" \
             --ci-fix \
-            --ci-recheck
+            --ci-recheck \
+            --events-out "${RUNNER_TEMP}/tri-agent-events.jsonl"
+
+      - name: 输出 publish-ci-fix 事件摘要
+        if: always()
+        run: node scripts/ci/tri-agent-lib.mjs summarize-events --file "${RUNNER_TEMP}/tri-agent-events.jsonl" --title "Publish CI Fix 事件摘要" || true
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        continue-on-error: true
+        with:
+          name: tri-agent-events-${{ github.run_id }}-${{ github.run_attempt }}-publish-ci-fix
+          path: ${{ runner.temp }}/tri-agent-events.jsonl
+          if-no-files-found: ignore
+          retention-days: 90
 
   review:
     name: review
@@ -727,6 +962,7 @@ jobs:
           SHA: ${{ needs.publish.outputs.head_sha || needs.prepare.outputs.head_sha }}
           PLAN_PATH: ${{ needs.publish.outputs.plan_path || needs.prepare.outputs.plan_path }}
           REVIEWERS: ${{ needs.prepare.outputs.reviewers }}
+          TRIGGER_TYPE: ${{ needs.prepare.outputs.trigger_type }}
           TRI_AGENT_TIMEOUT_SECONDS: '2700'
         run: |
           set -euo pipefail
@@ -743,10 +979,59 @@ jobs:
               ${ci_args[@]+"${ci_args[@]}"} \
               --extra "PR_NUMBER=${PR},HEAD_SHA=${SHA},PLAN_PATH=${PLAN_PATH}" \
               --out ".tri-agent/prompt-${REVIEWER}.md"
+            started_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
             started=$SECONDS
             code=0
             bash "$RUNNER_TEMP/control/run-agent.sh" "$REVIEWER" reviewer ".tri-agent/prompt-${REVIEWER}.md" "$GITHUB_WORKSPACE" ".tri-agent/raw-${REVIEWER}.txt" || code=$?
-            printf 'Reviewer %s 耗时：%ss（退出码 %s）\n' "$REVIEWER" "$((SECONDS - started))" "$code"
+            elapsed=$((SECONDS - started))
+            duration_ms=$((elapsed * 1000))
+            completed_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+            printf 'Reviewer %s 耗时：%ss（退出码 %s）\n' "$REVIEWER" "$elapsed" "$code"
+            rev_outcome="failed"
+            if [ "$code" -eq 0 ]; then
+              rev_outcome="ok"
+            elif [ "$code" -eq 10 ]; then
+              rev_outcome="login_required"
+            elif [ "$code" -eq 11 ]; then
+              rev_outcome="quota_exhausted"
+            fi
+            rdetail=$(node -e 'console.log(JSON.stringify({ exit_code: Number(process.argv[1]), job: "review", started_at_utc: process.argv[2], completed_at_utc: process.argv[3] }))' "$code" "$started_at_utc" "$completed_at_utc" || echo '{}')
+            node "$RUNNER_TEMP/control/tri-agent-lib.mjs" record-event \
+              --file "$RUNNER_TEMP/tri-agent-events.jsonl" \
+              --event stage_completed \
+              --phase "$PHASE" \
+              --stage review \
+              --actor-type bot \
+              --issue "$ISSUE" \
+              --pr "$PR" \
+              --sha "$SHA" \
+              --builder "$BUILDER" \
+              --reviewer "$REVIEWER" \
+              --trigger-type "${TRIGGER_TYPE:-}" \
+              --duration-ms "$duration_ms" \
+              --outcome "$rev_outcome" \
+              --detail-json "$rdetail" \
+              --best-effort >/dev/null || true
+            if [ "$code" -eq 10 ] || [ "$code" -eq 11 ]; then
+              pause_reason="quota_exhausted"
+              [ "$code" -eq 10 ] && pause_reason="login_required"
+              pdetail=$(node -e 'console.log(JSON.stringify({ pause_reason: process.argv[1], exit_code: Number(process.argv[2]), job: "review" }))' "$pause_reason" "$code" || echo '{}')
+              node "$RUNNER_TEMP/control/tri-agent-lib.mjs" record-event \
+                --file "$RUNNER_TEMP/tri-agent-events.jsonl" \
+                --event quota_paused \
+                --phase "$PHASE" \
+                --stage review \
+                --actor-type bot \
+                --issue "$ISSUE" \
+                --pr "$PR" \
+                --sha "$SHA" \
+                --builder "$BUILDER" \
+                --reviewer "$REVIEWER" \
+                --trigger-type "${TRIGGER_TYPE:-}" \
+                --outcome "$pause_reason" \
+                --detail-json "$pdetail" \
+                --best-effort >/dev/null || true
+            fi
             if [ "$code" -eq 0 ]; then
               if [ -n "$(git status --porcelain)" ]; then
                 echo "Reviewer ${REVIEWER} 修改了工作区，拒绝其回执"
@@ -791,6 +1076,22 @@ jobs:
           echo "run_id=${GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
           echo "run_attempt=${attempt}" >> "$GITHUB_OUTPUT"
           echo "name=tri-agent-raw-${GITHUB_RUN_ID}-${attempt}-${sha}" >> "$GITHUB_OUTPUT"
+
+      - name: 输出 review 事件摘要
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/control/tri-agent-lib.mjs" ]; then
+            node "$RUNNER_TEMP/control/tri-agent-lib.mjs" summarize-events --file "$RUNNER_TEMP/tri-agent-events.jsonl" --title "Review 执行事件摘要" || true
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        continue-on-error: true
+        with:
+          name: tri-agent-events-${{ github.run_id }}-${{ github.run_attempt }}-review
+          path: ${{ runner.temp }}/tri-agent-events.jsonl
+          if-no-files-found: ignore
+          retention-days: 90
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -886,8 +1187,23 @@ jobs:
             --review-run-attempt "${RAW_REVIEW_RUN_ATTEMPT:-${GITHUB_RUN_ATTEMPT:-1}}" \
             --review-min-run-id "${REVIEW_MIN_RUN_ID:-}" \
             --review-min-run-attempt "${REVIEW_MIN_RUN_ATTEMPT:-}" \
+            --trigger-type "${TRIGGER_TYPE:-}" \
+            --events-out "${RUNNER_TEMP}/tri-agent-events.jsonl" \
             --verify-head \
             ${extra_archive[@]+"${extra_archive[@]}"}
+
+      - name: 输出 archive 事件摘要
+        if: always()
+        run: node scripts/ci/tri-agent-lib.mjs summarize-events --file "${RUNNER_TEMP}/tri-agent-events.jsonl" --title "Archive 归档事件摘要" || true
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        continue-on-error: true
+        with:
+          name: tri-agent-events-${{ github.run_id }}-${{ github.run_attempt }}-archive
+          path: ${{ runner.temp }}/tri-agent-events.jsonl
+          if-no-files-found: ignore
+          retention-days: 90
 
       - name: 归档 codex 权威回执
         if: hashFiles('.tri-agent/receipts/codex/receipt.json') != ''
@@ -1014,6 +1330,7 @@ jobs:
           path: .tri-agent
 
       - name: 渲染修订提示词
+        id: render
         env:
           PHASE: ${{ needs.prepare.outputs.phase }}
           BUILDER: ${{ needs.prepare.outputs.builder }}
@@ -1030,6 +1347,7 @@ jobs:
              && [ -S "/run/ai-sota-test/control.sock" ] && [ -f "/usr/local/lib/ai-sota-test/mcp.py" ]; then
             test_mode="enabled"
           fi
+          echo "test_mode=${test_mode}" >> "$GITHUB_OUTPUT"
           node "$RUNNER_TEMP/control/tri-agent-control.mjs" render-prompt \
             --template "$template" \
             --context ".tri-agent/context.json" \
@@ -1044,14 +1362,23 @@ jobs:
           BUILDER: ${{ needs.prepare.outputs.builder }}
           PHASE: ${{ needs.prepare.outputs.phase }}
         run: |
+          started_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
           started=$SECONDS
           code=0
           extra_args=()
           if [ "$PHASE" = "code" ] && { [ "$BUILDER" = "opencode" ] || [ "$BUILDER" = "codex" ] || [ "$BUILDER" = "antigravity" ]; }; then
-            extra_args+=(--builder-test-stage revise --builder-test-phase "$PHASE" --builder-test-run-id "$GITHUB_RUN_ID" --builder-test-run-attempt "${GITHUB_RUN_ATTEMPT:-1}")
+            extra_args+=(--builder-test-stage revise --builder-test-phase "$PHASE" --builder-test-run-id "$GITHUB_RUN_ID" --builder-test-run-attempt "${GITHUB_RUN_ATTEMPT:-1}" --builder-test-stats-out "${RUNNER_TEMP}/builder-selftest-stats.json")
           fi
           bash "$RUNNER_TEMP/control/run-agent.sh" "$BUILDER" builder ".tri-agent/prompt.md" "$GITHUB_WORKSPACE" ".tri-agent/revise.out" ${extra_args[@]+"${extra_args[@]}"} || code=$?
+          duration_ms=$(( (SECONDS - started) * 1000 ))
+          completed_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
           printf 'Revise Builder %s 耗时：%ss（退出码 %s）\n' "$BUILDER" "$((SECONDS - started))" "$code"
+          cat > "$RUNNER_TEMP/revise-timing.env" <<EOF_TIMING
+          EXIT_CODE=${code}
+          DURATION_MS=${duration_ms}
+          STARTED_AT_UTC=${started_at_utc}
+          COMPLETED_AT_UTC=${completed_at_utc}
+          EOF_TIMING
           if [ "$code" -eq 10 ]; then echo "login=true" >> "$GITHUB_OUTPUT"; fi
           if [ "$code" -eq 11 ]; then echo "quota=true" >> "$GITHUB_OUTPUT"; fi
           exit "$code"
@@ -1075,6 +1402,89 @@ jobs:
           fi
           git diff --cached --name-only > .tri-agent/change.files
           git status --short > .tri-agent/change.status
+
+      - name: 记录修订与自测运行事件
+        if: always()
+        env:
+          PHASE: ${{ needs.prepare.outputs.phase }}
+          BUILDER: ${{ needs.prepare.outputs.builder }}
+          ISSUE: ${{ needs.prepare.outputs.issue_number }}
+          PR: ${{ needs.publish.outputs.pr_number || needs.prepare.outputs.pr_number }}
+          BASE_SHA: ${{ steps.start.outputs.base_sha }}
+          TEST_MODE: ${{ steps.render.outputs.test_mode }}
+        run: |
+          lib="$RUNNER_TEMP/control/tri-agent-lib.mjs"
+          if [ ! -f "$lib" ]; then exit 0; fi
+          EXIT_CODE=""
+          DURATION_MS=""
+          STARTED_AT_UTC=""
+          COMPLETED_AT_UTC=""
+          [ -f "$RUNNER_TEMP/revise-timing.env" ] && . "$RUNNER_TEMP/revise-timing.env"
+          export EXIT_CODE DURATION_MS STARTED_AT_UTC COMPLETED_AT_UTC
+          events_file="$RUNNER_TEMP/tri-agent-events.jsonl"
+          if [ "$PHASE" = "code" ] && { [ "$BUILDER" = "opencode" ] || [ "$BUILDER" = "codex" ] || [ "$BUILDER" = "antigravity" ]; }; then
+            node "$lib" selftest-event \
+              --file "$events_file" \
+              --stats-file "$RUNNER_TEMP/builder-selftest-stats.json" \
+              --expected "${TEST_MODE:-disabled}" \
+              --stage revise \
+              --issue "$ISSUE" \
+              --pr "$PR" \
+              --sha "$BASE_SHA" \
+              --builder "$BUILDER" \
+              --trigger-type auto_revision \
+              --best-effort || true
+          fi
+          outcome="failed"
+          if [ "$EXIT_CODE" = "0" ]; then outcome="ok"
+          elif [ "$EXIT_CODE" = "10" ]; then outcome="login_required"
+          elif [ "$EXIT_CODE" = "11" ]; then outcome="quota_exhausted"
+          fi
+          detail=$(node -e 'console.log(JSON.stringify({ exit_code: process.env.EXIT_CODE !== "" ? Number(process.env.EXIT_CODE) : null, job: "revise", started_at_utc: process.env.STARTED_AT_UTC || null, completed_at_utc: process.env.COMPLETED_AT_UTC || null }))' || echo '{}')
+          node "$lib" record-event \
+            --file "$events_file" \
+            --event stage_completed \
+            --phase "$PHASE" \
+            --stage revise \
+            --actor-type bot \
+            --issue "$ISSUE" \
+            --pr "$PR" \
+            --sha "$BASE_SHA" \
+            --builder "$BUILDER" \
+            --trigger-type auto_revision \
+            --duration-ms "$DURATION_MS" \
+            --outcome "$outcome" \
+            --detail-json "$detail" \
+            --best-effort || true
+          if [ "$EXIT_CODE" = "10" ] || [ "$EXIT_CODE" = "11" ]; then
+            pause_reason="quota_exhausted"
+            [ "$EXIT_CODE" = "10" ] && pause_reason="login_required"
+            pdetail=$(node -e 'console.log(JSON.stringify({ pause_reason: process.argv[1], exit_code: Number(process.env.EXIT_CODE), job: "revise" }))' "$pause_reason" || echo '{}')
+            node "$lib" record-event \
+              --file "$events_file" \
+              --event quota_paused \
+              --phase "$PHASE" \
+              --stage revise \
+              --actor-type bot \
+              --issue "$ISSUE" \
+              --pr "$PR" \
+              --sha "$BASE_SHA" \
+              --builder "$BUILDER" \
+              --trigger-type auto_revision \
+              --outcome "$pause_reason" \
+              --detail-json "$pdetail" \
+              --best-effort || true
+          fi
+          node "$lib" summarize-events --file "$events_file" --title "Builder 修订事件摘要" || true
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        continue-on-error: true
+        with:
+          name: tri-agent-events-${{ github.run_id }}-${{ github.run_attempt }}-revise
+          path: ${{ runner.temp }}/tri-agent-events.jsonl
+          if-no-files-found: ignore
+          retention-days: 90
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -1145,7 +1555,21 @@ jobs:
             --base-sha "$BASE_SHA" \
             --revision \
             --patch ".tri-agent/revision/change.patch" \
-            --context ".tri-agent/context.json"
+            --context ".tri-agent/context.json" \
+            --events-out "${RUNNER_TEMP}/tri-agent-events.jsonl"
+
+      - name: 输出 publish-revision 事件摘要
+        if: always()
+        run: node scripts/ci/tri-agent-lib.mjs summarize-events --file "${RUNNER_TEMP}/tri-agent-events.jsonl" --title "Publish Revision 事件摘要" || true
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        continue-on-error: true
+        with:
+          name: tri-agent-events-${{ github.run_id }}-${{ github.run_attempt }}-publish-revision
+          path: ${{ runner.temp }}/tri-agent-events.jsonl
+          if-no-files-found: ignore
+          retention-days: 90
 
   dispatch-review:
     name: dispatch re-review
@@ -1185,10 +1609,25 @@ jobs:
             --pr "$PR" \
             --sha "$SHA" \
             --issue "$ISSUE" \
+            --phase "$PHASE" \
             --run-id "$GITHUB_RUN_ID" \
             --run-attempt "${GITHUB_RUN_ATTEMPT:-1}" \
             --revision-number "$REVISION_NUMBER" \
+            --events-out "${RUNNER_TEMP}/tri-agent-events.jsonl" \
             ${extra[@]+"${extra[@]}"}
+
+      - name: 输出 dispatch-review 事件摘要
+        if: always()
+        run: node scripts/ci/tri-agent-lib.mjs summarize-events --file "${RUNNER_TEMP}/tri-agent-events.jsonl" --title "Dispatch Review 事件摘要" || true
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        continue-on-error: true
+        with:
+          name: tri-agent-events-${{ github.run_id }}-${{ github.run_attempt }}-dispatch-review
+          path: ${{ runner.temp }}/tri-agent-events.jsonl
+          if-no-files-found: ignore
+          retention-days: 90
 
 
   notify-stalled:
