@@ -5,7 +5,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
 import { evaluateGate } from './check-tri-agent-gate.mjs';
-import { notifyAutomation } from './tri-agent-notify.mjs';
+import { notifyAutomation, reviewResumeStalledMarker } from './tri-agent-notify.mjs';
 import { findPlanFile, isValidRequireDesignPaths } from './tri-agent-control.mjs';
 import {
   AGENTS,
@@ -732,6 +732,8 @@ export const DISPATCH_CONFIRM_GRACE_MS = 10 * 60 * 1000;
 export const MAX_DISPATCH_ATTEMPTS_PER_RETRY = 2;
 const DISPATCH_CLOCK_SKEW_MS = 60 * 1000;
 const MAX_RECENT_RUN_PAGES = 5;
+const NON_RETRYABLE_DISPATCH_STATUSES = new Set([400, 401, 403, 404, 422]);
+const RETRYABLE_DISPATCH_REJECTION_STATUSES = new Set([429]);
 
 async function inspectDispatchedResumeRuns(api, { prNumber, sinceMs }) {
   const root = `/repos/${api.repo}/actions`;
@@ -927,12 +929,29 @@ export async function resumePausedReviews({
 
       const nextRetryCount = marker.auto_retry_count + 1;
       const epochKey = currentEpoch || '0';
+      const stalledMarker = reviewResumeStalledMarker(pr.head.sha, currentEpoch || '', nextRetryCount);
+      // 一旦该轮次已发出停派转人工告警标记，后续巡检直接保持停派，绝不再查询或补派，防止与人工重跑冲突。
+      if (stalledMarker && comments.some((row) => isActionsBot(row?.user)
+        && String(row?.body || '').startsWith(`${stalledMarker}\n`))) {
+        result.stalled.push({
+          pr: pr.number,
+          head_sha: pr.head.sha,
+          review_epoch: currentEpoch,
+          retry_count: nextRetryCount,
+          reason: 'already_stalled',
+        });
+        continue;
+      }
       const idempotencyMarker = `<!-- tri-agent-auto:review-resume:${pr.number}:${pr.head.sha}:${epochKey}:${nextRetryCount} -->`;
+      const rejectedMarker = `<!-- tri-agent-auto:review-resume-rejected:${pr.number}:${pr.head.sha}:${epochKey}:${nextRetryCount} -->`;
       const registrations = comments
         .filter((row) => isActionsBot(row?.user)
           && String(row?.body || '').startsWith(`${idempotencyMarker}\n`))
         .sort((a, b) => (Number(a.id) || 0) - (Number(b.id) || 0));
-      let dispatchAttempt = 1;
+      const rejections = comments.filter((row) => isActionsBot(row?.user)
+        && String(row?.body || '').startsWith(`${rejectedMarker}\n`));
+      const totalAttempts = registrations.length + rejections.length;
+      let dispatchAttempt = totalAttempts + 1;
       if (registrations.length > 0) {
         const latestReg = registrations[registrations.length - 1];
         const latestRegMs = Date.parse(latestReg?.created_at || '');
@@ -1004,7 +1023,7 @@ export async function resumePausedReviews({
           });
           continue;
         }
-        if (registrations.length >= MAX_DISPATCH_ATTEMPTS_PER_RETRY) {
+        if (totalAttempts >= MAX_DISPATCH_ATTEMPTS_PER_RETRY) {
           await alert('review_resume_stalled', pr.number, pr.head.sha, meta.issue_number, {
             phase: meta.phase,
             stage: 'review',
@@ -1020,8 +1039,24 @@ export async function resumePausedReviews({
           });
           continue;
         }
-        dispatchAttempt = registrations.length + 1;
+        dispatchAttempt = totalAttempts + 1;
       } else {
+        if (totalAttempts >= MAX_DISPATCH_ATTEMPTS_PER_RETRY) {
+          await alert('review_resume_stalled', pr.number, pr.head.sha, meta.issue_number, {
+            phase: meta.phase,
+            stage: 'review',
+            reviewEpoch: currentEpoch || '',
+            retryCount: nextRetryCount,
+          });
+          result.stalled.push({
+            pr: pr.number,
+            head_sha: pr.head.sha,
+            review_epoch: currentEpoch,
+            retry_count: nextRetryCount,
+            reason: 'dispatch_retry_exhausted',
+          });
+          continue;
+        }
         const activeRuns = await getActiveRuns();
         if (hasActiveDevRunForPull(activeRuns, pr.number, meta.issue_number)) {
           result.skipped.push({ pr: pr.number, reason: 'in_flight_run' });
@@ -1107,9 +1142,41 @@ export async function resumePausedReviews({
         await api.dispatchWorkflow('tri-agent-dev.yml', BASE, inputs);
       } catch (error) {
         if (error instanceof GitHubApiError
-            && [400, 401, 403, 404, 422, 429].includes(error.status)
-            && positiveNumber(commentId)) {
-          await api.request('DELETE', `/repos/${api.repo}/issues/comments/${commentId}`);
+            && (NON_RETRYABLE_DISPATCH_STATUSES.has(error.status)
+              || RETRYABLE_DISPATCH_REJECTION_STATUSES.has(error.status))) {
+          if (positiveNumber(commentId)) {
+            try {
+              await api.request('DELETE', `/repos/${api.repo}/issues/comments/${commentId}`);
+            } catch {
+              // 删除临时登记失败不阻断后续停派状态或失败计数持久化。
+            }
+          }
+          const nonRetryable = NON_RETRYABLE_DISPATCH_STATUSES.has(error.status);
+          if (nonRetryable || dispatchAttempt >= MAX_DISPATCH_ATTEMPTS_PER_RETRY) {
+            await alert('review_resume_stalled', pr.number, pr.head.sha, meta.issue_number, {
+              phase: meta.phase,
+              stage: 'review',
+              reviewEpoch: currentEpoch || '',
+              retryCount: nextRetryCount,
+            });
+            result.stalled.push({
+              pr: pr.number,
+              head_sha: pr.head.sha,
+              review_epoch: currentEpoch,
+              retry_count: nextRetryCount,
+              reason: nonRetryable ? 'dispatch_rejected' : 'dispatch_retry_exhausted',
+              status: error.status,
+            });
+          } else {
+            try {
+              await api.commentIssue(
+                pr.number,
+                `${rejectedMarker}\n自动续跑派发被限流拒绝（HTTP ${error.status}，尝试 ${dispatchAttempt}/${MAX_DISPATCH_ATTEMPTS_PER_RETRY}），保留失败计数以限制后续补派。`,
+              );
+            } catch {
+              // 仅尽力持久化计数；不影响本次错误上报。
+            }
+          }
         }
         throw error;
       }

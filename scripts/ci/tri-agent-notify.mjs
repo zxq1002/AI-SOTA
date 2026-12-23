@@ -74,6 +74,14 @@ async function builderReason(file) {
   }
 }
 
+export function reviewResumeStalledMarker(sha, reviewEpoch = '', retryCount = null) {
+  const head = /^[0-9a-f]{40}$/.test(sha || '') ? sha : '';
+  if (!head) return '';
+  const epochKey = typeof reviewEpoch === 'string' && /^\d+\.\d+$/.test(reviewEpoch.trim()) ? reviewEpoch.trim() : '0';
+  const retryKey = Number.isSafeInteger(Number(retryCount)) && Number(retryCount) > 0 ? String(Number(retryCount)) : '0';
+  return `<!-- tri-agent-alert:review_resume_stalled:${head}:${epochKey}:r${retryKey} -->`;
+}
+
 export async function notifyAutomation({
   api, kind, pr, sha, issue, phase = '', stage = '', runId = process.env.GITHUB_RUN_ID, mergeSha = '', reasonFile, reviewEpoch = '', retryCount = null,
   notifier = createPushNotifier({ pushplus: {
@@ -100,7 +108,9 @@ export async function notifyAutomation({
     : (kind === 'review_resume_exhausted' && head
       ? `${head}:${epochKey}`
       : (perRun && runKey ? `run-${runKey}` : head || issueKey));
-  const marker = `<!-- tri-agent-alert:${kind}:${fingerprint} -->`;
+  const marker = (kind === 'review_resume_stalled' && head)
+    ? reviewResumeStalledMarker(head, reviewEpoch, retryCount)
+    : `<!-- tri-agent-alert:${kind}:${fingerprint} -->`;
   const [title, advice] = messages[kind];
   const repo = `https://github.com/${api.repo}`;
   const link = `${repo}/${pr ? 'pull' : 'issues'}/${id}`;

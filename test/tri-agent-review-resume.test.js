@@ -1133,3 +1133,160 @@ test('PR #309 审查修复 P2-3：收紧 quota 匹配、权限优先于退出码
   assert.equal(okRes.status, 11, okRes.stderr);
   assert.match(okRes.stderr, /QUOTA_EXHAUSTED/);
 });
+
+test('PR #309 复审修复：已发转人工告警后跨轮永久停派，且连续 422/429 拒派严格封顶', async () => {
+  const makePauseComment = () => botComment(1, renderArchiveStateMarker({
+    schema: 1,
+    status: 'paused',
+    pr_number: 306,
+    head_sha: SHA_A,
+    review_epoch: '500.1',
+    missing_reviewers: ['codex'],
+    reviewer_errors: { codex: 'quota_exhausted' },
+    auto_retry_count: 0,
+    next_retry_after_utc: '2026-12-23T08:00:00.000Z',
+  }), '2026-12-23T07:00:00.000Z');
+  const regMarker = `<!-- tri-agent-auto:review-resume:306:${SHA_A}:500.1:1 -->`;
+  const makeReg = (id, createdAt) => botComment(id, `${regMarker}\n已登记自动续跑`, createdAt);
+
+  const createStatefulFixture = ({ initialComments, dispatchImpl, recentRunsImpl }) => {
+    const comments = [...initialComments];
+    let nextId = 100;
+    let dispatchCalls = 0;
+    let postedRegs = 0;
+    let deletedRegs = 0;
+    let stalledAlerts = 0;
+    let recentRunsQueries = 0;
+    const api = {
+      repo: REPO,
+      async request(method, path) {
+        if (method === 'GET' && path.includes('/pulls?state=open')) {
+          return path.includes('page=1') ? [makeManagedPr({ reviewMinRunId: 500, reviewMinRunAttempt: 1 })] : [];
+        }
+        if (method === 'GET' && path.includes('/workflows/tri-agent-dev.yml/runs?') && path.includes('status=')) {
+          return { workflow_runs: [] };
+        }
+        if (method === 'GET' && path.includes('/workflows/tri-agent-dev.yml/runs?')) {
+          recentRunsQueries += 1;
+          return { workflow_runs: path.includes('page=1') ? await recentRunsImpl(recentRunsQueries) : [] };
+        }
+        if (method === 'DELETE' && path.includes('/issues/comments/')) {
+          const targetId = Number(path.split('/').pop());
+          const idx = comments.findIndex((c) => c.id === targetId);
+          if (idx >= 0) {
+            comments.splice(idx, 1);
+            deletedRegs += 1;
+          }
+          return {};
+        }
+        throw new Error(`unexpected ${method} ${path}`);
+      },
+      async getPull() { return makeManagedPr({ reviewMinRunId: 500, reviewMinRunAttempt: 1 }); },
+      async listIssueComments() { return [...comments]; },
+      async findReceipt({ reviewer }) {
+        if (reviewer === 'antigravity') {
+          return { ok: true, receipt: makeReceipt({ reviewer: 'antigravity', verdict: 'REQUEST_CHANGES', blocking: [{ location: 'a.js:1', detail: 'keep' }] }) };
+        }
+        return { ok: false };
+      },
+      async commentIssue(pr, body) {
+        const id = nextId++;
+        if (body.startsWith(`${regMarker}\n`)) postedRegs += 1;
+        comments.push(botComment(id, body, '2026-12-23T10:00:00.000Z'));
+        return { id };
+      },
+      async dispatchWorkflow(wf, ref, inputs) {
+        dispatchCalls += 1;
+        return dispatchImpl(dispatchCalls, wf, ref, inputs);
+      },
+    };
+    const alert = async (kind, pr, sha, issue, extra) => {
+      if (kind === 'review_resume_stalled') stalledAlerts += 1;
+      return notifyAutomation({ api, kind, pr, sha, issue, notifier: null, ...extra });
+    };
+    return {
+      api,
+      alert,
+      comments,
+      stats: () => ({ dispatchCalls, postedRegs, deletedRegs, stalledAlerts, recentRunsQueries }),
+    };
+  };
+
+  // 1) P1：第 1 轮查 Runs 503 发出真实 review_resume_stalled 告警；第 2 轮查 Runs 恢复为空，不得再自动补派
+  const p1 = createStatefulFixture({
+    initialComments: [makePauseComment(), makeReg(10, '2026-12-23T09:00:00.000Z')],
+    recentRunsImpl: async (call) => {
+      if (call === 1) throw new GitHubApiError(503, 'Service Unavailable');
+      return [];
+    },
+    dispatchImpl: async () => {},
+  });
+  const r1 = await resumePausedReviews({ api: p1.api, config: BASE_CONFIG, now: Date.parse('2026-12-23T09:20:00.000Z'), alert: p1.alert, runId: 920, runAttempt: 1 });
+  assert.equal(r1.stalled[0]?.reason, 'dispatch_unconfirmed');
+  assert.equal(p1.stats().dispatchCalls, 0);
+  assert.equal(p1.stats().stalledAlerts, 1);
+
+  const r2 = await resumePausedReviews({ api: p1.api, config: BASE_CONFIG, now: Date.parse('2026-12-23T09:50:00.000Z'), alert: p1.alert, runId: 921, runAttempt: 1 });
+  assert.equal(r2.dispatched.length, 0);
+  assert.equal(r2.stalled[0]?.reason, 'already_stalled');
+  assert.equal(p1.stats().dispatchCalls, 0);
+  assert.equal(p1.stats().postedRegs, 0);
+  assert.equal(p1.stats().stalledAlerts, 1);
+  assert.equal(p1.stats().recentRunsQueries, 1);
+
+  // 2) P2-A：已有首次登记且无下游 Run，连续 5 轮 422 拒派 -> 仅 1 次补派请求/写删登记 + 1 次停派告警，后续不再发起请求
+  const p2a = createStatefulFixture({
+    initialComments: [makePauseComment(), makeReg(10, '2026-12-23T09:00:00.000Z')],
+    recentRunsImpl: async () => [],
+    dispatchImpl: async () => { throw new GitHubApiError(422, 'Validation Failed'); },
+  });
+  for (let i = 0; i < 5; i++) {
+    const res = await resumePausedReviews({
+      api: p2a.api,
+      config: BASE_CONFIG,
+      now: Date.parse('2026-12-23T09:20:00.000Z') + i * 30 * 60_000,
+      alert: p2a.alert,
+      runId: 930 + i,
+      runAttempt: 1,
+    });
+    if (i === 0) assert.equal(res.stalled[0]?.reason, 'dispatch_rejected');
+    else assert.equal(res.stalled[0]?.reason, 'already_stalled');
+  }
+  assert.deepEqual(
+    {
+      dispatchCalls: p2a.stats().dispatchCalls,
+      postedRegs: p2a.stats().postedRegs,
+      deletedRegs: p2a.stats().deletedRegs,
+      stalledAlerts: p2a.stats().stalledAlerts,
+    },
+    { dispatchCalls: 1, postedRegs: 1, deletedRegs: 1, stalledAlerts: 1 },
+  );
+
+  // 3) P2-B：从无登记起连续 5 轮 429 限流拒派 -> 独立持久化失败计数，严格封顶 2 次派发请求并停派告警
+  const p2b = createStatefulFixture({
+    initialComments: [makePauseComment()],
+    recentRunsImpl: async () => [],
+    dispatchImpl: async () => { throw new GitHubApiError(429, 'Too Many Requests'); },
+  });
+  for (let i = 0; i < 5; i++) {
+    const res = await resumePausedReviews({
+      api: p2b.api,
+      config: BASE_CONFIG,
+      now: Date.parse('2026-12-23T09:20:00.000Z') + i * 30 * 60_000,
+      alert: p2b.alert,
+      runId: 940 + i,
+      runAttempt: 1,
+    });
+    if (i === 1) assert.equal(res.stalled[0]?.reason, 'dispatch_retry_exhausted');
+    if (i >= 2) assert.equal(res.stalled[0]?.reason, 'already_stalled');
+  }
+  assert.deepEqual(
+    {
+      dispatchCalls: p2b.stats().dispatchCalls,
+      postedRegs: p2b.stats().postedRegs,
+      deletedRegs: p2b.stats().deletedRegs,
+      stalledAlerts: p2b.stats().stalledAlerts,
+    },
+    { dispatchCalls: 2, postedRegs: 2, deletedRegs: 2, stalledAlerts: 1 },
+  );
+});
