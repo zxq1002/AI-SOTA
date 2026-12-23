@@ -163,6 +163,9 @@ test('inspect：front matter 不参与图片识别，docBytes 按完整原文计
   assert.equal(inspectMarkdownInlineImages(hidden).hasImages, false, 'front matter 里的图片示例不算正文图片');
   const doc = `---\ntitle: t\n---\n\n![a](${png})\n`;
   assert.equal(inspectMarkdownInlineImages(doc).docBytes, Buffer.byteLength(doc), 'docBytes 含 front matter');
+  // 单独 CR 的文首区块不是 front matter，区块内的内联图仍须被识别并受紧急禁图保护
+  const loneCr = `---\r![x](${png})\r---\r\n# 标题\n\n正文`;
+  assert.equal(inspectMarkdownInlineImages(loneCr, { firstOnly: true }).hasImages, true);
 });
 
 test('stripInlineImages：多行 HTML、尖括号目标、非 image data 与缩进代码', () => {

@@ -5,8 +5,6 @@ import { loadAll, CORE_SCHEMA, YAMLException } from 'js-yaml';
 const OPEN = '---';
 // 结束分隔行：独占一行的 ---（允许行尾空白）
 const CLOSE_RE = /\r?\n---[ \t]*(?:\r?\n|$)/;
-// 单独 CR 换行（旧式 Mac）下的结束分隔行；仅用于剥离文首区块，不解析元数据
-const LONE_CR_CLOSE_RE = /\r---[ \t]*(?:\r|$)/;
 
 /**
  * 解析 Markdown 开头的 front matter
@@ -21,16 +19,6 @@ export function parseFrontMatter(input) {
   if (!str.startsWith(OPEN) || str[OPEN.length] === '-') return { data: {}, content: str };
 
   const rest = str.slice(OPEN.length);
-  // 单独 CR 分隔的文首区块：markdown-it 会在解析前把单独 CR 规范化为换行，
-  // 若不剥离会把区块内容渲染成水平线与标题（污染目录并可能被 setext 语法误读）。
-  // 与标准换行的处理保持一致：此类写法不被识别为 front matter 元数据（fail-closed，
-  // 不激活 history: keep 等指令），仅按区块边界从正文移除。
-  const firstBreak = rest.search(/[\r\n]/);
-  if (firstBreak >= 0 && rest[firstBreak] === '\r' && rest[firstBreak + 1] !== '\n') {
-    const loneClose = LONE_CR_CLOSE_RE.exec(rest);
-    if (!loneClose) return { data: {}, content: str };
-    return { data: {}, content: rest.slice(loneClose.index + loneClose[0].length) };
-  }
   const eol = rest.search(/\r?\n|$/);
   const lang = rest.slice(0, eol).trim().toLowerCase();
   const close = CLOSE_RE.exec(rest.slice(eol));

@@ -1,7 +1,7 @@
 // front matter：只解析 YAML / JSON，任何写法都不执行代码；异常情况按普通正文处理
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseFrontMatter } from '../src/lib/front-matter.js';
+import { parseFrontMatter, parseFrontMatterSafe } from '../src/lib/front-matter.js';
 import { extractMeta } from '../src/lib/meta.js';
 import { renderMarkdown } from '../src/lib/markdown.js';
 
@@ -39,6 +39,18 @@ test('不是 front matter 的写法保持原文', () => {
   assert.equal(extractMeta('---json\n{"title": "A",}\n---\n# 正文标题\n内容', 'a.md').title, '正文标题');
   // 结束分隔行必须独占一行
   assert.equal(parseFrontMatter('---\ntitle: A\n---x\n正文').content, '---\ntitle: A\n---x\n正文');
+});
+
+test('单独 CR 换行的文首区块不识别为 front matter，共享解析器原样保留内容', () => {
+  for (const s of [
+    '---\rhistory: keep\r---\r\r## 正文\r\r可见内容',
+    '---\r\r## 第一节\r\r正文甲\r\r---\r\r## 第二节\r\r正文乙',
+    '---js\r# 应保留的文本\r---\r正文',
+    '---json\r{"title":"A",}\r---\r正文',
+    '---\r![x](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAAAAAAAA)\r---\r\n# 标题',
+  ]) {
+    assert.deepEqual(parseFrontMatterSafe(s), { data: {}, content: s });
+  }
 });
 
 test('不执行 front matter 中的代码', () => {

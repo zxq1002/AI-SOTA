@@ -483,28 +483,63 @@ test('get_report：单独 CR 与混合换行正文统一行坐标并隐藏历史
   assert.ok(!sec.value.content.includes('隐藏内容'));
 });
 
-test('get_report：单独 CR 的 front matter 不激活 history: keep，目录、全文与按节读取均隐藏历史', async (t) => {
+test('get_report：单独 CR 的 front matter 不激活 history: keep，目录与渲染 1:1 一致且隐藏历史不可读出', async (t) => {
   const f = await fixture(t);
   const content = '---\rhistory: keep\r---\r\r## 正文\r\r可见内容\r\r## 更新历史\r\r隐藏内容';
   const created = f.createReport({ slug: 'cr-front', title: 'CR Front 报告', content });
   const version = f.store.getVersionById(created.current_version_id);
-  assert.deepEqual(JSON.parse(version.toc).map((entry) => entry.text), ['正文']);
+  assert.deepEqual(JSON.parse(version.toc).map((entry) => entry.text), ['history: keep', '正文']);
   const outline = await f.call('get_report_outline', { slug: 'cr-front' });
   assert.equal(outline.isError, false);
-  assert.deepEqual(outline.value.toc.map((entry) => entry.text), ['正文']);
+  assert.deepEqual(outline.value.toc, JSON.parse(version.toc));
   assert.match(outline.value.title, /CR Front/);
   const full = await f.call('get_report', { slug: 'cr-front', expected_version: 1 });
   assert.equal(full.isError, false);
   assert.ok(full.value.content.includes('可见内容'));
   assert.ok(!full.value.content.includes('隐藏内容'));
-  const sec = await f.call('get_report', { slug: 'cr-front', section: outline.value.toc[0].id, expected_version: 1 });
+  const bodyEntry = outline.value.toc.find((entry) => entry.text === '正文');
+  assert.ok(bodyEntry);
+  const sec = await f.call('get_report', { slug: 'cr-front', section: bodyEntry.id, expected_version: 1 });
   assert.equal(sec.isError, false);
-  assert.equal(sec.value.section.id, outline.value.toc[0].id);
+  assert.equal(sec.value.section.id, bodyEntry.id);
   assert.ok(sec.value.content.includes('可见内容'));
   assert.ok(!sec.value.content.includes('隐藏内容'));
   const hidden = await f.call('get_report', { slug: 'cr-front', section: '更新历史' });
   assert.equal(hidden.isError, true);
   assert.equal(hidden.value.error.code, 'section_not_found');
+});
+
+test('get_report：单独 CR 文首水平线之间的正文与章节锚点保留可回读', async (t) => {
+  const f = await fixture(t);
+  const content = '---\r\r## 第一节\r\r正文甲\r\r---\r\r## 第二节\r\r正文乙';
+  f.createReport({ slug: 'cr-hr', title: 'CR 水平线报告', content });
+  const outline = await f.call('get_report_outline', { slug: 'cr-hr' });
+  assert.equal(outline.isError, false);
+  assert.deepEqual(outline.value.toc.map((entry) => entry.text), ['第一节', '第二节']);
+  const full = await f.call('get_report', { slug: 'cr-hr', expected_version: 1 });
+  assert.equal(full.isError, false);
+  assert.ok(full.value.content.includes('正文甲'));
+  assert.ok(full.value.content.includes('正文乙'));
+  for (const entry of outline.value.toc) {
+    const sec = await f.call('get_report', { slug: 'cr-hr', section: entry.id, expected_version: 1 });
+    assert.equal(sec.isError, false, entry.id);
+    assert.equal(sec.value.section.id, entry.id);
+  }
+  const first = await f.call('get_report', { slug: 'cr-hr', section: '第一节', expected_version: 1 });
+  const second = await f.call('get_report', { slug: 'cr-hr', section: '第二节', expected_version: 1 });
+  assert.ok(first.value.content.includes('正文甲'));
+  assert.ok(second.value.content.includes('正文乙'));
+});
+
+test('get_report：单独 CR 文首区块中的内联图仍触发紧急禁图', async (t) => {
+  const f = await fixture(t);
+  const content = `---\r![x](${PNG})\r---\r\n# 标题\n\n正文`;
+  f.createReport({ slug: 'cr-image', title: 'CR 图片报告', content });
+  f.store.disableInlineImages('admin');
+  const blocked = await f.call('get_report', { slug: 'cr-image' });
+  assert.equal(blocked.isError, true);
+  assert.equal(blocked.value.error.code, 'inline_images_disabled');
+  assert.equal(blocked.value.content, undefined);
 });
 
 test('get_report：Base64 内联图占位替换、跨章节引用、紧急禁图整篇拒绝', async (t) => {
