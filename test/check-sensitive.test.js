@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isProjectDoc, FORBIDDEN } from '../scripts/check-sensitive.mjs';
+import { isProjectDoc, FORBIDDEN, maskOpaqueHashesForWordScan } from '../scripts/check-sensitive.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const DOCS = ['README.md', 'CHANGELOG.md', 'public/fonts/README.md', 'docs/architecture.md', 'docs/新文档.md'];
@@ -29,4 +29,17 @@ test('.gitignore 与 FORBIDDEN 规则共同拦截 .api-key.* 本地密钥文件'
     assert.equal(ignored(f), true, `${f} 应被 .gitignore 忽略`);
     assert.ok(FORBIDDEN.some(([re]) => re.test(f)), `${f} 应命中 FORBIDDEN 拦截规则`);
   }
+});
+
+test('maskOpaqueHashesForWordScan：等长屏蔽 40 位 Git SHA 与标准 sha512 SRI 哈希，保留正文与短串', () => {
+  const gitSha = '0123456789abcdef0123456789abcdef01234567';
+  const sri = `sha512-${'AbCdEf0123456789+/'.repeat(4)}AbCdEf01234567==`;
+  const text = `commit ${gitSha}\n"integrity": "${sri}"\nplain sha512-short secretWord`;
+  const masked = maskOpaqueHashesForWordScan(text);
+  assert.equal(masked.length, text.length);
+  assert.equal(masked.split('\n').length, text.split('\n').length);
+  assert.ok(!masked.includes(gitSha));
+  assert.ok(!masked.includes(sri.toLowerCase()));
+  assert.ok(masked.includes('sha512-short'));
+  assert.ok(masked.includes('secretword'));
 });

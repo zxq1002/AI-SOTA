@@ -1,7 +1,7 @@
 # 三工具自动化研发工作流
 
-> 版本 v1.73.0 · 更新日期 2026-12-20 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
-> 文档修订日期：2026-12-20；上行为项目版本日期。
+> 版本 v1.80.0 · 更新日期 2026-12-23 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 文档修订日期：2026-12-23；上行为项目版本日期。
 
 面向个人维护场景，把 GitHub Issue 与 PR 串成「需求 → 方案 → 开发 → 验收 → 上线」五环节：每个阶段由 `{codex, antigravity, opencode}` 中的 **1 个工具产出**、**另外 2 个工具独立审核**同一 `head_sha`，双审通过后默认由维护者合并。符合条件的设计与白名单内的代码 PR 可按 Issue 授权自动合并。设计与取舍见 [三工具自动化研发工作流设计方案](tri-agent-dev-workflow-proposal.md)。
 
@@ -349,6 +349,54 @@ CI 按信任边界拆分为 `detect`（只读判定）→ `test`（无 Token/无
 
 > 提示词与 Issue 正文可能包含不可信内容。Runner 须使用专用账号。生产同机时仅处理维护者控制的可信输入，生产服务的身份、数据和凭据与 Runner 隔离。
 
+## 8.5 结构化运行事件与离线效能聚合
+
+流水线在关键控制面节点输出极简、只追加的 `schema: 1` JSONL 结构化事件（全部写入 `${{ runner.temp }}/tri-agent-events.jsonl`，不污染工作区或 Git 历史），作为旁路可观测能力，**任何采集或上传异常仅打印告警、不阻断主流水线**。
+
+### 事件格式与安全红线
+
+- **顶层字段白名单**（`scripts/ci/tri-agent-lib.mjs` 的 `EVENT_FIELDS`）：`schema`、`ts_utc`、`event`、`issue`、`pr`、`head_sha`、`phase`（`design`/`code`/`deploy`）、`stage`（`build`/`revise`/`review`/`archive`/`ci_wait`/`ci_fix`/`auto_merge`/`precheck`/`deploy`/`close`）、`actor_type`（`bot`/`human`）、`builder`、`reviewer`、`trigger_type`、`run_id`、`run_attempt`、`ci_run_id`、`duration_ms`、`outcome`、`detail`。
+- **严禁内容**：`detail` 严格受 `DETAIL_WHITELIST` 限制，拒绝并剥离 `source`、`code`、`diff`、`patch`、`prompt`、`body`、`token`、`secret`、`stdout`、`stderr` 等字段；短字符串通过零依赖 `sanitizeEventString` 复用与 13 类内置敏感信息规则一致的掩码脱敏。
+- **Builder 自测统计**：`scripts/ci/builder-test-session.py` 按 `op`（`js-check`/`py-check`/`test-file`/`test-all`/`other`）统计调用次数、`PASS`/`TEST_FAILED`/`BUSY`/其他计数、累计耗时，并预留 `queue_wait_ms` 字段（兼容后续并行锁排队）；通过 `stats_status` 明确区分有调用（`ok`）、零调用（`no_calls`）、回退原路径（`fallback_plain`）与采集失败（`collection_failed`），经 `--builder-test-stats-out` 旁路落盘供 `tri-agent-dev.yml` 生成 `builder_selftest_summary` 事件。
+
+### 产物上传与定期归档
+
+`tri-agent-dev.yml`、`tri-agent-auto.yml` 与 `deploy.yml` 按 Job 独立上传轻量 Artifact：`tri-agent-events-<run_id>-<attempt>-<job>`（`if: always()`、`continue-on-error: true`、`if-no-files-found: ignore`、`retention-days: 90`），并在 `$GITHUB_STEP_SUMMARY` 输出精简摘要表。
+
+由于 GitHub Actions Artifact 默认保留 90 天，建议按月或每次复盘前拉取本地归档：
+
+```bash
+# 列出仓库内仍未过期的事件 Artifact
+gh api --paginate repos/<owner>/<repo>/actions/artifacts \
+  --jq '.artifacts[] | select(.name | startswith("tri-agent-events-")) | [.id, .workflow_run.id, .name, .created_at] | @tsv'
+
+# 下载指定运行的所有事件 Artifact 到本地归档目录
+gh run download <run_id> -p 'tri-agent-events-*' -D ./metrics-archive/2026-12
+```
+
+### 离线聚合脚本与统计口径
+
+`scripts/ci/tri-agent-metrics.mjs` 仅依赖 Node.js 内置模块与 `tri-agent-lib.mjs`，可直接读取归档目录与可选 GitHub 元数据 JSON（包含 `issues`/`pulls`/`workflow_runs`/`deployments`）：
+
+```bash
+node scripts/ci/tri-agent-metrics.mjs \
+  --events-dir ./metrics-archive/2026-12 \
+  --metadata ./metrics-archive/2026-12/github-meta.json \
+  --format markdown \
+  --out ./metrics-archive/2026-12/report.md \
+  --json-out ./metrics-archive/2026-12/report.json
+```
+
+聚合口径边界：
+- **重复导入去重**：按事件规范化 JSON 去重，输出 `duplicate_events_dropped`；
+- **工作流重跑取舍**：按 `(run_id, detail.job)` 选取每个 Job 最新的有效 `run_attempt`，保留未重跑 Job 与该最新尝试下全部 PR/Issue 明细（缺少 `detail.job` 的历史事件回退至稳定维度分组，`deploy_accepted` 按 `run_id` 归并）；同一尝试内的失败仍阻止误判成功；
+- **耗时拆分**：区分「暂停等待（按评审运行/尝试/PR/阶段/HEAD 合并同次 `quota_paused`/`review_paused` 并保留原因与 Reviewer 明细；仅匹配同一 PR/阶段/HEAD 的后续补审，被新提交替代时标记失效缺失）」「派发排队（`workflow_runs.run_started_at - created_at`）」与「实际执行（`stage_completed.duration_ms`）」；无法获知外部额度恢复时刻时统一统计为暂停等待时长；
+- **最终提交双批准与部署验收口径**：最终双批准先按 `(pr, head_sha)` 存储，仅按合入时的 PR HEAD（绝不用 squash `merge_commit_sha` 代替）匹配并汇总到 Issue；部署执行（`deploy` Job 的 `stage_completed`）与生产验收（`verify-issues` 的 `deploy_accepted` 或带明确成功状态及 `accepted_at` 的 `deployments` 元数据）严格分离，失败/未完成/缺少 `accepted_at` 均不计入验收耗时（绝不用 `created_at` 代替）；
+- **旁路降级与隔离**：`build`/`ci-fix`/`revise` 与 `deploy` 计时文件均以受保护写入 JSON（失败仅告警，绝不覆盖原退出码或 `login`/`quota` 输出），事件步骤经 `tri-agent-lib.mjs record-agent-events` 旁路记录且在 `working-directory: ${{ runner.temp }}` 下执行（避免直接加载临时 env 或在待审工作区运行内联脚本）；
+- **一次部署关联多 PR**：按 `run_id`（或 `deployed_sha`）计为一次部署并统计 `multi_pr_deployments`，同时将验收时间传播给该次部署包含的全部关联 PR/Issue；免部署（`no_deploy`）Issue 不计入部署验收缺失；
+- **缺值标缺**：缺失字段显式计入 `missing_count` 并在报告中标注「缺失」，严禁按 `0` 参与中位数/P90 计算；
+- **观测值与归因**：自测耗时、CI 首轮通过率、自动修复次数与端到端耗时均作为直接观测值输出，净收益归因留作复盘分析结论。
+
 ## 9. 文件与命令
 
 ```text
@@ -364,7 +412,8 @@ CI 按信任边界拆分为 `detect`（只读判定）→ `test`（无 Token/无
   workflows/tri-agent-gate.yml   双审门禁与 Commit Status tri-agent-gate
   workflows/deploy.yml           现有 ARM64 部署 + 独立健康核验与关单
 scripts/ci/
-  tri-agent-lib.mjs              标记/回执/API/ZIP 共享库
+  tri-agent-lib.mjs              标记/回执/API/ZIP 共享库与 schema: 1 结构化运行事件定义/脱敏/汇总
+  tri-agent-metrics.mjs          纯标准库离线效能聚合脚本（去重/重跑/多 PR 部署/缺失标缺/分位数）
   tri-agent-ci-gate.mjs          Code 阶段外部 CI 等待、失败分类、自修计数与反作弊校验
   tri-agent-control.mjs          prepare / render-prompt / publish / archive / dispatch-review
   check-tri-agent-gate.mjs       门禁裁决
@@ -380,6 +429,8 @@ test/
   tri-agent-auto.test.js
   tri-agent-convergence.test.js
   tri-agent-ci-deps.test.js
+  tri-agent-events.test.js
+  tri-agent-metrics.test.js
   verify-deploy-issues.test.js
   deploy-precheck.test.js
   run-agent.test.js
@@ -389,7 +440,7 @@ test/
 常用本地校验：
 
 ```bash
-node --test test/tri-agent-gate.test.js test/tri-agent-admission.test.js test/tri-agent-auto.test.js test/tri-agent-convergence.test.js test/tri-agent-ci-deps.test.js test/verify-deploy-issues.test.js test/deploy-precheck.test.js test/run-agent.test.js test/builder-image.test.js test/builder-runner.test.js test/builder-mcp.test.js
+node --test test/tri-agent-gate.test.js test/tri-agent-admission.test.js test/tri-agent-auto.test.js test/tri-agent-convergence.test.js test/tri-agent-ci-deps.test.js test/tri-agent-events.test.js test/tri-agent-metrics.test.js test/verify-deploy-issues.test.js test/deploy-precheck.test.js test/run-agent.test.js test/builder-image.test.js test/builder-runner.test.js test/builder-mcp.test.js
 node scripts/ci/check-tri-agent-gate.mjs --pr 456 --sha <40位SHA> --no-post
 node scripts/ci/check-design-docs.mjs docs/plans/issue-88-demo.md
 ```

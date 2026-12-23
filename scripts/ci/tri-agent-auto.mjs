@@ -7,7 +7,18 @@ import { pathToFileURL } from 'node:url';
 import { evaluateGate } from './check-tri-agent-gate.mjs';
 import { notifyAutomation } from './tri-agent-notify.mjs';
 import { findPlanFile, isValidRequireDesignPaths } from './tri-agent-control.mjs';
-import { classifyManagement, GATE_CONTEXT, GitHubApi, GitHubApiError, parseManualVerification, parsePipelineBranch, REQUIRE_DEPLOY_LABEL, runGit } from './tri-agent-lib.mjs';
+import {
+  appendEventBestEffort,
+  appendEventsStepSummaryBestEffort,
+  classifyManagement,
+  GATE_CONTEXT,
+  GitHubApi,
+  GitHubApiError,
+  parseManualVerification,
+  parsePipelineBranch,
+  REQUIRE_DEPLOY_LABEL,
+  runGit,
+} from './tri-agent-lib.mjs';
 import {
   classifyPath, classifyPull, codeAutoMergeScope, deployRules, isDesignDeliveryPr, isRelatedIssuePr, listDeliveryPages, requireDeployLabel,
 } from './tri-agent-delivery.mjs';
@@ -164,7 +175,7 @@ async function remindManualDeploy(api, issueNumber, pr, reason) {
   return skipped(`代码 PR ${reason}，等待人工部署`);
 }
 
-async function closeWithoutDeploy(api, issueNumber, pr, rules) {
+async function closeWithoutDeploy(api, issueNumber, pr, rules, { eventsFile = '' } = {}) {
   const defer = async (blocking) => {
     const numbers = blocking.map((number) => `#${number}`).join('、');
     const reason = `无需生产部署，但仍有其他打开或尚未确认部署的关联 PR（${numbers}），保持 Issue 打开`;
@@ -204,6 +215,27 @@ PR #${pr.number}（合并提交 ${pr.merge_commit_sha}）只修改非运行时�
       || current.head?.sha !== pr.head.sha || classifyManagement(current).issue_number !== issueNumber
       || !await hasGreenChecks(api, pr.head.sha)) return skipped('关联 PR 或原合并 HEAD 的门禁已变化');
   await api.closeIssue(issueNumber);
+  if (eventsFile) {
+    const meta = classifyManagement(pr);
+    appendEventBestEffort(eventsFile, {
+      event: 'issue_closed',
+      issue: issueNumber,
+      pr: pr.number,
+      head_sha: pr.head?.sha || null,
+      phase: 'deploy',
+      stage: 'close',
+      actor_type: 'bot',
+      builder: meta.builder || null,
+      trigger_type: 'no_deploy_close',
+      outcome: 'closed',
+      detail: {
+        close_mode: 'no_deploy',
+        classification: 'no-deploy',
+        merge_commit_sha: pr.merge_commit_sha || null,
+        job: 'dispatch',
+      },
+    });
+  }
   return { outcome: 'closed', message: `Issue #${issueNumber} 无需部署，已关闭` };
 }
 
@@ -212,7 +244,7 @@ async function hasGreenChecks(api, sha) {
   return ['ci', GATE_CONTEXT].every((context) => statuses?.find((row) => row.context === context)?.state === 'success');
 }
 
-async function dispatchDesign(api, pr, number, alert, handoffRule, config = null) {
+async function dispatchDesign(api, pr, number, alert, handoffRule, config = null, { eventsFile = '' } = {}) {
   try {
     if (await hasOpenPipelinePr(api, number, ['code'])) return skipped('Issue 已有打开的代码 PR');
     if (await latestMaintainerCommand(api, number, handoffRule.allowed_mergers, [MANUAL_CODE, RESUME_AUTO_CODE]) === MANUAL_CODE) {
@@ -222,10 +254,26 @@ async function dispatchDesign(api, pr, number, alert, handoffRule, config = null
     }
     const overrideBuilder = await resolveIssueBuilder(api, number, handoffRule.allowed_mergers, 'code');
     const effectiveBuilder = overrideBuilder || config?.defaults?.code_builder || '';
-    return await dispatchOnce(api, pr.number, DESIGN_STEP, 'tri-agent-dev.yml', {
+    const res = await dispatchOnce(api, pr.number, DESIGN_STEP, 'tri-agent-dev.yml', {
       action: 'implement_code', issue_number: String(number),
       ...(overrideBuilder ? { builder: overrideBuilder } : {}),
     }, { effectiveBuilder });
+    if (res.outcome === 'dispatched' && eventsFile) {
+      appendEventBestEffort(eventsFile, {
+        event: 'auto_handoff_dispatched',
+        issue: number,
+        pr: pr.number,
+        head_sha: pr.head?.sha || null,
+        phase: 'code',
+        stage: 'build',
+        actor_type: 'bot',
+        builder: effectiveBuilder || null,
+        trigger_type: 'auto_design_handoff',
+        outcome: 'dispatched',
+        detail: { dispatch_source: 'design_merge_to_code', job: 'dispatch' },
+      });
+    }
+    return res;
   } catch (error) {
     await alert('handoff_failed', pr.number, pr.head.sha, number);
     throw error;
@@ -258,7 +306,7 @@ function matchesAuthorizationPull(pr, repo, number, phase) {
   return meta.managed && !meta.error && meta.branch_rule && meta.issue_number === number && meta.phase === phase;
 }
 
-async function dispatchIssueAuthorization(api, config, event) {
+async function dispatchIssueAuthorization(api, config, event, { eventsFile = '' } = {}) {
   const { issue, comment } = event;
   const number = issue?.number;
   if (event.action !== 'created' || issue?.pull_request || !positiveNumber(number)
@@ -287,10 +335,24 @@ async function dispatchIssueAuthorization(api, config, event) {
   }
   const inputs = { pr_number: String(pr.number), head_sha: pr.head.sha, authorization_comment_id: String(comment.id) };
   await api.dispatchWorkflow('tri-agent-auto.yml', BASE, inputs);
+  if (eventsFile) {
+    appendEventBestEffort(eventsFile, {
+      event: 'auto_handoff_dispatched',
+      issue: number,
+      pr: pr.number,
+      head_sha: pr.head.sha,
+      phase,
+      stage: 'auto_merge',
+      actor_type: 'human',
+      trigger_type: 'auto_merge',
+      outcome: 'dispatched',
+      detail: { dispatch_source: 'authorization', job: 'authorization' },
+    });
+  }
   return { outcome: 'dispatched', message: `已派发 PR #${pr.number} 的合并检查`, inputs };
 }
 
-async function finishCodeMerge(api, pr, number, config, alert) {
+async function finishCodeMerge(api, pr, number, config, alert, { eventsFile = '' } = {}) {
   const issue = await eligibleIssue(api, number);
   if (!issue || !await hasGreenChecks(api, pr.head.sha)) return skipped('关单前关联 Issue 或原合并 HEAD 的门禁已变化');
   const rules = deployRules(config);
@@ -301,7 +363,7 @@ async function finishCodeMerge(api, pr, number, config, alert) {
         `代码已合并，无需生产部署。免部署自动关单未启用，请核对全部关联变更后手动处理 Issue #${number}。`);
       return skipped('代码已合并，免部署关单未启用');
     }
-    return closeWithoutDeploy(api, number, pr, rules);
+    return closeWithoutDeploy(api, number, pr, rules, { eventsFile });
   }
   await commentOnce(api, pr.number, `<!-- tri-agent-auto:code-awaits-deploy:${pr.merge_commit_sha} -->`,
     `代码已合并，等待人工发布。Issue #${number} 保持打开，合并提交：${pr.merge_commit_sha}。`);
@@ -376,7 +438,7 @@ export function mergeApprovedDesign(options) {
 
 export async function mergeApprovedPull({
   api, config, prNumber, sha, paused = false, alert = async () => {}, waitForRetry = wait, expectedPhase = null,
-  authorizationCommentId = null,
+  authorizationCommentId = null, eventsFile = process.env.TRI_AGENT_EVENTS_FILE ?? '',
 }) {
   if (paused || (config.automation?.[DESIGN_MERGE_STEP]?.enabled !== true && config.automation?.[CODE_MERGE_STEP]?.enabled !== true)) {
     return skipped('设计和代码自动合并未启用或自动接力已暂停');
@@ -406,9 +468,9 @@ export async function mergeApprovedPull({
   }
   const marker = `<!-- tri-agent-auto:${step}:${sha}${design ? '' : `:${issueNumber}`} -->`;
   const finishMerge = async (mergedPr) => {
-    if (!design) return finishCodeMerge(api, mergedPr, issueNumber, config, alert);
+    if (!design) return finishCodeMerge(api, mergedPr, issueNumber, config, alert, { eventsFile });
     if (!await api.hasNormalFile(plan, mergedPr.merge_commit_sha)) return skipped('实际合并提交缺少登记的方案文件');
-    return dispatchDesign(api, mergedPr, issueNumber, alert, handoff, config);
+    return dispatchDesign(api, mergedPr, issueNumber, alert, handoff, config, { eventsFile });
   };
   if (pr.merged) {
     if (!isActionsBot(pr.merged_by) || !SHA.test(pr.merge_commit_sha || '')
@@ -474,15 +536,35 @@ export async function mergeApprovedPull({
     await alert('handoff_failed', prNumber, sha, issueNumber);
     throw new Error('已提交合并，尚无法确认实际合并记录；可重跑接力检查');
   }
+  if (eventsFile) {
+    appendEventBestEffort(eventsFile, {
+      event: 'pr_merged',
+      issue: issueNumber,
+      pr: prNumber,
+      head_sha: sha,
+      phase,
+      stage: 'auto_merge',
+      actor_type: 'bot',
+      builder: meta.builder || null,
+      trigger_type: 'auto_merge',
+      outcome: 'merged',
+      detail: {
+        merge_mode: 'auto',
+        merge_commit_sha: confirmed.merge_commit_sha,
+        job: 'merge-approved',
+      },
+    });
+  }
   return finishMerge(confirmed);
 }
 
 export async function handleAutomation({
   api, config, eventName, event, paused = false, findPlan = findPlanFile, cwd = process.cwd(), alert = async () => {},
+  eventsFile = process.env.TRI_AGENT_EVENTS_FILE ?? '',
 }) {
   if (paused) return skipped('TRI_AGENT_AUTO_PAUSED=true，自动接力已暂停');
   if (event.repository?.full_name !== api.repo) return skipped('事件仓库不匹配');
-  if (eventName === 'issue_comment') return dispatchIssueAuthorization(api, config, event);
+  if (eventName === 'issue_comment') return dispatchIssueAuthorization(api, config, event, { eventsFile });
   const automation = config.automation;
   if (eventName === 'issues' && ['opened', 'labeled'].includes(event.action)) {
     const rule = automation?.[ISSUE_STEP];
@@ -518,11 +600,25 @@ export async function handleAutomation({
     const targetPhase = hasLite ? 'code' : 'design';
     const overrideBuilder = await resolveIssueBuilder(api, number, rule.allowed_authors, targetPhase);
     const effectiveBuilder = overrideBuilder || config?.defaults?.[hasLite ? 'code_builder' : 'design_builder'] || '';
-    return dispatchOnce(api, number, ISSUE_STEP, 'tri-agent-dev.yml', {
+    const res = await dispatchOnce(api, number, ISSUE_STEP, 'tri-agent-dev.yml', {
       issue_number: String(number), action: hasLite ? 'implement_code' : 'draft_design',
       ...(hasLite ? { skip_design: 'true' } : {}),
       ...(overrideBuilder ? { builder: overrideBuilder } : {}),
     }, { effectiveBuilder });
+    if (res.outcome === 'dispatched' && eventsFile) {
+      appendEventBestEffort(eventsFile, {
+        event: 'auto_handoff_dispatched',
+        issue: number,
+        phase: targetPhase,
+        stage: 'build',
+        actor_type: 'bot',
+        builder: effectiveBuilder || null,
+        trigger_type: 'auto_issue',
+        outcome: 'dispatched',
+        detail: { dispatch_source: 'issue_to_design', job: 'dispatch' },
+      });
+    }
+    return res;
   }
 
   if (eventName !== 'pull_request_target' || event.action !== 'closed'
@@ -550,9 +646,49 @@ export async function handleAutomation({
   const issue = await eligibleIssue(api, number);
   if (!issue) return skipped('关联 Issue 不是打开状态的需求');
   if (!await hasGreenChecks(api, pr.head.sha)) return skipped('PR 合并前的 head 缺少 CI 或双审门禁通过状态');
+  if (eventsFile) {
+    const mergeMode = isActionsBot(pr.merged_by) ? 'auto' : 'human';
+    appendEventBestEffort(eventsFile, {
+      event: 'pr_merged',
+      issue: number,
+      pr: pr.number,
+      head_sha: pr.head.sha,
+      phase: management.phase,
+      stage: 'auto_merge',
+      actor_type: mergeMode === 'auto' ? 'bot' : 'human',
+      builder: management.builder || null,
+      trigger_type: mergeMode === 'auto' ? 'auto_merge' : 'manual_merge',
+      outcome: 'merged',
+      detail: {
+        merge_mode: mergeMode,
+        merge_commit_sha: pr.merge_commit_sha,
+        job: 'dispatch',
+      },
+    });
+    if (mergeMode === 'human') {
+      appendEventBestEffort(eventsFile, {
+        event: 'human_intervention',
+        issue: number,
+        pr: pr.number,
+        head_sha: pr.head.sha,
+        phase: management.phase,
+        stage: 'auto_merge',
+        actor_type: 'human',
+        builder: management.builder || null,
+        trigger_type: 'manual_merge',
+        outcome: 'recorded',
+        detail: {
+          intervention_kind: 'manual_merge',
+          merge_mode: 'human',
+          merge_commit_sha: pr.merge_commit_sha,
+          job: 'dispatch',
+        },
+      });
+    }
+  }
   if (design) {
     if (!findPlan(number)) return skipped('main 尚无对应方案文件');
-    return dispatchDesign(api, pr, number, alert, designRule, config);
+    return dispatchDesign(api, pr, number, alert, designRule, config, { eventsFile });
   }
 
   const rules = deployRules(config);
@@ -561,7 +697,7 @@ export async function handleAutomation({
   if (classification === 'no-deploy') {
     if (!permitted(closeRule)) return skipped('免部署关单未启用或合并者不在白名单');
     if (requiresDeploy) return remindManualDeploy(api, number, pr, `关联 Issue 带有 ${REQUIRE_DEPLOY_LABEL} 标签`);
-    return closeWithoutDeploy(api, number, pr, rules);
+    return closeWithoutDeploy(api, number, pr, rules, { eventsFile });
   }
   if (!permitted(deployRule)) return skipped('生产发布仅支持人工触发，等待维护者选定窗口发布');
   const reason = classification === 'manual' ? '涉及高风险路径' : '已停用自动部署';
@@ -605,11 +741,17 @@ async function main() {
   if (process.argv[2] === 'merge-approved' && commentId && !/^[1-9][0-9]*$/.test(commentId)) {
     throw new Error('授权留言编号无效');
   }
-  const result = process.argv[2] === 'merge-approved'
-    ? await mergeApprovedPull({ api, config, prNumber: Number(event.inputs?.pr_number), sha: event.inputs?.head_sha, alert,
-      authorizationCommentId: commentId ? Number(commentId) : null })
-    : await handleAutomation({ api, config, eventName: process.env.GITHUB_EVENT_NAME, event, alert });
-  console.log(result.message);
+  try {
+    const result = process.argv[2] === 'merge-approved'
+      ? await mergeApprovedPull({ api, config, prNumber: Number(event.inputs?.pr_number), sha: event.inputs?.head_sha, alert,
+        authorizationCommentId: commentId ? Number(commentId) : null })
+      : await handleAutomation({ api, config, eventName: process.env.GITHUB_EVENT_NAME, event, alert });
+    console.log(result.message);
+  } finally {
+    if (process.env.TRI_AGENT_EVENTS_FILE) {
+      appendEventsStepSummaryBestEffort(process.env.TRI_AGENT_EVENTS_FILE, { title: '三工具自动接力事件摘要' });
+    }
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

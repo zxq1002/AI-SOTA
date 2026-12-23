@@ -61,6 +61,15 @@ function loadWords() {
   return [...words];
 }
 
+// 排除 40 位十六进制 Git 提交哈希与 88 位 Base64 SRI sha512 完整性哈希，
+// 避免短 ASCII 敏感词在随机摘要中偶发误报；SECRET_RULES 仍检查原文。
+export function maskOpaqueHashesForWordScan(text) {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/\b[0-9a-f]{40}\b/g, ' '.repeat(40))
+    .replace(/\bsha512-[a-z0-9+/]{86}==/g, (m) => ' '.repeat(m.length));
+}
+
 function main() {
   const files = (mode === 'staged'
     ? git('diff', '--cached', '--name-only', '--diff-filter=ACMR', '-z')
@@ -91,8 +100,7 @@ function main() {
         }
       }
     }
-    // 排除 40 位十六进制 Git 提交哈希（如工作流 pinned SHA），避免短 ASCII 敏感词在哈希中偶发误报；SECRET_RULES 仍检查原文
-    const wordText = text.toLowerCase().replace(/\b[0-9a-f]{40}\b/g, ' '.repeat(40));
+    const wordText = maskOpaqueHashesForWordScan(text);
     for (const w of words) {
       const i = wordText.indexOf(w.toLowerCase());
       if (i >= 0) problems.push(`${f}:${lineOf(text, i)}：含本地敏感词“${mask(w)}”`);

@@ -27,6 +27,7 @@ BUILDER_TEST_STAGE=""
 BUILDER_TEST_PHASE=""
 BUILDER_TEST_RUN_ID=""
 BUILDER_TEST_RUN_ATTEMPT=""
+BUILDER_TEST_STATS_OUT=""
 
 if [ -z "$AGENT" ] || [ -z "$ROLE" ] || [ -z "$PROMPT" ] || [ -z "$WORKDIR" ] || [ -z "$OUT" ]; then
   echo "用法：run-agent.sh <codex|antigravity|opencode> <builder|reviewer> <prompt_file> <workdir> <output_file> [可选自测会话参数]" >&2
@@ -53,6 +54,11 @@ while [ "$#" -gt 0 ]; do
     --builder-test-run-attempt)
       [ "$#" -ge 2 ] || { echo "缺少参数值：${1}" >&2; exit 2; }
       BUILDER_TEST_RUN_ATTEMPT="$2"
+      shift 2
+      ;;
+    --builder-test-stats-out)
+      [ "$#" -ge 2 ] || { echo "缺少参数值：${1}" >&2; exit 2; }
+      BUILDER_TEST_STATS_OUT="$2"
       shift 2
       ;;
     *)
@@ -164,6 +170,8 @@ run_codex() {
     session_script="$(resolve_builder_test_session_script)"
     if [ -n "$session_script" ] && builder_test_session_ready; then
       (
+        stats_args=()
+        [ -n "$BUILDER_TEST_STATS_OUT" ] && stats_args=(--stats-out "$BUILDER_TEST_STATS_OUT")
         cd "$WORKDIR" && python3 -I "$session_script" --cli codex \
           --stage "$BUILDER_TEST_STAGE" \
           --phase "$BUILDER_TEST_PHASE" \
@@ -174,6 +182,7 @@ run_codex() {
           --log "$LOG" \
           --runner-temp "${RUNNER_TEMP:-}" \
           --stdin-file "$PROMPT" \
+          ${stats_args[@]+"${stats_args[@]}"} \
           -- "${cmd[@]}"
       )
       return $?
@@ -191,6 +200,8 @@ run_agy() {
     session_script="$(resolve_builder_test_session_script)"
     if [ -n "$session_script" ] && builder_test_session_ready; then
       (
+        stats_args=()
+        [ -n "$BUILDER_TEST_STATS_OUT" ] && stats_args=(--stats-out "$BUILDER_TEST_STATS_OUT")
         cd "$WORKDIR" && python3 -I "$session_script" --cli antigravity \
           --stage "$BUILDER_TEST_STAGE" \
           --phase "$BUILDER_TEST_PHASE" \
@@ -201,6 +212,7 @@ run_agy() {
           --log "$LOG" \
           --runner-temp "${RUNNER_TEMP:-}" \
           --stdin-file "$PROMPT" \
+          ${stats_args[@]+"${stats_args[@]}"} \
           -- "$BIN"
       )
       return $?
@@ -294,6 +306,8 @@ run_opencode() {
     session_script="$(resolve_builder_test_session_script)"
     if [ -n "$session_script" ] && builder_test_session_ready; then
       (
+        stats_args=()
+        [ -n "$BUILDER_TEST_STATS_OUT" ] && stats_args=(--stats-out "$BUILDER_TEST_STATS_OUT")
         cd "$WORKDIR" && python3 -I "$session_script" --cli opencode \
           --stage "$BUILDER_TEST_STAGE" \
           --phase "$BUILDER_TEST_PHASE" \
@@ -303,6 +317,7 @@ run_opencode() {
           --out "$OUT" \
           --log "$LOG" \
           --runner-temp "${RUNNER_TEMP:-}" \
+          ${stats_args[@]+"${stats_args[@]}"} \
           -- "${cmd[@]}"
       )
       return $?

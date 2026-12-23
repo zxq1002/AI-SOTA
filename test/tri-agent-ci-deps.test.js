@@ -30,6 +30,8 @@ const bareEntries = [
   'scripts/ci/check-tri-agent-gate.mjs',   // tri-agent-gate.yml
   'scripts/ci/tri-agent-lib.mjs',          // tri-agent-gate.yml 多处直接调用
   'scripts/ci/deploy-precheck.mjs',        // deploy.yml precheck（无 npm ci）
+  'scripts/ci/verify-deploy-issues.mjs',   // deploy.yml verify-issues（无 npm ci）
+  'scripts/ci/tri-agent-metrics.mjs',      // 离线聚合脚本（纯标准库，无 npm ci）
 ];
 
 function staticSpecifiers(source) {
