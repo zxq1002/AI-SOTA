@@ -478,6 +478,36 @@ export const MIGRATIONS = [
   ALTER TABLE versions ADD COLUMN allow_data_images INTEGER NOT NULL DEFAULT 0
     CHECK(allow_data_images IN (0, 1));
   `,
+  // v30：记录议题关联待审稿被管理员手工丢弃的时间，并对存量历史翻译解读议题做保守回填。
+  // 回滚 = ALTER TABLE topics DROP COLUMN draft_discarded_at（SQLite ≥3.35），须连同 v29 迁移前备份回退。
+  // drafts.meta 仅有 TEXT NOT NULL 约束，json_valid 守卫损坏元数据，避免 json_extract 抛错阻断整个迁移。
+  `
+  ALTER TABLE topics ADD COLUMN draft_discarded_at TEXT;
+
+  UPDATE topics
+  SET draft_discarded_at = COALESCE(finished_at, updated_at)
+  WHERE kind = 'interpretation'
+    AND status = 'completed'
+    AND report_id IS NULL
+    AND result_md IS NOT NULL
+    AND draft_discarded_at IS NULL
+    AND NOT EXISTS (
+      SELECT 1 FROM drafts d
+      WHERE CASE WHEN json_valid(d.meta) THEN CAST(json_extract(d.meta, '$.topicId') AS INTEGER) END = topics.id
+        AND CASE WHEN json_valid(d.meta) THEN json_extract(d.meta, '$.topicPublicId') END = topics.public_id
+    )
+    AND EXISTS (
+      SELECT 1 FROM topic_events e
+      WHERE e.topic_id = topics.id
+        AND e.message LIKE '翻译解读成稿已进入待审核%'
+    );
+  `,
+  // v31：报告人工热点标记（默认 0，不回填存量报告，不影响排序）。
+  // 回滚须恢复升级前 v30 快照；SQLite ≥ 3.35 维护窗口亦可评估 DROP COLUMN hot。
+  `
+  ALTER TABLE reports ADD COLUMN hot INTEGER NOT NULL DEFAULT 0
+    CHECK(hot IN (0, 1));
+  `,
 ];
 
 const SOURCE_BACKFILL_META = 'interpretation_source_backfill';

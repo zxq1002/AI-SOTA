@@ -1,5 +1,17 @@
-// 迁移测试用：撤销 v29（报告内联图片版本资格列）。
+// 迁移测试用：撤销 v31（报告人工热点标记列）。
+export function undoV31(db) {
+  db.exec('ALTER TABLE reports DROP COLUMN hot;');
+}
+
+// 迁移测试用：撤销 v30（议题待审稿废弃标记列）及之后的迁移。
+export function undoV30(db) {
+  undoV31(db);
+  db.exec('ALTER TABLE topics DROP COLUMN draft_discarded_at;');
+}
+
+// 迁移测试用：撤销 v29（报告内联图片版本资格列）及之后的迁移。
 export function undoV29(db) {
+  undoV30(db);
   db.exec('ALTER TABLE versions DROP COLUMN allow_data_images;');
 }
 

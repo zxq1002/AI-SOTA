@@ -760,6 +760,230 @@ test('翻译解读匿名访问：未审批隐藏，审批通过展示概要，�
   }
 });
 
+test('翻译解读待审稿丢弃后联动已废弃与匿名概要，重新送审清标并进入上架/下架', async () => {
+  const db = openDb(':memory:');
+  const sent = [];
+  const app = buildApp({ db, mailer: { send: async (msg) => sent.push(msg) }, config: {
+    adminUser: 'admin', adminPassword: 'password-for-test', sessionSecret: 'secret', secureCookies: false,
+    dbPath: ':memory:', workerToken: 'worker-token', publicUrl: 'https://reports.test',
+  } });
+  await app.ready();
+  const formHeaders = { 'content-type': 'application/x-www-form-urlencoded', origin: 'https://reports.test' };
+  const postForm = (url, data = {}, cookies) => app.inject({
+    method: 'POST', url, headers: formHeaders, cookies,
+    payload: new URLSearchParams(data).toString(),
+  });
+  const workerHeaders = { authorization: 'Bearer worker-token', host: 'reports.test' };
+  const tick = () => new Promise((ok) => setImmediate(ok));
+  try {
+    const created = app.topics.createInterpretation({
+      title: '废弃口径翻译解读', body: '仅提交人可见的关注点说明', email: 'discard-interp@example.com',
+      sourceUrl: 'https://example.com/discard-check', sourceUrlNorm: 'https://example.com/discard-check',
+      sourceItemKey: 'brief#discard-check', sourceSnapshot: { briefingSlug: 'brief', itemId: 'discard-check' },
+    });
+    const id = created.topic.id;
+    const pid = created.topic.public_id;
+    app.topics.verifyByCode(pid, created.verifyCode);
+    const runnerOptions = [{
+      runnerType: 'claude', enabled: true,
+      binding: { runnerType: 'claude', modelId: 'claude-opus-5-5', effort: 'high', routeId: 'native', routeRevision: '1' },
+    }];
+    app.topics.approve(id, 'admin', { runner: 'claude', runnerOptions });
+    const claimRes = await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: workerHeaders, payload: {
+      modelConfigProtocol: 2, interpretationProtocol: 1, readiness: { runners: { claude: true }, claudeNativeLoggedIn: true },
+    } });
+    assert.equal(claimRes.statusCode, 200, claimRes.body);
+    const claim = claimRes.json();
+    assert.equal(claim.topic.id, id);
+    const markdown = '# 中文解读\n\n' + '这是中文解读正文。'.repeat(30) + '\n\n仅后台审核可见的解读原稿标记';
+    const completed = await app.inject({ method: 'POST', url: `/internal/worker/topics/${id}/complete`, headers: workerHeaders, payload: {
+      markdown, title: '废弃口径解读成稿', summary: '摘要', sourceLang: 'zh',
+      generation: claim.maintenanceGeneration, leaseToken: claim.leaseToken,
+    } });
+    assert.equal(completed.statusCode, 200, completed.body);
+    const draftId = completed.json().draftId;
+    assert.ok(draftId);
+    assert.equal(db.get('SELECT draft_discarded_at FROM topics WHERE id = :id', { id }).draft_discarded_at, null);
+    await tick();
+
+    const login = await app.inject({ method: 'POST', url: '/admin/login', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      payload: 'username=admin&password=password-for-test' });
+    assert.equal(login.statusCode, 303);
+    const admin = { rs_sess: login.cookies.find((c) => c.name === 'rs_sess').value };
+    const dashboard = await app.inject({ url: '/admin', cookies: admin });
+    const csrf = dashboard.body.match(/name="_csrf" value="([^"]+)"/)?.[1];
+    assert.ok(csrf);
+    const adminPost = (url, data = {}) => postForm(url, { _csrf: csrf, ...data }, admin);
+
+    // 丢弃前：后台显示待上架草稿入口，前台列表为“已完成，待上架”
+    const beforeAdmin = await app.inject({ url: `/admin/topics/${id}`, cookies: admin });
+    assert.match(beforeAdmin.body, /<span class="badge ok">已完成，待上架<\/span>/);
+    assert.match(beforeAdmin.body, />继续审核终稿<\/button>/);
+    let list = await app.inject({ url: '/topics' });
+    assert.match(list.body, /<span class="topic-status st-completed">已完成，待上架<\/span>/);
+
+    // 丢弃待审稿：事务写入标记与审计，不发邮件
+    const sentBefore = sent.length;
+    const discarded = await adminPost(`/admin/drafts/${draftId}/discard`);
+    assert.equal(discarded.statusCode, 303, discarded.body);
+    await tick();
+    assert.equal(sent.length, sentBefore, '丢弃待审稿不发送通知邮件');
+    assert.equal(db.get('SELECT 1 AS x FROM drafts WHERE id = :id', { id: draftId }), undefined);
+    const afterDiscard = db.get('SELECT * FROM topics WHERE id = :id', { id });
+    assert.ok(afterDiscard.draft_discarded_at);
+    assert.equal(afterDiscard.status, 'completed');
+    assert.equal(afterDiscard.report_id, null);
+    assert.equal(afterDiscard.public_visible, 1);
+    assert.ok(db.get("SELECT 1 AS x FROM audit WHERE action = 'draft.discard' AND actor = 'admin'"));
+
+    // 前台列表、匿名三入口（GET/错误访问码/找回访问码）一致显示“已废弃”
+    list = await app.inject({ url: '/topics' });
+    assert.match(list.body, /<h3>废弃口径翻译解读<\/h3>/);
+    assert.match(list.body, /<span class="topic-status st-discarded">已废弃<\/span>/);
+    assert.ok(!list.body.includes('已完成，待上架'));
+    const wrongCode = created.accessCode === 'AAAA-AAAA' ? 'BBBB-BBBB' : 'AAAA-AAAA';
+    const summaryChecks = (body, label) => {
+      assert.ok(body.includes('废弃口径翻译解读'), `${label}应展示标题`);
+      assert.match(body, /<span class="topic-status st-discarded">已废弃<\/span>/, `${label}应展示已废弃`);
+      assert.ok(!body.includes('已完成，待上架'), `${label}不应显示待上架`);
+      assert.ok(!body.includes('仅提交人可见的关注点说明'), `${label}不应展示议题说明`);
+    };
+    let anon = await app.inject({ url: `/topics/${pid}` });
+    assert.equal(anon.statusCode, 200);
+    summaryChecks(anon.body, '已废弃匿名 GET');
+    anon = await postForm(`/topics/${pid}/access`, { code: wrongCode });
+    assert.equal(anon.statusCode, 401);
+    summaryChecks(anon.body, '已废弃访问码错误');
+    anon = await postForm(`/topics/${pid}/recover`, {});
+    assert.equal(anon.statusCode, 200);
+    summaryChecks(anon.body, '已废弃找回访问码');
+    assert.match(anon.body, /新访问码已发送到提交邮箱/);
+    const freshCode = (sent.at(-1).text.match(/访问码：([A-Z0-9-]+)/) || [])[1];
+    assert.ok(freshCode);
+    const grantRes = await postForm(`/topics/${pid}/access`, { code: freshCode });
+    assert.equal(grantRes.statusCode, 303);
+    const grantCookie = grantRes.cookies.find((c) => c.name.startsWith('rs_t') && c.name !== 'rs_tnew');
+    assert.ok(grantCookie);
+    const ownerCookies = { [grantCookie.name]: grantCookie.value };
+    const owner = await app.inject({ url: `/topics/${pid}`, cookies: ownerCookies });
+    assert.match(owner.body, /<span class="topic-status st-discarded">已废弃<\/span>/);
+    assert.ok(!owner.body.includes('成稿提交后由管理员审核上架'), '已废弃时翻译解读详情不显示审核上架提示');
+    assert.match(owner.body, /待审稿已废弃，当前未上架。/);
+    assert.ok(!owner.body.includes('仅后台审核可见的解读原稿标记'));
+
+    // 后台列表与详情一致显示已废弃，“重新送审”入口指向既有发布路由
+    const adminList = await app.inject({ url: '/admin/topics', cookies: admin });
+    const rowStart = adminList.body.indexOf(`<a href="/admin/topics/${id}">废弃口径翻译解读</a>`);
+    assert.ok(rowStart >= 0);
+    const adminRow = adminList.body.slice(adminList.body.lastIndexOf('<tr>', rowStart), adminList.body.indexOf('</tr>', rowStart));
+    assert.match(adminRow, /<span class="badge off">已废弃<\/span>/);
+    assert.ok(!adminRow.includes('已完成，待上架'));
+    let adminBody = await app.inject({ url: `/admin/topics/${id}`, cookies: admin });
+    assert.match(adminBody.body, /<span class="badge off">已废弃<\/span>/);
+    assert.ok(!adminBody.body.includes('已完成，待上架') && !adminBody.body.includes('讨论终稿在待审核中'));
+    assert.match(adminBody.body, new RegExp(`action="/admin/topics/${id}/publish"`));
+    assert.match(adminBody.body, />重新送审<\/button>/);
+
+    // 仍按 public_visible 公开展示：关闭“前台显示”后列表与匿名入口隐藏，恢复后重新显示已废弃
+    let change = await adminPost(`/admin/topics/${id}/visibility`);
+    assert.equal(change.statusCode, 303);
+    assert.equal(db.get('SELECT public_visible FROM topics WHERE id = :id', { id }).public_visible, 0);
+    list = await app.inject({ url: '/topics' });
+    assert.ok(!list.body.includes('废弃口径翻译解读'));
+    anon = await app.inject({ url: `/topics/${pid}` });
+    assert.match(anon.body, /该议题未公开展示/);
+    assert.ok(!anon.body.includes('已废弃') && !anon.body.includes('废弃口径翻译解读'));
+    change = await adminPost(`/admin/topics/${id}/visibility`, { visible: '1' });
+    assert.equal(change.statusCode, 303);
+    list = await app.inject({ url: '/topics' });
+    assert.match(list.body, /<span class="topic-status st-discarded">已废弃<\/span>/);
+
+    // 重新送审失败路径保持废弃标记不变且不生成草稿
+    const flashOf = (res) => {
+      const c = res.cookies.find((cookie) => cookie.name === 'rs_flash');
+      assert.ok(c, '后台错误应写入 flash');
+      return JSON.parse(Buffer.from(c.value, 'base64url').toString());
+    };
+    const originalMd = db.get('SELECT result_md FROM topics WHERE id = :id', { id }).result_md;
+    db.run('UPDATE topics SET result_md = :md WHERE id = :id', { md: '# 含图\n\n![x](data:image/png;base64,AAAA)', id });
+    let failed = await adminPost(`/admin/topics/${id}/publish`);
+    assert.equal(failed.statusCode, 303, failed.body);
+    assert.match(flashOf(failed).text, /Inline data images/);
+    assert.equal(db.get('SELECT draft_discarded_at FROM topics WHERE id = :id', { id }).draft_discarded_at, afterDiscard.draft_discarded_at);
+    assert.equal(db.get('SELECT COUNT(*) AS n FROM drafts').n, 0);
+    db.run('UPDATE topics SET result_md = :md WHERE id = :id', { md: '   ', id });
+    failed = await adminPost(`/admin/topics/${id}/publish`);
+    assert.equal(failed.statusCode, 303, failed.body);
+    assert.match(flashOf(failed).text, /content is required/);
+    assert.equal(db.get('SELECT draft_discarded_at FROM topics WHERE id = :id', { id }).draft_discarded_at, afterDiscard.draft_discarded_at);
+    assert.equal(db.get('SELECT COUNT(*) AS n FROM drafts').n, 0);
+    db.run('UPDATE topics SET result_md = :md WHERE id = :id', { md: originalMd, id });
+    const blocker = app.topics.createInterpretation({
+      title: '同源占位解读', email: 'blocker-interp@example.com',
+      sourceUrl: 'https://example.com/discard-check', sourceUrlNorm: 'https://example.com/discard-check',
+      sourceItemKey: 'brief#discard-check', sourceSnapshot: {},
+    });
+    app.topics.verifyByCode(blocker.topic.public_id, blocker.verifyCode);
+    failed = await adminPost(`/admin/topics/${id}/publish`);
+    assert.equal(failed.statusCode, 303, failed.body);
+    assert.match(flashOf(failed).text, /不能重新生成待审草稿/);
+    assert.equal(db.get('SELECT draft_discarded_at FROM topics WHERE id = :id', { id }).draft_discarded_at, afterDiscard.draft_discarded_at);
+    assert.equal(db.get('SELECT COUNT(*) AS n FROM drafts').n, 0);
+    app.topics.remove(blocker.topic.id, 'admin');
+
+    // 重新送审：从 result_md 建稿并清除标记；重复点击返回同一草稿
+    const resubmitted = await adminPost(`/admin/topics/${id}/publish`);
+    assert.equal(resubmitted.statusCode, 303, resubmitted.body);
+    assert.match(resubmitted.headers.location, /^\/admin\/drafts\//);
+    const newDraftId = resubmitted.headers.location.split('/').pop();
+    assert.equal(db.get('SELECT draft_discarded_at FROM topics WHERE id = :id', { id }).draft_discarded_at, null);
+    assert.ok(db.get('SELECT 1 AS x FROM drafts WHERE id = :id', { id: newDraftId }));
+    assert.ok(db.get("SELECT 1 AS x FROM audit WHERE action = 'topic.publish' AND detail LIKE '%\"kind\":\"interpretation\"%'"));
+    const again = await adminPost(`/admin/topics/${id}/publish`);
+    assert.equal(again.statusCode, 303);
+    assert.equal(again.headers.location, `/admin/drafts/${newDraftId}`);
+    assert.equal(db.get('SELECT COUNT(*) AS n FROM drafts').n, 1);
+
+    list = await app.inject({ url: '/topics' });
+    assert.match(list.body, /<span class="topic-status st-completed">已完成，待上架<\/span>/);
+    assert.ok(!list.body.includes('st-discarded'));
+    anon = await app.inject({ url: `/topics/${pid}` });
+    assert.match(anon.body, /<span class="topic-status st-completed">已完成，待上架<\/span>/);
+    const restoredOwner = await app.inject({ url: `/topics/${pid}`, cookies: ownerCookies });
+    assert.match(restoredOwner.body, /<span class="topic-status st-completed">已完成，待上架<\/span>/);
+    assert.match(restoredOwner.body, /成稿提交后由管理员审核上架/);
+    adminBody = await app.inject({ url: `/admin/topics/${id}`, cookies: admin });
+    assert.match(adminBody.body, /<span class="badge ok">已完成，待上架<\/span>/);
+    assert.match(adminBody.body, />继续审核终稿<\/button>/);
+
+    // 提交上架：恢复已上架；下架后显示已下架
+    const draftPage = await app.inject({ url: `/admin/drafts/${newDraftId}`, cookies: admin });
+    const commitCsrf = draftPage.body.match(/name="_csrf" value="([^"]+)"/)?.[1] || csrf;
+    const committed = await postForm(`/admin/drafts/${newDraftId}/commit`, {
+      _csrf: commitCsrf, target: 'new', title: '废弃口径解读成稿', summary: '摘要', category: 'interpretation',
+      tags: '', publish: '1', slug: 'discarded-interpretation', visibility: 'public',
+    }, admin);
+    assert.equal(committed.statusCode, 303, committed.body);
+    const report = db.get("SELECT * FROM reports WHERE slug = 'discarded-interpretation'");
+    assert.equal(report.status, 'published');
+    const linked = db.get('SELECT * FROM topics WHERE id = :id', { id });
+    assert.equal(linked.report_id, report.id);
+    assert.equal(linked.draft_discarded_at, null);
+    list = await app.inject({ url: '/topics' });
+    assert.match(list.body, /<span class="topic-status st-published">已上架<\/span>/);
+    adminBody = await app.inject({ url: `/admin/topics/${id}`, cookies: admin });
+    assert.match(adminBody.body, /<span class="badge ok">已上架<\/span>/);
+    const down = await adminPost(`/admin/reports/${report.id}/status`, { status: 'unpublished' });
+    assert.equal(down.statusCode, 303);
+    list = await app.inject({ url: '/topics' });
+    assert.match(list.body, /<span class="topic-status st-unpublished">已下架<\/span>/);
+    assert.ok(!list.body.includes('已完成，待上架'));
+  } finally {
+    await app.close();
+    db.close();
+  }
+});
+
 test('翻译解读非公共状态（待审批/已拒绝/已取消）：匿名 GET、访问码错误与找回均只显示通用隐藏入口', async () => {
   const db = openDb(':memory:');
   const sent = [];

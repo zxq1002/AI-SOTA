@@ -111,6 +111,26 @@ test('后台报告再审议：完整快照、通过后更新原报告、保留�
   assert.equal(s.db.get('SELECT COUNT(*) AS n FROM topics').n, 2, '再次审议使用新任务，保留上次记录');
 });
 
+test('报告再审议草稿丢弃不写入议题废弃标记', async (t) => {
+  const s = await setup(t);
+  const r = s.seed('再审议来源报告');
+  const submitted = await s.submit(r, '核实结论');
+  assert.equal(submitted.statusCode, 303);
+  const topic = s.db.get("SELECT * FROM topics WHERE kind = 'report_review' ORDER BY id DESC LIMIT 1");
+  await s.finish(topic.id);
+  const p = await s.post(`/admin/topics/${topic.id}/publish`);
+  assert.match(p.headers.location, /^\/admin\/drafts\//);
+  const draftId = p.headers.location.split('/').pop();
+  assert.equal(s.db.get('SELECT draft_discarded_at FROM topics WHERE id = :id', { id: topic.id }).draft_discarded_at, null);
+  const discarded = await s.post(`/admin/drafts/${draftId}/discard`);
+  assert.equal(discarded.statusCode, 303);
+  assert.equal(s.app.store.getDraft(draftId), null);
+  const after = s.db.get('SELECT * FROM topics WHERE id = :id', { id: topic.id });
+  assert.equal(after.kind, 'report_review');
+  assert.equal(after.draft_discarded_at, null, 'report_review 丢弃不写废弃标记');
+  assert.ok(s.db.get("SELECT 1 AS x FROM audit WHERE action = 'draft.discard'"));
+});
+
 test('再审议领取附带只读双语预处理结果，GET 与数据库快照保持完整原稿', async (t) => {
   const s = await setup(t);
   const raw = '# 双语报告\n\n> 版本：v2.3\n\n中文导语。\n\n```en\nEnglish body.\n```\n\n```zh\n中文正文。\n```\n\n中文结尾。';

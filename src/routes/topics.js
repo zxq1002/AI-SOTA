@@ -787,19 +787,26 @@ export function createTopicRoutes(d) {
       // 以暂存版本为输入的再审议：终稿默认沿用该暂存版本的报告信息（终稿显式给出的标题、摘要优先）
       const stagedSource = isReview ? store.getVersionById(t.source_version_id) : null;
       const inherit = stagedSource?.staged ? store.stagedMeta(stagedSource) : {};
-      const existing = store.listDrafts().find((x) => Number(x.meta.topicId) === t.id && x.meta.topicPublicId === t.public_id);
-      if (existing) return back(reply, `/admin/drafts/${existing.id}`);
-      const name = `${(t.result_title || t.title).replace(/[\\/:*?"<>|]/g, ' ').slice(0, 80)}.md`;
-      const draft = store.createDraft({
-        sourceName: name, raw: t.result_md, origin: 'topic', actor: actor(req),
-        overrides: { target: isReview ? t.source_report_id : 'new', ...(isReview ? {} : { category: 'discussion' }),
-          ...(inherit.category ? { category: inherit.category } : {}), ...(inherit.tags !== undefined ? { tags: inherit.tags } : {}),
-          topicId: t.id, reportReview: isReview, topicPublicId: t.public_id,
-          title: t.result_title || inherit.title || undefined, summary: t.result_summary || inherit.summary || undefined },
+      // 查重、建稿、清标与审计原子提交，避免并发点击重复建稿或只留下一个状态变化。
+      let draftId = null;
+      let existingDraftId = null;
+      store.db.tx(() => {
+        const existing = store.listDrafts().find((x) => Number(x.meta.topicId) === t.id && x.meta.topicPublicId === t.public_id);
+        if (existing) { existingDraftId = existing.id; return; }
+        const name = `${(t.result_title || t.title).replace(/[\\/:*?"<>|]/g, ' ').slice(0, 80)}.md`;
+        const draft = store.createDraft({
+          sourceName: name, raw: t.result_md, origin: 'topic', actor: actor(req),
+          overrides: { target: isReview ? t.source_report_id : 'new', ...(isReview ? {} : { category: 'discussion' }),
+            ...(inherit.category ? { category: inherit.category } : {}), ...(inherit.tags !== undefined ? { tags: inherit.tags } : {}),
+            topicId: t.id, reportReview: isReview, topicPublicId: t.public_id,
+            title: t.result_title || inherit.title || undefined, summary: t.result_summary || inherit.summary || undefined },
+        });
+        store.audit(actor(req), 'topic.publish', t.public_id, { draft: draft.id });
+        draftId = draft.id;
       });
-      store.audit(actor(req), 'topic.publish', t.public_id, { draft: draft.id });
+      if (existingDraftId) return back(reply, `/admin/drafts/${existingDraftId}`);
       setFlash(reply, 'ok', isReview ? '审议终稿已进入待审核，可暂存为新版本继续修改，或立即替换当前版本' : '讨论终稿已进入待审核，请确认脱敏处置后勾选“提交后上架”');
-      return back(reply, `/admin/drafts/${draft.id}`);
+      return back(reply, `/admin/drafts/${draftId}`);
     });
   }
 
