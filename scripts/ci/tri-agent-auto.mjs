@@ -728,6 +728,58 @@ export function verifyDeployRange(from, config, cwd = process.cwd()) {
 
 const ACTIVE_RUN_STATUSES = ['in_progress', 'queued', 'waiting', 'pending', 'requested'];
 const RUN_TITLE_RE = /^tri-agent:(draft_design|implement_code|review_pr|supplement_design):issue=(\d+):pr=(\d+)$/;
+export const DISPATCH_CONFIRM_GRACE_MS = 10 * 60 * 1000;
+export const MAX_DISPATCH_ATTEMPTS_PER_RETRY = 2;
+const DISPATCH_CLOCK_SKEW_MS = 60 * 1000;
+const MAX_RECENT_RUN_PAGES = 5;
+
+async function inspectDispatchedResumeRuns(api, { prNumber, sinceMs }) {
+  const root = `/repos/${api.repo}/actions`;
+  let completedMatch = null;
+  let reachedBeforeCutoff = false;
+  try {
+    for (let page = 1; page <= MAX_RECENT_RUN_PAGES; page++) {
+      const data = await api.request(
+        'GET',
+        `${root}/workflows/tri-agent-dev.yml/runs?branch=${BASE}&event=workflow_dispatch&per_page=100&page=${page}`,
+      );
+      const runs = Array.isArray(data?.workflow_runs) ? data.workflow_runs : [];
+      for (const run of runs) {
+        if (run?.path && run.path !== '.github/workflows/tri-agent-dev.yml') continue;
+        const createdMs = Date.parse(run?.created_at || '');
+        if (!Number.isFinite(createdMs)) {
+          return { state: 'unconfirmed', reason: 'invalid_run_timestamp' };
+        }
+        if (createdMs < sinceMs) {
+          reachedBeforeCutoff = true;
+          break;
+        }
+        const match = RUN_TITLE_RE.exec(String(run?.display_title || ''));
+        if (!match) {
+          return { state: 'unconfirmed', reason: 'unparseable_run_title' };
+        }
+        if (match[1] === 'review_pr' && Number(match[3]) === prNumber) {
+          if (run.status !== 'completed') {
+            return { state: 'active', run };
+          }
+          if (!completedMatch) completedMatch = run;
+        }
+      }
+      if (reachedBeforeCutoff || runs.length < 100) {
+        break;
+      }
+      if (page === MAX_RECENT_RUN_PAGES) {
+        return { state: 'unconfirmed', reason: 'runs_window_truncated' };
+      }
+    }
+  } catch {
+    return { state: 'unconfirmed', reason: 'runs_api_error' };
+  }
+  if (completedMatch) {
+    return { state: 'completed_without_archive', run: completedMatch };
+  }
+  return { state: 'not_found' };
+}
 
 async function loadActiveDevRuns(api) {
   const seen = new Set();
@@ -796,8 +848,9 @@ export async function resumePausedReviews({
   runId = Number(process.env.GITHUB_RUN_ID || 0),
   runAttempt = Number(process.env.GITHUB_RUN_ATTEMPT || 1),
   eventsFile = process.env.TRI_AGENT_EVENTS_FILE ?? '',
+  dispatchConfirmGraceMs = DISPATCH_CONFIRM_GRACE_MS,
 } = {}) {
-  const result = { outcome: 'ok', scanned: 0, dispatched: [], exhausted: [], skipped: [], errors: [], message: '' };
+  const result = { outcome: 'ok', scanned: 0, dispatched: [], exhausted: [], stalled: [], skipped: [], errors: [], message: '' };
   if (paused) {
     result.outcome = 'skipped';
     result.message = 'TRI_AGENT_AUTO_PAUSED=true，自动续跑巡检已暂停';
@@ -875,17 +928,105 @@ export async function resumePausedReviews({
       const nextRetryCount = marker.auto_retry_count + 1;
       const epochKey = currentEpoch || '0';
       const idempotencyMarker = `<!-- tri-agent-auto:review-resume:${pr.number}:${pr.head.sha}:${epochKey}:${nextRetryCount} -->`;
-      const alreadyDispatched = comments.some((row) => isActionsBot(row?.user)
-        && String(row?.body || '').startsWith(`${idempotencyMarker}\n`));
-      if (alreadyDispatched) {
-        result.skipped.push({ pr: pr.number, reason: 'already_dispatched' });
-        continue;
-      }
-
-      const activeRuns = await getActiveRuns();
-      if (hasActiveDevRunForPull(activeRuns, pr.number, meta.issue_number)) {
-        result.skipped.push({ pr: pr.number, reason: 'in_flight_run' });
-        continue;
+      const registrations = comments
+        .filter((row) => isActionsBot(row?.user)
+          && String(row?.body || '').startsWith(`${idempotencyMarker}\n`))
+        .sort((a, b) => (Number(a.id) || 0) - (Number(b.id) || 0));
+      let dispatchAttempt = 1;
+      if (registrations.length > 0) {
+        const latestReg = registrations[registrations.length - 1];
+        const latestRegMs = Date.parse(latestReg?.created_at || '');
+        if (!Number.isFinite(latestRegMs)) {
+          await alert('review_resume_stalled', pr.number, pr.head.sha, meta.issue_number, {
+            phase: meta.phase,
+            stage: 'review',
+            reviewEpoch: currentEpoch || '',
+            retryCount: nextRetryCount,
+          });
+          result.stalled.push({
+            pr: pr.number,
+            head_sha: pr.head.sha,
+            review_epoch: currentEpoch,
+            retry_count: nextRetryCount,
+            reason: 'invalid_registration_timestamp',
+          });
+          continue;
+        }
+        if (nowMs - latestRegMs < dispatchConfirmGraceMs) {
+          result.skipped.push({ pr: pr.number, reason: 'already_dispatched' });
+          continue;
+        }
+        const activeRuns = await getActiveRuns();
+        if (hasActiveDevRunForPull(activeRuns, pr.number, meta.issue_number)) {
+          result.skipped.push({ pr: pr.number, reason: 'in_flight_run' });
+          continue;
+        }
+        const inspected = await inspectDispatchedResumeRuns(api, {
+          prNumber: pr.number,
+          sinceMs: latestRegMs - DISPATCH_CLOCK_SKEW_MS,
+        });
+        if (inspected.state === 'active') {
+          result.skipped.push({ pr: pr.number, reason: 'in_flight_run' });
+          continue;
+        }
+        if (inspected.state === 'completed_without_archive') {
+          await alert('review_resume_stalled', pr.number, pr.head.sha, meta.issue_number, {
+            phase: meta.phase,
+            stage: 'review',
+            reviewEpoch: currentEpoch || '',
+            retryCount: nextRetryCount,
+            runId: inspected.run?.id,
+          });
+          result.stalled.push({
+            pr: pr.number,
+            head_sha: pr.head.sha,
+            review_epoch: currentEpoch,
+            retry_count: nextRetryCount,
+            reason: 'downstream_unarchived',
+            run_id: inspected.run?.id || null,
+          });
+          continue;
+        }
+        if (inspected.state === 'unconfirmed') {
+          await alert('review_resume_stalled', pr.number, pr.head.sha, meta.issue_number, {
+            phase: meta.phase,
+            stage: 'review',
+            reviewEpoch: currentEpoch || '',
+            retryCount: nextRetryCount,
+          });
+          result.stalled.push({
+            pr: pr.number,
+            head_sha: pr.head.sha,
+            review_epoch: currentEpoch,
+            retry_count: nextRetryCount,
+            reason: 'dispatch_unconfirmed',
+            detail: inspected.reason,
+          });
+          continue;
+        }
+        if (registrations.length >= MAX_DISPATCH_ATTEMPTS_PER_RETRY) {
+          await alert('review_resume_stalled', pr.number, pr.head.sha, meta.issue_number, {
+            phase: meta.phase,
+            stage: 'review',
+            reviewEpoch: currentEpoch || '',
+            retryCount: nextRetryCount,
+          });
+          result.stalled.push({
+            pr: pr.number,
+            head_sha: pr.head.sha,
+            review_epoch: currentEpoch,
+            retry_count: nextRetryCount,
+            reason: 'dispatch_retry_exhausted',
+          });
+          continue;
+        }
+        dispatchAttempt = registrations.length + 1;
+      } else {
+        const activeRuns = await getActiveRuns();
+        if (hasActiveDevRunForPull(activeRuns, pr.number, meta.issue_number)) {
+          result.skipped.push({ pr: pr.number, reason: 'in_flight_run' });
+          continue;
+        }
       }
 
       // 纵深防御：若双回执已齐备（即便含 blocking > 0）绝不因代码阻塞触发续跑。
@@ -941,9 +1082,12 @@ export async function resumePausedReviews({
         review_epoch: currentEpoch,
         retry_count: nextRetryCount,
       });
+      const dispatchNotice = dispatchAttempt > 1
+        ? `前次派发经确认未创建下游 Run，执行有界补派 (${dispatchAttempt}/${MAX_DISPATCH_ATTEMPTS_PER_RETRY})：`
+        : '已到达退避窗口，';
       const commentBody = [
         idempotencyMarker,
-        `已到达退避窗口，正在自动派发第 ${nextRetryCount}/${resumeConfig.max_retries} 次受控 \`review_pr\` 续跑（仅补跑缺失 Reviewer：${stillMissing.join('、')}，保留已有有效回执与阻塞项）。`,
+        `${dispatchNotice}正在自动派发第 ${nextRetryCount}/${resumeConfig.max_retries} 次受控 \`review_pr\` 续跑（仅补跑缺失 Reviewer：${stillMissing.join('、')}，保留已有有效回执与阻塞项）。`,
         '',
         `Relates to #${meta.issue_number}`,
         '',
@@ -992,13 +1136,20 @@ export async function resumePausedReviews({
           },
         });
       }
-      result.dispatched.push({ pr: pr.number, head_sha: pr.head.sha, review_epoch: currentEpoch, retry_count: nextRetryCount, missing_reviewers: stillMissing });
+      result.dispatched.push({
+        pr: pr.number,
+        head_sha: pr.head.sha,
+        review_epoch: currentEpoch,
+        retry_count: nextRetryCount,
+        dispatch_attempt: dispatchAttempt,
+        missing_reviewers: stillMissing,
+      });
     } catch (error) {
       result.errors.push({ pr: pr.number, message: error.message });
     }
   }
 
-  result.message = `自动续跑巡检完成：扫描 ${result.scanned} 个开放纳管 PR，派发 ${result.dispatched.length} 个，达上限硬停 ${result.exhausted.length} 个，跳过 ${result.skipped.length} 个，异常 ${result.errors.length} 个`;
+  result.message = `自动续跑巡检完成：扫描 ${result.scanned} 个开放纳管 PR，派发 ${result.dispatched.length} 个，达上限硬停 ${result.exhausted.length} 个，派发滞留转人工 ${result.stalled.length} 个，跳过 ${result.skipped.length} 个，异常 ${result.errors.length} 个`;
   return result;
 }
 

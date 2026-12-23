@@ -577,7 +577,7 @@ export function parseQuotaResetTime(text, nowMs = Date.now()) {
 }
 
 const AUTH_ERROR_RE = /\bAUTH_EXPIRED\b|not logged in|please (?:log ?in|login)|sign ?in|authentication (?:failed|required)|unauthorized|invalid credentials|token[^\n]*expired|expired[^\n]*token|auth(?:entication)? expired|\b401\b/i;
-const QUOTA_ERROR_RE = /\bQUOTA_EXHAUSTED\b|quota|rate[ _-]?limit|usage limit|limit reached|insufficient (?:quota|credits)|exceeded[^\n]*(?:limit|quota)|too many requests|\b429\b|resets? at|resource[_ ]exhausted/i;
+const QUOTA_ERROR_RE = /\bQUOTA_EXHAUSTED\b|\bquota[ _-]?(?:exceeded|exhausted|depleted|reached|limit|full)\b|\binsufficient[ _-]+(?:quota|credits?)\b|\b(?:exceeded|exhausted|out of|hit|reached)(?:\s+[a-z0-9_'-]+){0,3}\s+(?:quota|credits?|usage[ _-]?limit|rate[ _-]?limit|limit)\b|\brate[ _-]?limit(?:ed|ing| exceeded| reached)?\b|\busage[ _-]?limit(?: reached| exceeded)?\b|\blimit[ _-]?reached\b|too many requests|\b429\b|\bresource[_ ]exhausted\b|(?:quota|usage|rate|limit)[^\n]{0,60}resets?\s+(?:at|in)\b/i;
 const PERMISSION_ERROR_RE = /\b403\b|forbidden|permission denied|access denied|insufficient permissions|not authorized|account suspended|organization restricted|policy violation/i;
 const TRANSIENT_ERROR_RE = /\b50[0234]\b|\b52[0-9]\b|bad gateway|service unavailable|gateway timeout|internal server error|overloaded|temporarily unavailable|timed? ?out|timeout|econnreset|econnrefused|etimedout|enotfound|ehostunreach|eai_again|socket hang up|network error|connection reset|connection closed|stream disconnected|fetch failed|tls handshake/i;
 const NON_RETRYABLE_FAIL_REASONS = new Set(['worktree_dirty', 'head_changed', 'invalid_receipt']);
@@ -599,20 +599,24 @@ export function classifyReviewerFailure({
     ? null
     : Number(exitCode);
   const diag = extractAgentDiagnostics(agent, logText, rawText);
-  if (code === 10) {
+  // 鉴权与权限拒绝优先级高于退出码 11 与额度关键词，避免误把 403/权限错误判为可自动重试。
+  if (code === 10 || AUTH_ERROR_RE.test(diag)) {
     return { category: 'auth_error', retryable: false, reset_at_utc: null };
-  }
-  if (code === 11) {
-    return { category: 'quota_exhausted', retryable: true, reset_at_utc: parseQuotaResetTime(diag, nowMs) };
-  }
-  if (AUTH_ERROR_RE.test(diag)) {
-    return { category: 'auth_error', retryable: false, reset_at_utc: null };
-  }
-  if (QUOTA_ERROR_RE.test(diag)) {
-    return { category: 'quota_exhausted', retryable: true, reset_at_utc: parseQuotaResetTime(diag, nowMs) };
   }
   if (PERMISSION_ERROR_RE.test(diag)) {
     return { category: 'permission_error', retryable: false, reset_at_utc: null };
+  }
+  if (code === 11) {
+    if (!diag.trim() || QUOTA_ERROR_RE.test(diag)) {
+      return { category: 'quota_exhausted', retryable: true, reset_at_utc: parseQuotaResetTime(diag, nowMs) };
+    }
+    if (TRANSIENT_ERROR_RE.test(diag)) {
+      return { category: 'transient_error', retryable: true, reset_at_utc: null };
+    }
+    return { category: 'other', retryable: false, reset_at_utc: null };
+  }
+  if (QUOTA_ERROR_RE.test(diag)) {
+    return { category: 'quota_exhausted', retryable: true, reset_at_utc: parseQuotaResetTime(diag, nowMs) };
   }
   if (code === 124 || TRANSIENT_ERROR_RE.test(diag)) {
     return { category: 'transient_error', retryable: true, reset_at_utc: null };

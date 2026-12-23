@@ -1202,6 +1202,11 @@ async function verifyUpstreamReviewDispatch({
     if (!pauseMarker.missing_reviewers.every((r) => RETRYABLE_REVIEWER_ERRORS.has(pauseMarker.reviewer_errors[r]))) {
       throw new Error(`PR #${pr.number} 存在不可自动重试的缺失 Reviewer 错误分类，拒绝自动续跑`);
     }
+    const allowedReviewers = legalReviewers(classification.builder);
+    if (!pauseMarker.missing_reviewers.length
+        || !pauseMarker.missing_reviewers.every((r) => allowedReviewers.includes(r))) {
+      throw new Error(`PR #${pr.number} 暂停记录的 missing_reviewers 与法定 Reviewer 不匹配，拒绝自动续跑`);
+    }
     const commentMs = Date.parse(comment.created_at || '');
     const pauseMs = Date.parse(latestArchive.comment?.created_at || '');
     if (!Number.isFinite(commentMs) || !Number.isFinite(pauseMs) || commentMs < pauseMs) {
@@ -1262,7 +1267,12 @@ async function verifyUpstreamReviewDispatch({
         }
         if (targetJob.status === 'in_progress'
             || (targetJob.status === 'completed' && targetJob.conclusion === 'success')) {
-          return { source: 'review-resume', retry_count: marker.retry_count, review_epoch: currentEpoch };
+          return {
+            source: 'review-resume',
+            retry_count: marker.retry_count,
+            review_epoch: currentEpoch,
+            allowed_reviewers: [...pauseMarker.missing_reviewers],
+          };
         }
         if (targetJob.status === 'completed') {
           throw new Error(`上游 ${REVIEW_RESUME_JOB_NAME} 结论为 ${targetJob.conclusion}`);
@@ -1821,21 +1831,40 @@ export async function prepare(args, options = {}) {
         });
       }
       const validCount = reviewers.filter((reviewer) => foundByReviewer[reviewer]?.ok).length;
-      // 部分回执补审或自动续跑场景下，保留已有有效回执（含 blocking > 0 的 REQUEST_CHANGES）并仅补跑缺失方；
-      // 双方回执均已齐全且由维护者手动触发 review_pr 时，保持既有语义仅复用无阻塞 APPROVE。
-      const preserveBlockingReceipt = upstreamMeta?.source === 'review-resume'
-        || (validCount > 0 && validCount < reviewers.length);
-      for (const reviewer of reviewers) {
-        const found = foundByReviewer[reviewer];
-        const canReuse = found?.ok && (
-          preserveBlockingReceipt
-            ? true
-            : (found.receipt.verdict === 'APPROVE' && found.receipt.blocking.length === 0)
-        );
-        if (canReuse) {
-          writeFileSync(join(existingDir, `${reviewer}.json`), `${JSON.stringify(found.receipt, null, 2)}\n`);
-        } else {
-          toRun.push(reviewer);
+      if (upstreamMeta?.source === 'review-resume') {
+        // 自动续跑严格限定补跑范围为可信暂停记录中的 missing_reviewers；
+        // 读取瞬态失败或集合外既有回执无法核实时直接中止，绝不扩大自动重跑范围。
+        const allowedSet = new Set(upstreamMeta.allowed_reviewers || []);
+        for (const reviewer of reviewers) {
+          const found = foundByReviewer[reviewer];
+          if (found?.transient === true) {
+            throw new Error(`自动续跑读取 ${reviewer} 既有回执发生瞬态异常（${found.reason || '临时失败'}），已中止本次续跑以防扩大重跑范围`);
+          }
+          if (!allowedSet.has(reviewer) && !found?.ok) {
+            throw new Error(`自动续跑无法核实非缺失方 ${reviewer} 的既有有效回执（${found?.reason || '回执不可用'}），禁止扩大重跑范围，已中止等待核查`);
+          }
+          if (found?.ok) {
+            writeFileSync(join(existingDir, `${reviewer}.json`), `${JSON.stringify(found.receipt, null, 2)}\n`);
+          } else {
+            toRun.push(reviewer);
+          }
+        }
+      } else {
+        // 部分回执补审场景下，保留已有有效回执（含 blocking > 0 的 REQUEST_CHANGES）并仅补跑缺失方；
+        // 双方回执均已齐全且由维护者手动触发 review_pr 时，保持既有语义仅复用无阻塞 APPROVE。
+        const preserveBlockingReceipt = validCount > 0 && validCount < reviewers.length;
+        for (const reviewer of reviewers) {
+          const found = foundByReviewer[reviewer];
+          const canReuse = found?.ok && (
+            preserveBlockingReceipt
+              ? true
+              : (found.receipt.verdict === 'APPROVE' && found.receipt.blocking.length === 0)
+          );
+          if (canReuse) {
+            writeFileSync(join(existingDir, `${reviewer}.json`), `${JSON.stringify(found.receipt, null, 2)}\n`);
+          } else {
+            toRun.push(reviewer);
+          }
         }
       }
     }

@@ -20,7 +20,7 @@ import {
   resolveReviewAutoResumeConfig,
 } from '../scripts/ci/tri-agent-lib.mjs';
 import { archive, prepare } from '../scripts/ci/tri-agent-control.mjs';
-import { resumePausedReviews } from '../scripts/ci/tri-agent-auto.mjs';
+import { resumePausedReviews, DISPATCH_CONFIRM_GRACE_MS } from '../scripts/ci/tri-agent-auto.mjs';
 import { notifyAutomation } from '../scripts/ci/tri-agent-notify.mjs';
 import { GitHubApiError } from '../scripts/ci/tri-agent-lib.mjs';
 
@@ -738,7 +738,7 @@ test('resumePausedReviews：完整状态机、防重入、失效矩阵、上限�
     {
       name: 'already_dispatched',
       comment: duePause(),
-      extraComments: [botComment(5, `<!-- tri-agent-auto:review-resume:306:${SHA_A}:0:1 -->\n已派发`)],
+      extraComments: [botComment(5, `<!-- tri-agent-auto:review-resume:306:${SHA_A}:0:1 -->\n已派发`, '2026-12-23T09:55:00.000Z')],
     },
     {
       name: 'missing_set_drifted',
@@ -822,4 +822,314 @@ test('工作流静态契约：schedule 巡检、最小权限、分类产物与�
   assert.match(devWf, /auto_retry_count: \$\{\{ steps\.prepare\.outputs\.auto_retry_count \}\}/);
   assert.match(devWf, /auto_resume_exhausted: \$\{\{ steps\.archive\.outputs\.auto_resume_exhausted \}\}/);
   assert.match(devWf, /notify review_resume_exhausted review --review-epoch "\$REVIEW_EPOCH"/);
+});
+
+test('PR #309 审查修复 P1-1：派发登记超宽限期后核对 Run，覆盖 503 有界补派、超时在途、归档前取消与无法确认去重告警', async () => {
+  const duePause = (overrides = {}) => botComment(1, renderArchiveStateMarker({
+    schema: 1,
+    status: 'paused',
+    pr_number: 306,
+    head_sha: SHA_A,
+    review_epoch: '500.1',
+    missing_reviewers: ['codex'],
+    reviewer_errors: { codex: 'quota_exhausted' },
+    auto_retry_count: 0,
+    next_retry_after_utc: '2026-12-23T08:00:00.000Z',
+    ...overrides,
+  }), '2026-12-23T07:00:00.000Z');
+  const regMarker = `<!-- tri-agent-auto:review-resume:306:${SHA_A}:500.1:1 -->`;
+  const makeReg = (id, createdAt) => botComment(id, `${regMarker}\n已登记自动续跑`, createdAt);
+
+  const makeFixture = ({ comments, activeRuns = [], recentRuns = [], runsError = null, dispatchError = null } = {}) => {
+    const dispatched = [];
+    const posted = [];
+    const deleted = [];
+    const alerts = [];
+    const api = {
+      repo: REPO,
+      async request(method, path) {
+        if (method === 'GET' && path.includes('/pulls?state=open')) {
+          return path.includes('page=1') ? [makeManagedPr({ reviewMinRunId: 500, reviewMinRunAttempt: 1 })] : [];
+        }
+        if (method === 'GET' && path.includes('/workflows/tri-agent-dev.yml/runs?') && path.includes('status=')) {
+          return { workflow_runs: path.includes('page=1') ? activeRuns : [] };
+        }
+        if (method === 'GET' && path.includes('/workflows/tri-agent-dev.yml/runs?')) {
+          if (runsError) throw runsError;
+          return { workflow_runs: path.includes('page=1') ? recentRuns : [] };
+        }
+        if (method === 'DELETE' && path.includes('/issues/comments/')) {
+          deleted.push(Number(path.split('/').pop()));
+          return {};
+        }
+        throw new Error(`unexpected ${method} ${path}`);
+      },
+      async getPull() { return makeManagedPr({ reviewMinRunId: 500, reviewMinRunAttempt: 1 }); },
+      async listIssueComments() { return comments; },
+      async findReceipt({ reviewer }) {
+        if (reviewer === 'antigravity') {
+          return { ok: true, receipt: makeReceipt({ reviewer: 'antigravity', verdict: 'REQUEST_CHANGES', blocking: [{ location: 'a.js:1', detail: 'keep' }] }) };
+        }
+        return { ok: false };
+      },
+      async commentIssue(pr, body) {
+        const id = 900 + posted.length;
+        posted.push({ id, pr, body });
+        return { id };
+      },
+      async dispatchWorkflow(wf, ref, inputs) {
+        if (dispatchError) throw dispatchError;
+        dispatched.push({ wf, ref, inputs });
+      },
+    };
+    const alert = async (kind, pr, sha, issue, extra) => {
+      alerts.push({ kind, pr, sha, issue, extra });
+      return true;
+    };
+    return { api, alert, dispatched, posted, deleted, alerts };
+  };
+
+  const regTime = '2026-12-23T09:00:00.000Z';
+  const withinGrace = Date.parse(regTime) + DISPATCH_CONFIRM_GRACE_MS - 1000;
+  const afterGrace = Date.parse(regTime) + DISPATCH_CONFIRM_GRACE_MS + 1000;
+
+  // 1) 503 派发失败且无下游 Run：宽限期内跳过，超宽限期后不删除旧登记、执行有界补派 (2/2)
+  const retryWithin = makeFixture({ comments: [duePause(), makeReg(10, regTime)] });
+  const rWithin = await resumePausedReviews({ api: retryWithin.api, config: BASE_CONFIG, now: withinGrace, alert: retryWithin.alert, runId: 910, runAttempt: 1 });
+  assert.equal(rWithin.dispatched.length, 0);
+  assert.equal(rWithin.skipped[0]?.reason, 'already_dispatched');
+
+  const retryAfter = makeFixture({ comments: [duePause(), makeReg(10, regTime)], recentRuns: [] });
+  const rAfter = await resumePausedReviews({ api: retryAfter.api, config: BASE_CONFIG, now: afterGrace, alert: retryAfter.alert, runId: 911, runAttempt: 1 });
+  assert.equal(rAfter.dispatched.length, 1);
+  assert.equal(rAfter.dispatched[0].dispatch_attempt, 2);
+  assert.deepEqual(retryAfter.deleted, []);
+  assert.match(retryAfter.posted[0].body, /有界补派 \(2\/2\)/);
+
+  // 2) 第 2 次补派后仍未建 Run 且超宽限期 -> 停止重派并触发 review_resume_stalled 转人工
+  const exhausted = makeFixture({
+    comments: [duePause(), makeReg(10, regTime), makeReg(11, '2026-12-23T09:30:00.000Z')],
+    recentRuns: [],
+  });
+  const rExhausted = await resumePausedReviews({ api: exhausted.api, config: BASE_CONFIG, now: Date.parse('2026-12-23T10:00:00.000Z'), alert: exhausted.alert, runId: 912, runAttempt: 1 });
+  assert.equal(rExhausted.dispatched.length, 0);
+  assert.equal(rExhausted.stalled[0]?.reason, 'dispatch_retry_exhausted');
+  assert.equal(exhausted.alerts[0]?.kind, 'review_resume_stalled');
+
+  // 3) 请求超时但下游 Run 已创建且仍在途 -> 识别为 in_flight_run，零重派、零误报
+  const timedOutButRunning = makeFixture({
+    comments: [duePause(), makeReg(10, regTime)],
+    activeRuns: [{ id: 8801, display_title: 'tri-agent:review_pr:issue=299:pr=306', path: '.github/workflows/tri-agent-dev.yml' }],
+  });
+  const rRunning = await resumePausedReviews({ api: timedOutButRunning.api, config: BASE_CONFIG, now: afterGrace, alert: timedOutButRunning.alert, runId: 913, runAttempt: 1 });
+  assert.equal(rRunning.dispatched.length, 0);
+  assert.equal(rRunning.stalled.length, 0);
+  assert.equal(rRunning.skipped[0]?.reason, 'in_flight_run');
+  assert.equal(timedOutButRunning.alerts.length, 0);
+
+  // 4) 下游 Run 在归档前取消 -> downstream_unarchived，转人工告警且绝不重派
+  const cancelled = makeFixture({
+    comments: [duePause(), makeReg(10, regTime)],
+    recentRuns: [{
+      id: 8802,
+      display_title: 'tri-agent:review_pr:issue=299:pr=306',
+      path: '.github/workflows/tri-agent-dev.yml',
+      status: 'completed',
+      conclusion: 'cancelled',
+      created_at: '2026-12-23T09:01:00.000Z',
+    }],
+  });
+  const rCancelled = await resumePausedReviews({ api: cancelled.api, config: BASE_CONFIG, now: afterGrace, alert: cancelled.alert, runId: 914, runAttempt: 1 });
+  assert.equal(rCancelled.dispatched.length, 0);
+  assert.equal(rCancelled.stalled[0]?.reason, 'downstream_unarchived');
+  assert.equal(cancelled.alerts[0]?.kind, 'review_resume_stalled');
+
+  // 5) 查询 runs 失败或标题不可解析 -> dispatch_unconfirmed，绝不盲目重派
+  const unconfirmed = makeFixture({
+    comments: [duePause(), makeReg(10, regTime)],
+    runsError: new GitHubApiError(503, 'Service Unavailable'),
+  });
+  const rUnconfirmed = await resumePausedReviews({ api: unconfirmed.api, config: BASE_CONFIG, now: afterGrace, alert: unconfirmed.alert, runId: 915, runAttempt: 1 });
+  assert.equal(rUnconfirmed.dispatched.length, 0);
+  assert.equal(rUnconfirmed.stalled[0]?.reason, 'dispatch_unconfirmed');
+  assert.equal(unconfirmed.alerts[0]?.kind, 'review_resume_stalled');
+
+  // 6) review_resume_stalled 告警按 PR + head_sha + review_epoch + retry_count 严格去重
+  const alertComments = [];
+  const alertApi = {
+    repo: REPO,
+    async listIssueComments() { return alertComments; },
+    async commentIssue(id, body) { alertComments.push({ id: alertComments.length + 1, user: { type: 'Bot', login: 'github-actions[bot]' }, body }); },
+  };
+  assert.equal(await notifyAutomation({ api: alertApi, kind: 'review_resume_stalled', pr: 306, sha: SHA_A, reviewEpoch: '500.1', retryCount: 1, notifier: null }), true);
+  assert.equal(await notifyAutomation({ api: alertApi, kind: 'review_resume_stalled', pr: 306, sha: SHA_A, reviewEpoch: '500.1', retryCount: 1, notifier: null }), false);
+  assert.equal(await notifyAutomation({ api: alertApi, kind: 'review_resume_stalled', pr: 306, sha: SHA_A, reviewEpoch: '500.1', retryCount: 2, notifier: null }), true);
+});
+
+test('PR #309 审查修复 P1-2：自动续跑 prepare 禁止将瞬态异常或集合外回执失败扩大为重跑既有阻塞方', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-prep-resume-guard-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, '.github'), { recursive: true });
+  writeFileSync(join(dir, '.github/tri-agent.json'), JSON.stringify(BASE_CONFIG));
+  const contextOut = join(dir, 'context.json');
+  const existingDir = join(dir, 'existing');
+  mkdirSync(existingDir, { recursive: true });
+
+  const pauseComment = botComment(10, renderArchiveStateMarker({
+    schema: 1,
+    status: 'paused',
+    pr_number: 306,
+    head_sha: SHA_A,
+    review_epoch: '500.1',
+    missing_reviewers: ['codex'],
+    reviewer_errors: { codex: 'quota_exhausted' },
+    auto_retry_count: 0,
+    next_retry_after_utc: '2026-12-23T09:00:00.000Z',
+  }), '2026-12-23T08:00:00.000Z');
+  const dispatchComment = botComment(20, `resume\n\n${renderUpstreamDispatchMarker({
+    upstream_run_id: 8001,
+    upstream_run_attempt: 1,
+    source: 'review-resume',
+    pr_number: 306,
+    head_sha: SHA_A,
+    review_epoch: '500.1',
+    retry_count: 1,
+  })}`, '2026-12-23T10:00:00.000Z');
+
+  withEnv(t, {
+    GITHUB_WORKSPACE: dir,
+    GITHUB_REPOSITORY: REPO,
+    GITHUB_EVENT_NAME: 'workflow_dispatch',
+    GITHUB_REF: 'refs/heads/main',
+    GITHUB_ACTOR: 'github-actions[bot]',
+    GITHUB_TRIGGERING_ACTOR: 'github-actions[bot]',
+    GITHUB_OUTPUT: join(dir, 'out.txt'),
+  });
+
+  const makeApi = (receipts) => ({
+    repo: REPO,
+    async getPull() { return makeManagedPr({ reviewMinRunId: 500, reviewMinRunAttempt: 1 }); },
+    async getIssue() { return { number: 299, title: 'Demo', state: 'open', body: 'ok' }; },
+    async getIssueComment() { return dispatchComment; },
+    async listIssueComments() { return [pauseComment]; },
+    async getWorkflowRunFresh() {
+      return {
+        id: 8001, run_attempt: 1, path: '.github/workflows/tri-agent-auto.yml', event: 'schedule',
+        head_branch: 'main', repository: { full_name: REPO },
+        actor: { login: 'github-actions[bot]' }, triggering_actor: { login: 'github-actions[bot]' },
+        conclusion: null, created_at: '2026-12-23T09:59:00.000Z',
+      };
+    },
+    async listWorkflowRunAttemptJobs() {
+      return [{ name: 'resume paused reviews', status: 'in_progress', conclusion: null }];
+    },
+    async listPullCommits() { return []; },
+    async findReceipt({ reviewer }) { return receipts[reviewer]; },
+  });
+
+  // 1) Antigravity（含阻塞项一方）回执读取 503 瞬态失败 -> 直接中止，不生成扩大重跑范围的 context.json
+  await assert.rejects(
+    () => prepare(
+      { action: 'review_pr', pr: '306', 'upstream-comment-id': '20', 'context-out': contextOut, 'existing-dir': existingDir },
+      { api: makeApi({ antigravity: { ok: false, transient: true, reason: '读取回执失败：HTTP 503' }, codex: { ok: false, transient: false, reason: '缺失' } }), upstreamRetryAttempts: 1, upstreamRetryMs: 0 },
+    ),
+    /瞬态异常.*antigravity|antigravity.*瞬态异常/,
+  );
+  assert.equal(existsSync(contextOut), false);
+
+  // 2) Antigravity 回执 Artifact 不可用（集合外非瞬态）-> 同样中止，禁止扩大重跑范围
+  await assert.rejects(
+    () => prepare(
+      { action: 'review_pr', pr: '306', 'upstream-comment-id': '20', 'context-out': contextOut, 'existing-dir': existingDir },
+      { api: makeApi({ antigravity: { ok: false, transient: false, reason: 'Artifact 已过期' }, codex: { ok: false, transient: false, reason: '缺失' } }), upstreamRetryAttempts: 1, upstreamRetryMs: 0 },
+    ),
+    /禁止扩大重跑范围/,
+  );
+  assert.equal(existsSync(contextOut), false);
+
+  // 3) Codex（允许补跑方）读取瞬态失败 -> 同样中止
+  await assert.rejects(
+    () => prepare(
+      { action: 'review_pr', pr: '306', 'upstream-comment-id': '20', 'context-out': contextOut, 'existing-dir': existingDir },
+      { api: makeApi({ antigravity: { ok: true, receipt: makeReceipt({ reviewer: 'antigravity', verdict: 'REQUEST_CHANGES', blocking: [{ location: 'x.js:1', detail: 'keep' }] }) }, codex: { ok: false, transient: true, reason: 'HTTP 503' } }), upstreamRetryAttempts: 1, upstreamRetryMs: 0 },
+    ),
+    /瞬态异常/,
+  );
+
+  // 4) Antigravity 有效 + Codex 确认非瞬态缺失 -> 仅补跑 Codex 并保留 Antigravity 阻塞回执
+  await prepare(
+    { action: 'review_pr', pr: '306', 'upstream-comment-id': '20', 'context-out': contextOut, 'existing-dir': existingDir },
+    {
+      api: makeApi({
+        antigravity: { ok: true, receipt: makeReceipt({ reviewer: 'antigravity', verdict: 'REQUEST_CHANGES', blocking: [{ location: 'x.js:1', detail: 'keep' }] }) },
+        codex: { ok: false, transient: false, reason: 'codex 回执缺失' },
+      }),
+      upstreamRetryAttempts: 1,
+      upstreamRetryMs: 0,
+    },
+  );
+  const ctx = JSON.parse(readFileSync(contextOut, 'utf8'));
+  assert.deepEqual(ctx.reviewers, ['codex']);
+  assert.deepEqual(ctx.existing_reviewers, ['antigravity']);
+  assert.equal(JSON.parse(readFileSync(join(existingDir, 'antigravity.json'), 'utf8')).blocking[0].detail, 'keep');
+});
+
+test('PR #309 审查修复 P2-3：收紧 quota 匹配、权限优先于退出码 11，并核验 run-agent.sh 真实退出码', (t) => {
+  const nonQuotaCases = [
+    { line: 'ERROR: 403 Forbidden: insufficient permissions to read quota', expected: 'permission_error' },
+    { line: 'ERROR: permission denied while loading quota configuration', expected: 'permission_error' },
+    { line: 'ERROR: failed to load quota configuration', expected: 'other' },
+  ];
+  for (const tc of nonQuotaCases) {
+    for (const exitCode of [1, 11]) {
+      const classified = classifyReviewerFailure({ agent: 'codex', exitCode, logText: `${tc.line}\n`, nowMs: NOW_MS });
+      assert.equal(classified.category, tc.expected, `${tc.line} (exit=${exitCode})`);
+      assert.equal(classified.retryable, false, `${tc.line} (exit=${exitCode}) 不应可重试`);
+    }
+  }
+  // 真实额度耗尽、429 与明确重置时间仍正常归类为 quota_exhausted
+  const quotaCases = [
+    'ERROR: quota exceeded, resets at 2026-12-23T12:00:00Z',
+    'ERROR: 429 Too Many Requests',
+    'ERROR: You have hit your usage limit.',
+    'ERROR: insufficient quota for request',
+    'ERROR: RESOURCE_EXHAUSTED',
+  ];
+  for (const line of quotaCases) {
+    const classified = classifyReviewerFailure({ agent: 'codex', exitCode: 1, logText: `${line}\n`, nowMs: NOW_MS });
+    assert.equal(classified.category, 'quota_exhausted', line);
+    assert.equal(classified.retryable, true, line);
+  }
+
+  // 真实子进程验证 scripts/ci/run-agent.sh 不会将 3 条反例转为退出码 11
+  const dir = mkdtempSync(join(tmpdir(), 'tri-run-agent-quota-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const binDir = join(dir, 'bin');
+  const workDir = join(dir, 'work');
+  mkdirSync(binDir, { recursive: true });
+  mkdirSync(workDir, { recursive: true });
+  const prompt = join(dir, 'prompt.md');
+  writeFileSync(prompt, 'review');
+  const fakeCodex = join(binDir, 'codex');
+  writeFileSync(fakeCodex, '#!/usr/bin/env bash\nprintf "%s\\n" "$FAKE_CODEX_ERR" >&2\nexit 7\n', { mode: 0o755 });
+  const scriptPath = new URL('../scripts/ci/run-agent.sh', import.meta.url).pathname;
+
+  for (const tc of nonQuotaCases) {
+    const out = join(dir, 'out.txt');
+    const res = spawnSync('bash', [scriptPath, 'codex', 'reviewer', prompt, workDir, out], {
+      env: { HOME: dir, PATH: `${binDir}:/usr/bin:/bin`, LANG: 'C', FAKE_CODEX_ERR: tc.line, TRI_AGENT_TIMEOUT_SECONDS: '10' },
+      encoding: 'utf8',
+      timeout: 15000,
+    });
+    assert.equal(res.status, 7, `${tc.line} 应保留原退出码 7，实际 ${res.status}: ${res.stderr}`);
+    assert.doesNotMatch(res.stderr, /QUOTA_EXHAUSTED/);
+  }
+  const okOut = join(dir, 'out-ok.txt');
+  const okRes = spawnSync('bash', [scriptPath, 'codex', 'reviewer', prompt, workDir, okOut], {
+    env: { HOME: dir, PATH: `${binDir}:/usr/bin:/bin`, LANG: 'C', FAKE_CODEX_ERR: 'ERROR: quota exceeded, resets in 30m', TRI_AGENT_TIMEOUT_SECONDS: '10' },
+    encoding: 'utf8',
+    timeout: 15000,
+  });
+  assert.equal(okRes.status, 11, okRes.stderr);
+  assert.match(okRes.stderr, /QUOTA_EXHAUSTED/);
 });

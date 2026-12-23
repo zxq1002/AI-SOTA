@@ -392,9 +392,12 @@ PY
     echo "AUTH_EXPIRED：${AGENT} 订阅登录态已失效，请在工作站重新登录后重试" >&2
     exit 10
   fi
-  if printf '%s' "$combined" | grep -Eiq 'quota|rate[ _-]?limit|usage limit|limit reached|insufficient (quota|credits)|exceeded[^\n]*(limit|quota)|too many requests|429|resets? at|resource[_ ]exhausted'; then
-    echo "QUOTA_EXHAUSTED：${AGENT} 订阅窗口限流或额度耗尽，请等待恢复后重试" >&2
-    exit 11
+  # 显式权限拒绝优先于额度关键词，避免将 403/permission denied 误判为可自动重试的 QUOTA_EXHAUSTED。
+  if ! printf '%s' "$combined" | grep -Eiq '(^|[^[:alnum:]_])403([^[:alnum:]_]|$)|forbidden|permission denied|access denied|insufficient permissions|not authorized|account suspended|organization restricted|policy violation'; then
+    if printf '%s' "$combined" | grep -Eiq 'quota[ _-]?(exceeded|exhausted|depleted|reached|limit|full)|insufficient[ _-]+(quota|credits?)|(exceeded|exhausted|out of|hit|reached)([[:space:]]+[[:alnum:]_'"'"'-]+){0,3}[[:space:]]+(quota|credits?|usage[ _-]?limit|rate[ _-]?limit|limit)|rate[ _-]?limit|usage[ _-]?limit|limit[ _-]?reached|too many requests|(^|[^[:alnum:]_])429([^[:alnum:]_]|$)|resource[_ ]exhausted'; then
+      echo "QUOTA_EXHAUSTED：${AGENT} 订阅窗口限流或额度耗尽，请等待恢复后重试" >&2
+      exit 11
+    fi
   fi
   echo "${AGENT}（${BIN}）执行失败（退出码 ${code}），日志：${LOG}" >&2
   tail -n 40 "$LOG" >&2 || true
