@@ -483,6 +483,30 @@ test('get_report：单独 CR 与混合换行正文统一行坐标并隐藏历史
   assert.ok(!sec.value.content.includes('隐藏内容'));
 });
 
+test('get_report：单独 CR 的 front matter 不激活 history: keep，目录、全文与按节读取均隐藏历史', async (t) => {
+  const f = await fixture(t);
+  const content = '---\rhistory: keep\r---\r\r## 正文\r\r可见内容\r\r## 更新历史\r\r隐藏内容';
+  const created = f.createReport({ slug: 'cr-front', title: 'CR Front 报告', content });
+  const version = f.store.getVersionById(created.current_version_id);
+  assert.deepEqual(JSON.parse(version.toc).map((entry) => entry.text), ['正文']);
+  const outline = await f.call('get_report_outline', { slug: 'cr-front' });
+  assert.equal(outline.isError, false);
+  assert.deepEqual(outline.value.toc.map((entry) => entry.text), ['正文']);
+  assert.match(outline.value.title, /CR Front/);
+  const full = await f.call('get_report', { slug: 'cr-front', expected_version: 1 });
+  assert.equal(full.isError, false);
+  assert.ok(full.value.content.includes('可见内容'));
+  assert.ok(!full.value.content.includes('隐藏内容'));
+  const sec = await f.call('get_report', { slug: 'cr-front', section: outline.value.toc[0].id, expected_version: 1 });
+  assert.equal(sec.isError, false);
+  assert.equal(sec.value.section.id, outline.value.toc[0].id);
+  assert.ok(sec.value.content.includes('可见内容'));
+  assert.ok(!sec.value.content.includes('隐藏内容'));
+  const hidden = await f.call('get_report', { slug: 'cr-front', section: '更新历史' });
+  assert.equal(hidden.isError, true);
+  assert.equal(hidden.value.error.code, 'section_not_found');
+});
+
 test('get_report：Base64 内联图占位替换、跨章节引用、紧急禁图整篇拒绝', async (t) => {
   const f = await fixture(t);
   const content = `# 图文

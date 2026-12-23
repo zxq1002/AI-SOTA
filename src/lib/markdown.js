@@ -464,9 +464,12 @@ function buildSectionCandidate(tokens, { title, front, hideHistory, history, mod
 export function extractMarkdownSection(source, {
   title = '', hideHistory = true, history = {}, section, expectedToc, imagePlaceholders = false,
 } = {}) {
-  // 与解析器统一行坐标：CRLF 与单独 CR 都在解析与分行前规范化为 LF。
-  const original = String(source || '').replace(/\r\n?/g, '\n');
-  const { data: front, content: body } = parseFrontMatterSafe(original);
+  // 与 renderMarkdown 一致先按原始换行解析 front matter（其分隔行只认 LF/CRLF，
+  // 单独 CR 的 front matter 不被识别，避免提前规范化而激活前台未生效的 history: keep）；
+  // 再仅对提取出的正文统一换行，供词元解析、图片替换与按行切片共用同一行坐标。
+  const raw = String(source || '');
+  const { data: front, content: rawBody } = parseFrontMatterSafe(raw);
+  const body = rawBody.replace(/\r\n?/g, '\n');
   const expected = normalizeTocExpectation(expectedToc);
   let chosen = null;
   for (const mode of expected ? ['title', 'first-h1', 'none'] : ['title']) {

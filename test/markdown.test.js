@@ -630,6 +630,33 @@ test('extractMarkdownSection：CRLF、单独 CR 与混合换行统一行坐标�
   assert.ok(!mixedSec.content.includes('正文乙'));
 });
 
+test('extractMarkdownSection：单独 CR 的 front matter 与 renderMarkdown 一致不激活 history: keep，隐藏历史不可读出', () => {
+  const doc = '---\rhistory: keep\r---\r\r## 正文\r\r可见内容\r\r## 更新历史\r\r隐藏内容';
+  const rendered = renderMarkdown(doc, { title: '', hideHistory: true });
+  assert.deepEqual(rendered.toc.map((entry) => entry.text), ['正文']);
+  assert.deepEqual(rendered.hiddenSections, ['更新历史']);
+  assert.ok(!rendered.html.includes('隐藏内容'));
+  // 持久化目录模式与无目录模式均不激活前台未识别的 keep 规则
+  for (const opts of [{ expectedToc: rendered.toc }, {}]) {
+    const full = extractMarkdownSection(doc, { title: '', hideHistory: true, ...opts });
+    assert.deepEqual(full.toc, rendered.toc);
+    assert.ok(full.content.includes('可见内容'));
+    assert.ok(!full.content.includes('隐藏内容'));
+  }
+  const sec = extractMarkdownSection(doc, {
+    title: '', hideHistory: true, expectedToc: rendered.toc, section: '正文',
+  });
+  assert.equal(sec.section.id, '正文');
+  assert.ok(sec.content.includes('可见内容'));
+  assert.ok(!sec.content.includes('隐藏内容'));
+  assert.throws(
+    () => extractMarkdownSection(doc, {
+      title: '', hideHistory: true, expectedToc: rendered.toc, section: '更新历史',
+    }),
+    (error) => error.code === 'section_not_found',
+  );
+});
+
 test('extractMarkdownSection：imagePlaceholders 按整篇容器上下文替换列表章节图片并保留代码示例', () => {
   const doc = [
     '# 列表文档',
