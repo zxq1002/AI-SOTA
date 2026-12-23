@@ -1,6 +1,6 @@
 # 三工具自动化研发工作流
 
-> 版本 v1.80.0 · 更新日期 2026-12-23 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.81.0 · 更新日期 2026-12-23 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 > 文档修订日期：2026-12-23；上行为项目版本日期。
 
 面向个人维护场景，把 GitHub Issue 与 PR 串成「需求 → 方案 → 开发 → 验收 → 上线」五环节：每个阶段由 `{codex, antigravity, opencode}` 中的 **1 个工具产出**、**另外 2 个工具独立审核**同一 `head_sha`，双审通过后默认由维护者合并。符合条件的设计与白名单内的代码 PR 可按 Issue 授权自动合并。设计与取舍见 [三工具自动化研发工作流设计方案](tri-agent-dev-workflow-proposal.md)。
@@ -151,7 +151,7 @@ Actions 在 `build`、`review`、`revise` 的模型调用返回后分别打印�
 - 使用安装器时，通过安装参数或 `sudo ai-sota-runner models` 管理三家默认模型，预检与 Actions 共用同一份配置。见[配置与调整默认模型](tri-agent-runner-install.md#3-配置与调整默认模型)；
 - 手工配置的 Runner 可用 `TRI_AGENT_CODEX_MODEL`、`TRI_AGENT_AGY_MODEL`、`TRI_AGENT_OPENCODE_MODEL` 指定模型。OpenCode 只接收 `opencode-go/` 前缀，可附加档位（如 `opencode-go/deepseek-v4.1-flash#high`），未指定时调用脚本默认使用 `opencode-go/kimi-k3`。调用脚本也支持用 `TRI_AGENT_AGY_EFFORT` 单独设置 Antigravity 思考强度；
 - 模型任务串行：`ai-sota-agent` Runner 一次只执行一个模型 Job；workflow 内按 `github.run_id` 分组，Reviewer 在单个 Job 内顺序运行，避免全局并发组替换待运行任务。
-- Builder 自测优先覆盖核心验收契约的真实入口、失败分支与副作用，通常选 1～5 个不同测试文件，按实际影响增补。修订聚焦阻塞项，修改后复测受影响项。同一快照已通过的同项不重复。串行等待终态，`BUSY` 表示本次未执行，`RUNNING` 续等原任务。
+- Builder 自测优先覆盖核心验收契约的真实入口、失败分支与副作用，通常选 1～5 个不同测试文件（支持 `test/*.test.js` 与本仓 `discuss/test_*.py`，后者走 `python3 -B -s -m unittest`），按实际影响增补。`discuss/test_discussion_compat.py` 在离线沙箱仅执行本仓 fixture 用例，真实跨仓兼容校验（`DISCUSSION_GROUP_DIR`）保留正式 `ci.yml` 执行且工具说明与回执显式提示跳过。修订聚焦阻塞项，修改后复测受影响项。同一快照已通过的同项不重复。必须串行调用等待终态并避免单轮并行发起多个 `js-check`/`py-check`；会话桥接层（`builder-test-session.py`）仅对 `js-check`/`py-check` 提供 ≤15 秒有界 FIFO 串行排队（超时或取消中止返回 `BUSY`），宿主机保持 `LOCK_NB` 单活锁且 `test-file`/`test-all` 并发仍立即返回 `BUSY`。`BUSY` 表示本次未执行，`RUNNING` 续等原任务。
 - 通用的 `npm test` 通过要求由正式 CI 验收。仅在影响全局行为或明确要求本地全量时，核心定向测试通过后停止外围逐文件扫测，最终快照按需运行一次 `test-all`。这些是选择测试的建议，不新增门禁或调用上限。工具描述由 Runner 上安装的 `mcp.py` 提供，按[安装手册](tri-agent-runner-install.md)同步后生效。
 - 代码阶段受控本地自测按席位开放：OpenCode、Codex 与 Antigravity 在宿主 `ai-sota-test` 入口就绪时通过 `scripts/ci/builder-test-session.py` 建立唯一的整数握手桥接。OpenCode 保持原权限 deny 与 `shell` 关闭并合入唯一 `ai-sota-test` MCP；Codex 在 `exec` 参数中追加 `--ignore-user-config` 与仅含 `ai-sota-test` 的 `-c mcp_servers.ai-sota-test.*` 覆盖，保留原 `workspace-write` 沙箱与输出参数。Antigravity 按方案 §4.6 增补使用 `agy acp --stdio --sandbox --include-default-customizations=false` 会话模式，以独立隔离临时 HOME（仅软链接订阅令牌文件并隔离配置目录，不加载全局/工作区配置与插件；或沿用专用密钥环 D-Bus）并与独立桥接目录分置创建会话，通过 `session/new` 的 `mcpServers` 仅注入 `ai-sota-test` 并请求 eager 加载，用 `session/set_config_option` / `session/set_model` 应用 `accept-edits`、模型与思考档位（消费返回的 `configOptions` 并处理 `config_option_update`），`session/request_permission` 每次仅申请单次授权（`allow_once`，缺失则取消），先拒绝 shell 与命令字段；edit 仅从 `Path`/`TargetFile` 等明确路径键取路径（`Target`/`Edits[].Target` 是源码文本），仅放行工作区内非受保护/控制面/敏感路径（与 `FORBIDDEN_CODE_PATHS` 对齐，拒绝 `.github`/`.githooks`/`.gemini`/`.git`/`.agents*`、任意层级 `.env`/`.env.*`、`.sensitive-words`、`site.local.json`、`mcp_config.json`、`hooks.json`、`.tri-agent*`、`scripts/ci`、`deploy/deploy.env*`（`deploy/deploy.env.example` 例外）、`deploy/site.local.json*`、`node_modules`、`public/vendor`、`dist`/`data`/`backups`/`reports` 与工作区根自身，移删拒绝 `scripts`/`deploy`/`public` 等受保护目录）编辑并精确匹配结构化身份或已核实完整工具名的 `ai-sota-test/builder_test`、拒绝近似名称/未知 MCP/伪造 `rawInput`；最终答复优先取最后一次工具调用后的 `agent_message_chunk` 段（末段为空时前段以空行分隔回退），工具输出与中间话术不混入，失败日志对临时 HOME 与桥接路径脱敏。入口未就绪或握手被拒时三家均回退原路径（Antigravity 为原 `agy --print`/stream-json 路径）与正式 CI，不放宽沙箱，也不以通用 shell 或其他全局配置回退。
 - 宿主依赖安装首期保持 `build`、`revise` 与 `ci-fix` 的 `npm ci --ignore-scripts`，测试容器内不重复安装依赖。宿主对照按方案 §4.7 在独立干净工作副本固定提交、CLI、任务与 npm 缓存初态，做有无该步骤的配对并交换顺序，三家各覆盖 `build` 与 `revise`，记录安装、首个工具可用、容器冷拉与热跑耗时，并实际核对依赖 API 签名/源码读取、提示词渲染、测试回执、HEAD 断言与补丁内容；只有可重复收益且能事先判定任务需要类型/源码时才由维护者按受审流程决定按需安装，证据不足保持现状。
@@ -357,7 +357,7 @@ CI 按信任边界拆分为 `detect`（只读判定）→ `test`（无 Token/无
 
 - **顶层字段白名单**（`scripts/ci/tri-agent-lib.mjs` 的 `EVENT_FIELDS`）：`schema`、`ts_utc`、`event`、`issue`、`pr`、`head_sha`、`phase`（`design`/`code`/`deploy`）、`stage`（`build`/`revise`/`review`/`archive`/`ci_wait`/`ci_fix`/`auto_merge`/`precheck`/`deploy`/`close`）、`actor_type`（`bot`/`human`）、`builder`、`reviewer`、`trigger_type`、`run_id`、`run_attempt`、`ci_run_id`、`duration_ms`、`outcome`、`detail`。
 - **严禁内容**：`detail` 严格受 `DETAIL_WHITELIST` 限制，拒绝并剥离 `source`、`code`、`diff`、`patch`、`prompt`、`body`、`token`、`secret`、`stdout`、`stderr` 等字段；短字符串通过零依赖 `sanitizeEventString` 复用与 13 类内置敏感信息规则一致的掩码脱敏。
-- **Builder 自测统计**：`scripts/ci/builder-test-session.py` 按 `op`（`js-check`/`py-check`/`test-file`/`test-all`/`other`）统计调用次数、`PASS`/`TEST_FAILED`/`BUSY`/其他计数、累计耗时，并预留 `queue_wait_ms` 字段（兼容后续并行锁排队）；通过 `stats_status` 明确区分有调用（`ok`）、零调用（`no_calls`）、回退原路径（`fallback_plain`）与采集失败（`collection_failed`），经 `--builder-test-stats-out` 旁路落盘供 `tri-agent-dev.yml` 生成 `builder_selftest_summary` 事件。
+- **Builder 自测统计**：`scripts/ci/builder-test-session.py` 按 `op`（`js-check`/`py-check`/`test-file`/`test-all`/`other`）统计调用次数、`PASS`/`TEST_FAILED`/`BUSY`/其他计数、累计耗时，并记录会话级轻量快检有界排队（`js-check`/`py-check`，≤15 秒上限）产生的 `queue_wait_ms`；通过 `stats_status` 明确区分有调用（`ok`）、零调用（`no_calls`）、回退原路径（`fallback_plain`）与采集失败（`collection_failed`），经 `--builder-test-stats-out` 旁路落盘供 `tri-agent-dev.yml` 生成 `builder_selftest_summary` 事件。
 
 ### 产物上传与定期归档
 

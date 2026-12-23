@@ -731,17 +731,22 @@ test('tri-agent-dev.yml 与 dev.md：条件工具提示词渲染及受控接入�
   assert.match(enabledText, /先对相关改动运行检查/);
   assert.match(enabledText, /核心验收契约.*真实入口.*副作用/);
   assert.match(enabledText, /优先.*test-file.*1～5.*非上限/);
+  assert.match(enabledText, /discuss\/` 直属 `test_\*\.py`/);
+  assert.match(enabledText, /DISCUSSION_GROUP_DIR/);
   assert.match(enabledText, /评审修订.*阻塞项.*直接影响/);
   assert.match(enabledText, /npm test.*正式 CI.*全局.*本地.*test-all/);
   assert.match(enabledText, /停止.*外围.*扫测/);
   assert.match(enabledText, /同一快照.*已通过.*不重复/);
   assert.match(enabledText, /时序.*一次诊断性复跑/);
   assert.match(enabledText, /同一快照.*超时.*禁止.*重跑/);
-  assert.match(enabledText, /串行.*BUSY.*未执行.*RUNNING.*续等/);
+  assert.match(enabledText, /串行.*避免在单轮中并行发起多个 `js-check`\/`py-check`.*BUSY.*未执行.*RUNNING.*续等/);
   assert.match(enabledText, /最终总结逐项列出执行项、当前快照、结果及仍待正式 CI 核验项/);
   assert.match(enabledText, /未实际挂载 `builder_test`（例如宿主准入未放行而降级），严禁改在宿主直接运行仓库命令，沿用 CI 路径并在最终总结如实注明/);
   assert.doesNotMatch(disabledText, /同一快照|test-all/);
   assert.match(enabledText, /严禁.*直接运行/);
+
+  const devPromptRaw = readFileSync(tpl, 'utf8');
+  assert.match(devPromptRaw, /避免在单轮中并行发起多个 `js-check`\/`py-check`/);
 });
 
 test('GitHubApi.getBranchHead 分段编码斜杠并恢复推送后未建 PR 的分支起点', async (t) => {

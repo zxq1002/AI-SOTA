@@ -102,6 +102,7 @@ HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 SAFE_OP_SET = frozenset({"js-check", "py-check", "test-file", "test-all"})
 TEST_FILE_RE = re.compile(r"^test/([^/]+\.test\.js)$")
+TEST_PY_FILE_RE = re.compile(r"^discuss/(test_[A-Za-z0-9_]+\.py)$")
 SHELL_BAD_RE = re.compile(r"""[*?\[\]{}|;&$><`'"]""")
 STEP_BUILD_RE = re.compile(r"^运行 Builder（([a-z0-9_-]+)，code）$")
 STEP_REVISE_RE = re.compile(r"^运行 Builder 原地修订（([a-z0-9_-]+)，code）$")
@@ -1229,9 +1230,10 @@ def validate_run_op(op: str, path: Any, snapshot_dir: Path | None = None) -> str
     if op == "py-check" and not path.endswith(".py"):
         raise WrapperError("INVALID_REQUEST", f"py-check 仅允许 .py: {path!r}")
     if op == "test-file":
-        m = TEST_FILE_RE.fullmatch(path)
-        if not m or m.group(1).startswith("."):
-            raise WrapperError("INVALID_REQUEST", f"test-file 仅允许 test/ 直属非隐藏 *.test.js: {path!r}")
+        m_js = TEST_FILE_RE.fullmatch(path)
+        m_py = TEST_PY_FILE_RE.fullmatch(path)
+        if not ((m_js and not m_js.group(1).startswith(".")) or m_py):
+            raise WrapperError("INVALID_REQUEST", f"test-file 仅允许 test/ 直属非隐藏 *.test.js 或 discuss/ 直属 test_*.py: {path!r}")
 
     if snapshot_dir is not None:
         cur = snapshot_dir

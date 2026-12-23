@@ -69,7 +69,10 @@ DEFAULT_PYTHON_BIN = sys.executable
 ALLOWED_OPS = frozenset({"js-check", "py-check", "test-file", "test-all"})
 INTERNAL_TIMEOUTS = {"js-check": 30, "py-check": 30, "test-file": 180, "test-all": 1200}
 SHELL_BAD_RE = re.compile(r"""[*?\[\]{}|;&$><`'"]""")
-TEST_FILE_RE = re.compile(r"^test/([^/]+\.test\.js)$")
+TEST_JS_FILE_RE = re.compile(r"^test/([^/]+\.test\.js)$")
+TEST_PY_FILE_RE = re.compile(r"^discuss/(test_[A-Za-z0-9_]+\.py)$")
+TEST_FILE_RE = TEST_JS_FILE_RE
+CROSS_REPO_COMPAT_PATH = "discuss/test_discussion_compat.py"
 
 
 class ContainerRunError(ValueError):
@@ -105,9 +108,10 @@ def validate_rel_path(op: str, rel_path: str | None) -> str | None:
         if not rel_path.endswith(".py"):
             raise ContainerRunError(f"py-check 仅允许 .py 文件: {rel_path!r}")
     elif op == "test-file":
-        m = TEST_FILE_RE.fullmatch(rel_path)
-        if not m or m.group(1).startswith("."):
-            raise ContainerRunError(f"test-file 仅允许 test/ 直属非隐藏 .test.js 文件: {rel_path!r}")
+        m_js = TEST_JS_FILE_RE.fullmatch(rel_path)
+        m_py = TEST_PY_FILE_RE.fullmatch(rel_path)
+        if not ((m_js and not m_js.group(1).startswith(".")) or m_py):
+            raise ContainerRunError(f"test-file 仅允许 test/ 直属非隐藏 .test.js 或 discuss/ 直属 test_*.py 文件: {rel_path!r}")
 
     return rel_path
 
@@ -322,9 +326,18 @@ def run_operation(
         _ensure_safe_target(snapshot_dir, validated)
         _copy_snapshot_tree(snapshot_dir, work_dir)
         init_git_fixture(work_dir, clean_env)
-        if attach_dependencies:
-            attach_deps(work_dir, deps_dir)
-        argv = [node_bin, "--test", validated]
+        if TEST_PY_FILE_RE.fullmatch(validated):
+            if validated == CROSS_REPO_COMPAT_PATH:
+                print(
+                    "[builder-test] note: 真实跨仓兼容校验（DISCUSSION_GROUP_DIR）已跳过，本次仅执行本仓 fixture 用例，以正式 CI 为准",
+                    file=sys.stderr,
+                )
+            # 不传 -I：isolated 模式会移除 cwd 导致无法 import discuss 包；改用 -B -s 配合净化环境隔离 user-site 且不写字节码。
+            argv = [python_bin, "-B", "-s", "-m", "unittest", validated]
+        else:
+            if attach_dependencies:
+                attach_deps(work_dir, deps_dir)
+            argv = [node_bin, "--test", validated]
     else:  # test-all
         test_files = _enumerate_test_files(snapshot_dir)
         _copy_snapshot_tree(snapshot_dir, work_dir)
