@@ -3,7 +3,7 @@
 // 同一解析链路，统一完成参数校验、白名单 DTO、版本一致性、紧急禁图、章节截取与字符续读。
 import { normCategory } from './store.js';
 import { extractMarkdownSection } from '../lib/markdown.js';
-import { inspectMarkdownInlineImages, replaceInlineImagesWithPlaceholder } from '../lib/inline-images.js';
+import { inspectMarkdownInlineImages } from '../lib/inline-images.js';
 
 const MAX_QUERY_LENGTH = 80;
 const MAX_SLUG_LENGTH = 200;
@@ -149,14 +149,6 @@ function parseToc(raw) {
     .map((entry) => ({ level: entry.level, id: entry.id, text: entry.text }));
 }
 
-function collectExtraDataRefs(markdown) {
-  const refs = new Map();
-  for (const def of inspectMarkdownInlineImages(markdown).references || []) {
-    if (def?.label && def?.href) refs.set(String(def.label), String(def.href));
-  }
-  return refs;
-}
-
 export function searchReports(deps, args = {}) {
   const fail = failer(deps);
   const { store } = deps;
@@ -277,9 +269,12 @@ export function getReport(deps, args = {}) {
   }
 
   const history = store.historyOptions(row);
+  const expectedToc = parseToc(version.toc);
   let extracted;
   try {
-    extracted = extractMarkdownSection(version.content, { title: row.title, hideHistory: true, history, section });
+    extracted = extractMarkdownSection(version.content, {
+      title: row.title, hideHistory: true, history, section, expectedToc, imagePlaceholders: true,
+    });
   } catch (error) {
     if (error?.code === 'ambiguous_section') {
       fail(400, 'ambiguous_section', error.message || 'Section title is ambiguous', -32000, { candidates: error.candidates || [] });
@@ -288,13 +283,7 @@ export function getReport(deps, args = {}) {
     throw error;
   }
 
-  let extraDataRefs;
-  if (section !== undefined) {
-    const whole = extractMarkdownSection(version.content, { title: row.title, hideHistory: true, history });
-    extraDataRefs = collectExtraDataRefs(whole.content);
-  }
-  const replaced = replaceInlineImagesWithPlaceholder(extracted.content, { extraDataRefs });
-  const content = typeof replaced === 'string' ? replaced : replaced.content;
+  const content = extracted.content;
   const codePoints = Array.from(content);
   const totalChars = codePoints.length;
   let slice = '';

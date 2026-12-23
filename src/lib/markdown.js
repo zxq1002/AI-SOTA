@@ -9,7 +9,7 @@ import { parseFrontMatterSafe } from './front-matter.js';
 import { esc } from './html.js';
 import { plainText, countWords, normTitle } from './meta.js';
 import { applyHistory, removeLines, frontMatterKeepsHistory, dropTitleHeading } from './doc-history.js';
-import { parseDataImageUri, normalizeImageSrc, isDataImageSrc, INLINE_IMAGE_DEFAULTS } from './inline-images.js';
+import { parseDataImageUri, normalizeImageSrc, isDataImageSrc, INLINE_IMAGE_DEFAULTS, replaceInlineImagesWithPlaceholder } from './inline-images.js';
 
 // 渲染逻辑变更时递增，服务启动时会自动重渲染旧版本
 // 9：en/zh 成对围栏渲染为中英对照双栏（bi-pair）
@@ -400,35 +400,81 @@ export class MarkdownSectionError extends Error {
   }
 }
 
-/**
- * 从报告正文提取可见全文或指定章节，复用 renderMarkdown 同一解析实例、首标题剥离、
- * 历史隐藏与目录筛选规则；命中章节标题与 versions.toc 保持 1:1 对齐。
- * @param {string} source 报告 Markdown（可含 front matter）
- * @param {object} [opts] { title, hideHistory, history, section }
- * @returns {{ content: string, section: { id: string, title: string, level: number } | null, toc: Array<{level:number,id:string,text:string}> }}
- */
-export function extractMarkdownSection(source, { title = '', hideHistory = true, history = {}, section } = {}) {
-  const original = String(source || '');
-  const { data: front, content: body } = parseFrontMatterSafe(original);
-  const tokens = md.parse(body, {});
-  // dropTitleHeading 会移除首个与报告标题重复的 h1；同步记录其源码行，全文/章节读取均不返回该重复标题行。
+function firstBlockIndex(tokens) {
+  return tokens.findIndex((t) => t.block && (t.nesting === 1 || ['fence', 'hr', 'html_block', 'code_block'].includes(t.type)));
+}
+
+function normalizeTocExpectation(value) {
+  if (!Array.isArray(value)) return null;
+  const out = [];
+  for (const entry of value) {
+    if (!entry || typeof entry !== 'object' || !Number.isInteger(entry.level)
+      || typeof entry.id !== 'string' || typeof entry.text !== 'string') return null;
+    out.push({ level: entry.level, id: entry.id, text: entry.text });
+  }
+  return out;
+}
+
+function tocMatches(entries, expected) {
+  if (entries.length !== expected.length) return false;
+  return entries.every((entry, i) => entry.level === expected[i].level
+    && entry.id === expected[i].id && entry.text === expected[i].text);
+}
+
+function buildSectionCandidate(tokens, { title, front, hideHistory, history, mode }) {
   let droppedTitleLines = null;
-  if (title) {
-    const first = tokens.findIndex((t) => t.block && (t.nesting === 1 || ['fence', 'hr', 'html_block', 'code_block'].includes(t.type)));
+  if (mode === 'title') {
+    // 沿用 dropTitleHeading 判定，并记录被剥离首标题的源码行，全文与章节读取均不返回该行。
+    if (title) {
+      const first = firstBlockIndex(tokens);
+      const candidate = first >= 0 ? tokens[first] : null;
+      const inline = first >= 0 ? tokens[first + 1] : null;
+      if (candidate?.type === 'heading_open' && candidate.tag === 'h1' && inline
+        && normTitle(inline.content).startsWith(normTitle(title)) && candidate.map) {
+        droppedTitleLines = [candidate.map[0], candidate.map[1]];
+      }
+    }
+    if (!dropTitleHeading(tokens, title, normTitle)) droppedTitleLines = null;
+  } else if (mode === 'first-h1') {
+    // 标题被后台改名后，按发布时既有的首标题剥离结果校准（仅当首个块就是 h1 时剥离）。
+    const first = firstBlockIndex(tokens);
     const candidate = first >= 0 ? tokens[first] : null;
-    const inline = first >= 0 ? tokens[first + 1] : null;
-    if (candidate?.type === 'heading_open' && candidate.tag === 'h1' && inline
-      && normTitle(inline.content).startsWith(normTitle(title)) && candidate.map) {
-      droppedTitleLines = [candidate.map[0], candidate.map[1]];
+    if (candidate?.type === 'heading_open' && candidate.tag === 'h1' && tokens[first + 1]) {
+      if (candidate.map) droppedTitleLines = [candidate.map[0], candidate.map[1]];
+      tokens.splice(first, 3);
     }
   }
-  if (!dropTitleHeading(tokens, title, normTitle)) droppedTitleLines = null;
   const removedLines = [];
   if (hideHistory) {
     const rules = { ...(history || {}) };
     if (frontMatterKeepsHistory(front)) rules.mode = 'keep';
     removedLines.push(...(applyHistory(tokens, rules).removedLines || []));
   }
+  return { tokens, droppedTitleLines, removedLines, entries: collectTocEntries(tokens) };
+}
+
+/**
+ * 从报告正文提取可见全文或指定章节，复用 renderMarkdown 同一解析实例、首标题剥离、
+ * 历史隐藏与目录筛选规则；传入 expectedToc（如持久化的 versions.toc）时据此校准首标题处理
+ * 与章节索引，保证后台改名后目录锚点仍可逐项回读。命中章节标题与 versions.toc 保持 1:1 对齐。
+ * @param {string} source 报告 Markdown（可含 front matter）
+ * @param {object} [opts] { title, hideHistory, history, section, expectedToc, imagePlaceholders }
+ * @returns {{ content: string, section: { id: string, title: string, level: number } | null, toc: Array<{level:number,id:string,text:string}> }}
+ */
+export function extractMarkdownSection(source, {
+  title = '', hideHistory = true, history = {}, section, expectedToc, imagePlaceholders = false,
+} = {}) {
+  // 与解析器统一行坐标：CRLF 与单独 CR 都在解析与分行前规范化为 LF。
+  const original = String(source || '').replace(/\r\n?/g, '\n');
+  const { data: front, content: body } = parseFrontMatterSafe(original);
+  const expected = normalizeTocExpectation(expectedToc);
+  let chosen = null;
+  for (const mode of expected ? ['title', 'first-h1', 'none'] : ['title']) {
+    const candidate = buildSectionCandidate(md.parse(body, {}), { title, front, hideHistory, history, mode });
+    if (!chosen) chosen = candidate;
+    if (!expected || tocMatches(candidate.entries, expected)) { chosen = candidate; break; }
+  }
+  const { tokens, droppedTitleLines, removedLines, entries } = chosen;
   const removed = new Set();
   for (const [a, b] of removedLines) {
     if (!Number.isFinite(a) || !Number.isFinite(b)) continue;
@@ -436,8 +482,14 @@ export function extractMarkdownSection(source, { title = '', hideHistory = true,
   }
   if (droppedTitleLines) for (let n = droppedTitleLines[0]; n < droppedTitleLines[1]; n++) removed.add(n);
 
-  const entries = collectTocEntries(tokens);
   const lines = body.split('\n');
+  let outputLines = lines;
+  if (imagePlaceholders) {
+    // 基于整篇可见 Markdown 的解析位置替换内联图，避免章节切片丢失列表/引用等容器上下文。
+    const replaced = replaceInlineImagesWithPlaceholder(body, { bodyOnly: true });
+    const replacedLines = replaced.split('\n');
+    if (replacedLines.length === lines.length) outputLines = replacedLines;
+  }
   let matched = null;
   if (section !== undefined && section !== null) {
     const query = String(section).trim();
@@ -489,8 +541,8 @@ export function extractMarkdownSection(source, { title = '', hideHistory = true,
   }
 
   const kept = [];
-  for (let n = startLine; n < endLine && n < lines.length; n++) {
-    if (!removed.has(n)) kept.push(lines[n]);
+  for (let n = startLine; n < endLine && n < outputLines.length; n++) {
+    if (!removed.has(n)) kept.push(outputLines[n]);
   }
   return {
     content: kept.join('\n'),

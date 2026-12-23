@@ -440,6 +440,49 @@ test('get_report：章节锚点/唯一标题/歧义/嵌套容器/子标题/代�
   }
 });
 
+test('get_report：后台改名后按持久化目录校准章节索引，目录逐项可回读', async (t) => {
+  const f = await fixture(t);
+  f.createReport({ slug: 'renamed', title: 'A', content: '# A\n\n# B\n\n## C\n\nC 正文。\n\n### D\n\nD 正文。\n' });
+  const row = f.store.getReportBySlug('renamed');
+  const versionBefore = f.store.getVersionById(row.current_version_id);
+  const storedToc = JSON.parse(versionBefore.toc);
+  assert.deepEqual(storedToc.map((entry) => entry.text), ['C', 'D']);
+  f.store.updateReport(row.id, { title: 'X' }, 'admin');
+  const after = f.store.getReportBySlug('renamed');
+  assert.equal(after.title, 'X');
+  assert.equal(f.store.getVersionById(after.current_version_id).toc, versionBefore.toc, '后台改名不改写版本 toc');
+  const outline = await f.call('get_report_outline', { slug: 'renamed' }, { token: f.readerTokens.access_token });
+  assert.equal(outline.isError, false);
+  assert.deepEqual(outline.value.toc, storedToc);
+  for (const entry of outline.value.toc) {
+    const sec = await f.call('get_report', {
+      slug: 'renamed', section: entry.id, expected_version: outline.value.current_version.seq,
+    }, { token: f.readerTokens.access_token });
+    assert.equal(sec.isError, false, entry.id);
+    assert.equal(sec.value.section.id, entry.id);
+    assert.ok(sec.value.content.includes(entry.text));
+  }
+  const byTitle = await f.call('get_report', { slug: 'renamed', section: 'D', expected_version: 1 });
+  assert.equal(byTitle.isError, false);
+  assert.ok(byTitle.value.content.includes('D 正文'));
+  const full = await f.call('get_report', { slug: 'renamed' });
+  assert.ok(!full.value.content.includes('# A'));
+  assert.ok(full.value.content.includes('# B'));
+});
+
+test('get_report：单独 CR 与混合换行正文统一行坐标并隐藏历史', async (t) => {
+  const f = await fixture(t);
+  f.createReport({ slug: 'cr', title: 'CR 报告', content: '# CR 报告\r\r## 正文\r\r可见内容\r\r## 更新历史\r\r隐藏内容' });
+  const full = await f.call('get_report', { slug: 'cr' });
+  assert.equal(full.isError, false);
+  assert.ok(full.value.content.includes('可见内容'));
+  assert.ok(!full.value.content.includes('隐藏内容'));
+  const sec = await f.call('get_report', { slug: 'cr', section: '正文' });
+  assert.equal(sec.isError, false);
+  assert.ok(sec.value.content.includes('可见内容'));
+  assert.ok(!sec.value.content.includes('隐藏内容'));
+});
+
 test('get_report：Base64 内联图占位替换、跨章节引用、紧急禁图整篇拒绝', async (t) => {
   const f = await fixture(t);
   const content = `# 图文
@@ -491,6 +534,39 @@ test('get_report：Base64 内联图占位替换、跨章节引用、紧急禁图
   const ok = await f.call('get_report', { slug: 'plain', section: '节' });
   assert.equal(ok.isError, false);
   assert.ok(ok.value.content.includes('纯文字'));
+});
+
+test('get_report：深缩进列表章节图片按整篇上下文占位替换，代码示例保留', async (t) => {
+  const f = await fixture(t);
+  const listContent = [
+    '# 列表图文',
+    '',
+    '100. 引言',
+    '',
+    '     ## 图片节',
+    '',
+    `     ![示意图](${PNG})`,
+    '',
+    '     ![引用图][ref]',
+    '',
+    '     ```md',
+    `     ![代码示例](${PNG})`,
+    '     ```',
+    '',
+    `[ref]: ${PNG}`,
+  ].join('\n');
+  f.createReport({ slug: 'list-images', title: '列表图文', content: listContent });
+  const outline = await f.call('get_report_outline', { slug: 'list-images' }, { token: f.readerTokens.access_token });
+  const entry = outline.value.toc.find((item) => item.text === '图片节');
+  assert.ok(entry, JSON.stringify(outline.value.toc));
+  const sec = await f.call('get_report', { slug: 'list-images', section: entry.id }, { token: f.readerTokens.access_token });
+  assert.equal(sec.isError, false);
+  assert.equal(sec.value.section.id, entry.id);
+  assert.ok(sec.value.content.includes('[内联图片: 示意图]'));
+  assert.ok(sec.value.content.includes('[内联图片: 引用图]'));
+  assert.ok(sec.value.content.includes(`![代码示例](${PNG})`), '代码示例保留');
+  const outside = sec.value.content.replace(/```[\s\S]*?```/g, '');
+  assert.ok(!outside.includes(';base64,'), '深缩进列表章节不得泄漏 base64');
 });
 
 test('get_report：Unicode 码点分页续读、max_chars 默认与硬上限、offset 边界', async (t) => {
@@ -599,15 +675,50 @@ test('分类限流：search 20、recent 60、read 共享 60、默认控制桶 20
   assert.equal(recovered.isError, false);
 });
 
-test('控制请求与畸形已认证请求受默认桶 20/min 限制；无效凭证限流不变', async (t) => {
+test('控制请求与畸形已认证请求共享默认桶 20/min，窗口重置且只读桶隔离；405 与无效凭证限流不变', async (t) => {
   const f = await fixture(t);
+  f.createReport({ slug: 'rate-default', title: '默认桶报告' });
+  const token = f.readerTokens.access_token;
+  const malformed = () => f.app.inject({
+    method: 'POST', url: PATH,
+    headers: {
+      ...secureHeaders, accept: 'application/json, text/event-stream', 'content-type': 'application/json',
+      authorization: `Bearer ${token}`,
+    },
+    payload: '{"jsonrpc":"2.0","id":1,"method":"tools/list"',
+  });
+  // 20 次已认证提前失败请求：畸形 JSON、协议校验失败、未知工具均在进入具体桶前由 sendError 补扣默认桶
   for (let i = 0; i < 20; i++) {
-    const r = await f.rpc('tools/list', {}, { id: i + 1 });
-    assert.equal(r.statusCode, 200, `list ${i}`);
+    let r;
+    if (i % 3 === 0) {
+      r = await malformed();
+      assert.equal(r.statusCode, 400, `malformed ${i}`);
+    } else if (i % 3 === 1) {
+      r = await f.rpc('tools/list', {}, { token, headers: { 'mcp-protocol-version': '1999-01-01' } });
+      assert.equal(r.statusCode, 400, `protocol ${i}`);
+    } else {
+      r = await f.rpc('tools/call', { name: 'no_such_tool', arguments: {} }, { token });
+      assert.equal(r.statusCode, 400, `unknown tool ${i}`);
+    }
   }
-  const limited = await f.rpc('tools/list', {}, { id: 100 });
+  // 第 21 次同类提前失败被默认桶拒绝并携带 Retry-After
+  const limited = await f.rpc('tools/call', { name: 'no_such_tool', arguments: {} }, { token });
   assert.equal(limited.statusCode, 429);
+  assert.match(limited.json().error.message, /rate exceeded/i);
   assert.ok(limited.headers['retry-after']);
+  // 合法控制请求共享同一默认桶
+  const controlLimited = await f.rpc('tools/list', {}, { token, id: 100 });
+  assert.equal(controlLimited.statusCode, 429);
+  assert.ok(controlLimited.headers['retry-after']);
+  // 只读桶不受默认桶耗尽影响
+  const readOk = await f.call('get_report', { slug: 'rate-default' }, { token });
+  assert.equal(readOk.isError, false);
+  // 窗口恢复：畸形请求与合法控制请求均重新可用
+  f.advance(61000);
+  const recoveredMalformed = await malformed();
+  assert.equal(recoveredMalformed.statusCode, 400);
+  const recoveredList = await f.rpc('tools/list', {}, { token, id: 101 });
+  assert.equal(recoveredList.statusCode, 200);
   // 405 同样走默认桶：另一个连接/令牌验证
   const fresh = await fixture(t);
   for (let i = 0; i < 21; i++) {
@@ -628,4 +739,37 @@ test('控制请求与畸形已认证请求受默认桶 20/min 限制；无效凭
   assert.equal(authLimited.statusCode, 429);
   assert.match(authLimited.json().error.message, /Authentication request rate exceeded/);
   assert.ok(authLimited.headers['retry-after']);
+});
+
+test('同一连接并发上限 2：两个请求在途时第三个返回 429，结束后恢复', async (t) => {
+  const f = await fixture(t);
+  f.createReport({ slug: 'concurrency', title: '并发报告' });
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let held = 0;
+  let markBothHeld;
+  const bothHeld = new Promise((resolve) => { markBothHeld = resolve; });
+  const original = f.oauth.revalidate.bind(f.oauth);
+  f.oauth.revalidate = (identity, requirements) => {
+    if (held < 2) {
+      held += 1;
+      if (held === 2) markBothHeld();
+      return gate.then(() => original(identity, requirements));
+    }
+    return original(identity, requirements);
+  };
+  const first = f.call('get_report_status', { report: 'concurrency' });
+  const second = f.call('get_report_status', { report: 'concurrency' });
+  await bothHeld;
+  const third = await f.rpc('tools/call', { name: 'get_report_status', arguments: { report: 'concurrency' } });
+  assert.equal(third.statusCode, 429);
+  assert.match(third.json().error.message, /two active requests/i);
+  assert.ok(third.headers['retry-after']);
+  release();
+  const [r1, r2] = await Promise.all([first, second]);
+  assert.equal(r1.isError, false);
+  assert.equal(r2.isError, false);
+  const after = await f.call('get_report_status', { report: 'concurrency' });
+  assert.equal(after.isError, false);
+  assert.equal(held, 2);
 });

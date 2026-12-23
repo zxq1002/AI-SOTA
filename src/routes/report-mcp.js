@@ -126,7 +126,7 @@ export function registerReportMcp(app, { oauth, store, config = {}, log = app.lo
     req.reportIdentity = identity;
     req.reportConnectionKey = connectionKey;
   }
-  function checkScope(req, scope) {
+  async function checkScope(req, scope) {
     req.reportScope = scope;
     const granted = req.reportIdentity.scopes || [];
     if (!scope || !granted.includes(scope)) {
@@ -134,7 +134,7 @@ export function registerReportMcp(app, { oauth, store, config = {}, log = app.lo
       error.scope = scope;
       throw error;
     }
-    oauth.revalidate(req.reportIdentity, { transport: 'mcp', scope });
+    await oauth.revalidate(req.reportIdentity, { transport: 'mcp', scope });
   }
   async function work(req, action) {
     const key = req.reportConnectionKey;
@@ -260,7 +260,7 @@ export function registerReportMcp(app, { oauth, store, config = {}, log = app.lo
             const name = params.name;
             if (typeof name !== 'string' || !own(REPORT_MCP_TOOL_SCOPES, name) || !REGISTERED_TOOLS.has(name) || (params.arguments !== undefined && params.arguments !== null && !object(params.arguments)))
               fail(400, 'invalid_params', 'Invalid tool call parameters or unknown tool', -32602);
-            checkScope(req, REPORT_MCP_TOOL_SCOPES[name]);
+            await checkScope(req, REPORT_MCP_TOOL_SCOPES[name]);
             value = callTool(name, params.arguments ?? {}, req.reportIdentity);
           } catch (error) {
             const failure = publicFailure(error);
@@ -346,7 +346,7 @@ export function registerReportMcp(app, { oauth, store, config = {}, log = app.lo
           fail(400, 'invalid_params', 'Invalid tool call parameters or unknown tool', -32602);
         // 在 checkScope 前按具体工具扣费：只读凭证刷越权发布也会消耗默认桶，无法绕过限制。
         chargeQuota(req, TOOL_QUOTA[params.name] || 'default');
-        checkScope(req, REPORT_MCP_TOOL_SCOPES[params.name]);
+        await checkScope(req, REPORT_MCP_TOOL_SCOPES[params.name]);
       } else if (!(body.method === 'server/discover' && version === '2026-07-28')) {
         fail(404, 'method_not_found', 'Method not found', -32601);
       } else {

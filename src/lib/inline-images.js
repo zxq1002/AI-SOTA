@@ -861,13 +861,13 @@ function collectDataLinkEdits(text, dataRefs, blocked) {
             const rawLabel = text.slice(close + 2, labelClose).trim();
             const label = normRef(rawLabel || labelText);
             if (dataRefs.has(label) && !isBlocked(labelClose)) {
-              edits.push({ start: i, end: labelClose + 1, text: labelText });
+              edits.push({ start: i, end: labelClose + 1, text: labelText.replace(/[\r\n]+/g, ' ') });
               i = labelClose + 1;
               continue;
             }
           }
         } else if (text[close + 1] !== '(' && dataRefs.has(normRef(labelText)) && !isBlocked(close)) {
-          edits.push({ start: i, end: close + 1, text: labelText });
+          edits.push({ start: i, end: close + 1, text: labelText.replace(/[\r\n]+/g, ' ') });
           i = close + 1;
           continue;
         }
@@ -966,10 +966,15 @@ function stripInlineImagesInBody(body) {
  * 用于章节切片后仍能替换与文末定义分离的引用式图片。
  * @returns {string}
  */
-export function replaceInlineImagesWithPlaceholder(markdown, { extraDataRefs } = {}) {
+export function replaceInlineImagesWithPlaceholder(markdown, { extraDataRefs, bodyOnly = false } = {}) {
   const source = String(markdown || '');
-  const { content: body } = parseFrontMatterSafe(source);
-  const prefix = source.slice(0, source.length - body.length);
+  let prefix = '';
+  let body = source;
+  if (!bodyOnly) {
+    const parsed = parseFrontMatterSafe(source);
+    body = parsed.content;
+    prefix = source.slice(0, source.length - body.length);
+  }
   const parser = createInspector();
   const result = stripScope(body, parser, 0, {
     replaceImage: (image) => placeholderForAlt(image.alt),
