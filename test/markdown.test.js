@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { renderMarkdown } from '../src/lib/markdown.js';
+import { renderMarkdown, extractMarkdownSection } from '../src/lib/markdown.js';
 
 const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
 const PNG_URI = `data:image/png;base64,${PNG_BYTES.toString('base64')}`;
@@ -476,4 +476,109 @@ test('内联 data 图片：双语对照块同样受预算约束', () => {
   });
   assert.equal((r.html.match(/<img src="data:image\/png/g) || []).length, 3);
   assert.equal(r.strippedImages, 1);
+});
+
+test('extractMarkdownSection：复用同一解析链路，目录锚点/唯一标题/歧义/嵌套/隐藏历史与渲染一致', () => {
+  const doc = `# 文档
+
+## 一、背景
+
+背景正文。
+
+### 1.1 子节
+
+子节。
+
+#### 1.1.1 深层
+
+深层。
+
+> ## 嵌套
+>
+> 引用正文。
+>
+> ### 嵌套子
+>
+> 子文。
+
+块外正文。
+
+## Key Findings
+
+发现。
+
+#### Key Findings
+
+深层同名。
+
+## Duplicate
+
+A。
+
+## Duplicate
+
+B。
+
+## 二、代码
+
+\`\`\`js
+# 注释
+\`\`\`
+
+## 附录 A
+
+附录。
+
+### 更新历史
+
+隐藏子节。
+
+### 保留
+
+保留子节。
+
+[^1]: 脚注。
+`;
+  const r = renderMarkdown(doc, { title: '文档', hideHistory: true });
+  const full = extractMarkdownSection(doc, { title: '文档' });
+  assert.ok(full.content.includes('背景正文') && !full.content.includes('隐藏子节') && !full.content.includes('---'));
+  assert.deepEqual(full.toc, r.toc);
+  for (const entry of r.toc) {
+    const extracted = extractMarkdownSection(doc, { title: '文档', section: entry.id });
+    assert.equal(extracted.section.id, entry.id, entry.id);
+    assert.ok(extracted.content.includes(entry.text), entry.id);
+  }
+  // 唯一标题匹配排除目录外深层同名标题
+  const key = extractMarkdownSection(doc, { title: '文档', section: 'Key Findings' });
+  assert.equal(key.section.id, 'key-findings');
+  assert.ok(key.content.includes('深层同名'));
+  assert.throws(
+    () => extractMarkdownSection(doc, { title: '文档', section: 'Duplicate' }),
+    (error) => error.code === 'ambiguous_section' && error.candidates.length === 2,
+  );
+  assert.throws(
+    () => extractMarkdownSection(doc, { title: '文档', section: '不存在' }),
+    (error) => error.code === 'section_not_found',
+  );
+  // 嵌套标题不越过引用块容器
+  const nested = extractMarkdownSection(doc, { title: '文档', section: '嵌套' });
+  assert.ok(nested.content.includes('引用正文') && !nested.content.includes('块外正文'));
+  // 隐藏历史子节不随父章节带出
+  const appendix = extractMarkdownSection(doc, { title: '文档', section: '附录 A' });
+  assert.ok(appendix.content.includes('保留子节') && !appendix.content.includes('隐藏子节'));
+  // 代码块内 # 注释不是章节
+  assert.throws(
+    () => extractMarkdownSection(doc, { title: '文档', section: '注释' }),
+    (error) => error.code === 'section_not_found',
+  );
+  // front matter history: keep 整篇保留
+  const kept = extractMarkdownSection('---\nhistory: keep\n---\n' + doc, { title: '文档' });
+  assert.ok(kept.content.includes('隐藏子节'));
+  // 勾选锚点 ID 优先于同名标题
+  const dup = renderMarkdown('## 结论\n\n甲\n\n## 结论\n\n乙\n', { title: 'T' }).toc;
+  assert.equal(extractMarkdownSection('## 结论\n\n甲\n\n## 结论\n\n乙\n', { title: 'T', section: '结论' }).section.id, dup[0].id);
+  assert.throws(
+    () => extractMarkdownSection('## A B\n\n甲\n\n## A B\n\n乙\n', { title: 'T', section: 'A B' }),
+    (error) => error.code === 'ambiguous_section' && error.candidates.length === 2,
+  );
 });

@@ -878,13 +878,30 @@ function collectDataLinkEdits(text, dataRefs, blocked) {
   return edits;
 }
 
-function stripScope(text, parser, depth = 0) {
-  const analysis = analyzeScope(text, parser);
+function stripScope(text, parser, depth = 0, options = {}) {
+  const replaceImage = typeof options.replaceImage === 'function' ? options.replaceImage : (image) => image.alt || '';
+  const extraRefs = options.extraRefs && options.extraRefs.size ? options.extraRefs : null;
+  // 引用图所在章节与文末 data 引用定义分离时，临时补上整篇可见正文采集到的定义参与解析，
+  // 原始正文偏移保持不变；合成定义区间不产生输出编辑，也不出现在结果文本中。
+  let analyzedText = text;
+  let syntheticStart = text.length;
+  if (extraRefs) {
+    const defs = [];
+    for (const [label, href] of extraRefs) {
+      const escaped = String(label).replace(/[\\\]]/g, '\\$&');
+      defs.push(`[${escaped}]: ${href}`);
+    }
+    const lead = text.length === 0 ? '' : (text.endsWith('\n') ? '\n' : '\n\n');
+    analyzedText = `${text}${lead}${defs.join('\n')}\n`;
+  }
+  const analysis = analyzeScope(analyzedText, parser);
   const edits = [];
   for (const image of analysis.images) {
-    edits.push({ start: image.start, end: image.end, text: image.alt || '' });
+    if (!Number.isInteger(image.start) || !Number.isInteger(image.end) || image.start >= syntheticStart || image.end > syntheticStart) continue;
+    edits.push({ start: image.start, end: image.end, text: replaceImage(image) });
   }
   for (const def of analysis.defs) {
+    if (def.start >= syntheticStart) continue;
     edits.push({ start: def.start, end: def.end, text: '' });
   }
   // 指向 data 定义的普通引用链接同样不可渲染；删除链接语法、保留可读文字。
@@ -892,15 +909,16 @@ function stripScope(text, parser, depth = 0) {
   const blocked = mergeRanges([
     ...analysis.codeRanges,
     ...analysis.defs.map((def) => [def.start, def.end]),
-    ...blockSkipRanges(analysis.tokens, text, analysis.starts),
+    ...blockSkipRanges(analysis.tokens, analyzedText, analysis.starts),
   ]);
-  edits.push(...collectDataLinkEdits(text, analysis.dataRefs, blocked));
+  edits.push(...collectDataLinkEdits(analyzedText, analysis.dataRefs, blocked)
+    .filter((edit) => edit.start < syntheticStart && edit.end <= syntheticStart));
   let stripped = analysis.images.length + analysis.defs.length;
   if (depth < 8) {
     for (const fence of analysis.fences) {
       const inner = String(fence.token.content || '');
-      const innerResult = stripScope(inner, parser, depth + 1);
-      const mapInfo = contentLineMap(text, analysis.starts, fence.token, (fence.token.map?.[0] ?? 0) + 1);
+      const innerResult = stripScope(inner, parser, depth + 1, options);
+      const mapInfo = contentLineMap(analyzedText, analysis.starts, fence.token, (fence.token.map?.[0] ?? 0) + 1);
       edits.push(...innerResult.edits.flatMap((edit) => translateInnerEdit(mapInfo, edit)));
       stripped += innerResult.stripped;
     }
@@ -909,10 +927,55 @@ function stripScope(text, parser, depth = 0) {
   return { content, stripped, edits };
 }
 
+function normalizeExtraDataRefs(extraDataRefs) {
+  const out = new Map();
+  const add = (label, href) => {
+    const value = href && typeof href === 'object' ? (href.href ?? href.src ?? href.url) : href;
+    const key = normRef(label);
+    if (key && typeof value === 'string' && isDataImageSrc(value)) out.set(key, value.trim());
+  };
+  if (!extraDataRefs) return out;
+  if (extraDataRefs instanceof Map) {
+    for (const [label, href] of extraDataRefs) add(label, href);
+  } else if (Array.isArray(extraDataRefs)) {
+    for (const item of extraDataRefs) {
+      if (Array.isArray(item)) add(item[0], item[1]);
+      else if (item && typeof item === 'object') add(item.label ?? item.ref, item);
+    }
+  } else if (typeof extraDataRefs === 'object') {
+    for (const [label, href] of Object.entries(extraDataRefs)) add(label, href);
+  }
+  return out;
+}
+
+function placeholderForAlt(alt) {
+  const cleaned = String(alt ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return cleaned ? `[内联图片: ${cleaned}]` : '[内联图片]';
+}
+
 function stripInlineImagesInBody(body) {
   const parser = createInspector();
   const result = stripScope(body, parser);
   return result;
+}
+
+/**
+ * 将正文中的真实内联 data 图片替换为保留替代文字的轻量占位符（`[内联图片: alt]`），
+ * 并移除 data 引用定义行；普通代码围栏与行内代码中的示例保持原样。
+ * extraDataRefs 可传入整篇可见正文采集的 data 引用定义（Map / 对象 / 条目数组），
+ * 用于章节切片后仍能替换与文末定义分离的引用式图片。
+ * @returns {string}
+ */
+export function replaceInlineImagesWithPlaceholder(markdown, { extraDataRefs } = {}) {
+  const source = String(markdown || '');
+  const { content: body } = parseFrontMatterSafe(source);
+  const prefix = source.slice(0, source.length - body.length);
+  const parser = createInspector();
+  const result = stripScope(body, parser, 0, {
+    replaceImage: (image) => placeholderForAlt(image.alt),
+    extraRefs: normalizeExtraDataRefs(extraDataRefs),
+  });
+  return prefix + result.content;
 }
 
 /**

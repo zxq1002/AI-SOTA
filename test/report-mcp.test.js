@@ -72,12 +72,15 @@ async function fixture(t, options = {}) {
   return { app, db, store, oauth, client, tokens, reader, readerTokens, published, pending, rpc, call, content };
 }
 
-test('工具注册表驱动 tools/list：三个工具、分类条目仅报告解读、scope 映射完整', async (t) => {
+test('工具注册表驱动 tools/list：七个工具、分类条目仅报告解读、scope 映射完整', async (t) => {
   const f = await fixture(t);
   const r = await f.rpc('tools/list', {});
   assert.equal(r.statusCode, 200);
   const names = r.json().result.tools.map((tool) => tool.name).sort();
-  assert.deepEqual(names, ['get_interpretation_format_spec', 'get_report_status', 'publish_interpretation_report']);
+  assert.deepEqual(names, [
+    'get_interpretation_format_spec', 'get_report', 'get_report_outline', 'get_report_status',
+    'list_recent_reports', 'publish_interpretation_report', 'search_reports',
+  ]);
   assert.ok(REPORT_MCP_TOOL_REGISTRY.some((entry) => entry.category === 'interpretation'));
   assert.ok(REPORT_MCP_TOOL_REGISTRY.every((entry) => entry.category === 'interpretation' || entry.category === null));
   for (const tool of REPORT_MCP_TOOLS) assert.equal(typeof REPORT_MCP_TOOL_SCOPES[tool.name], 'string', tool.name);

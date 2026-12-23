@@ -4,6 +4,7 @@ import {
   ALLOWED_IMAGE_MIMES, INLINE_IMAGE_DEFAULTS, parseDataImageUri,
   inspectMarkdownInlineImages, validateInlineImagePolicy, stripInlineImages, inlineImageProtectedRanges,
   inlineImageDataUriRanges, resetInlineImageScanStats, getInlineImageScanStats,
+  replaceInlineImagesWithPlaceholder,
 } from '../src/lib/inline-images.js';
 
 const PREFIX = {
@@ -641,4 +642,47 @@ test('默认设置常量与单张/总上限默认值', () => {
   assert.equal(INLINE_IMAGE_DEFAULTS.maxImageKB, 1024);
   assert.equal(INLINE_IMAGE_DEFAULTS.maxDocKB, 5120);
   assert.equal(INLINE_IMAGE_DEFAULTS.enabled, true);
+});
+
+test('replaceInlineImagesWithPlaceholder：Markdown/HTML/引用图替换为占位符、去除 data 定义并保留代码示例', () => {
+  const png = dataUri('image/png');
+  const doc = [
+    '# T',
+    '',
+    `前 ![图一](${png}) 后`,
+    '',
+    `<img src="${png}" alt="网页图&#10;换行">`,
+    '',
+    '<img src="' + png + '">',
+    '',
+    '![图二][r] [普通链接][link]',
+    '',
+    '[r]: ' + png,
+    '[link]: https://example.com',
+    '',
+    '```md',
+    `![code](${png})`,
+    '```',
+    '',
+    `行内 \`<img src="${png}">\` 示例。`,
+  ].join('\n');
+  const out = replaceInlineImagesWithPlaceholder(doc);
+  assert.ok(out.includes('[内联图片: 图一]'));
+  assert.ok(out.includes('[内联图片: 网页图 换行]'));
+  assert.ok(out.includes('[内联图片: 图二]'));
+  assert.ok(out.includes('[内联图片]'));
+  assert.ok(out.includes('[普通链接][link]'));
+  assert.ok(out.includes('[link]: https://example.com'));
+  const outside = out.replace(/```[\s\S]*?```/g, '').replace(/`[^`\n]*`/g, '');
+  assert.ok(!outside.includes(';base64,'), '代码围栏与行内代码之外不保留载荷');
+  assert.ok(out.includes(`![code](${png})`), '代码围栏内示例保留');
+  assert.ok(out.includes(`\`<img src="${png}">\``), '行内代码示例保留');
+  // 章节切片后引用定义不在片段内，通过 extraDataRefs 仍可替换
+  const sliced = `## 图片节\n\n![跨节引用][r]\n`;
+  const refs = new Map([['r', png]]);
+  const replaced = replaceInlineImagesWithPlaceholder(sliced, { extraDataRefs: refs });
+  assert.ok(replaced.includes('[内联图片: 跨节引用]'));
+  assert.ok(!replaced.includes(';base64,'));
+  // 对象形式同样支持
+  assert.ok(replaceInlineImagesWithPlaceholder(sliced, { extraDataRefs: { r: png } }).includes('[内联图片: 跨节引用]'));
 });

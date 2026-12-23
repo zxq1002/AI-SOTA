@@ -1,6 +1,6 @@
 # 本地开发
 
-> 版本 v1.68.0 · 更新日期 2026-12-19 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.79.0 · 更新日期 2026-12-23 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 本地运行、测试与代码结构。提交前的敏感信息检查见[安全与敏感信息 §3](security.md#3-代码仓库与敏感信息)。
 
@@ -33,9 +33,12 @@ src/
   config.js              环境变量解析
   db.js                  SQLite 与迁移
   services/store.js      业务核心：报告、版本、待审稿、规则、令牌、会话、审计、备份
+  services/report-publish.js 报告解读格式规约、围栏配对检查与统一发布/建稿服务
+  services/report-read.js 报告 MCP 公开报告只读检索服务：参数校验、公开隔离、白名单 DTO、目录/章节读取与 Unicode 续读
   services/topics.js     议题：申请、校验、访问码、审批、排队、领取、执行器上报与前台显示开关
   services/briefings.js  动态来源、系列协议与凭据权限、简报接收、扫描、幂等、发布与独立版本生命周期
   services/briefing-oauth.js  MCP OAuth、公共／Basic 机密客户端、令牌范围、受信回调、刷新轮换（公开客户端）／滑动续期（机密客户端）与恢复失效
+  routes/report-mcp.js   `/mcp/reports` 报告 MCP 传输、OAuth scope 校验、工具路由、分类限流与指令
   routes/briefings.js    简报前台与后台管理
   routes/briefing-ingest.js  独立 HTTP／MCP 接收、认证与限流
   routes/briefing-oauth.js  OAuth 发现、注册、令牌和后台确认
@@ -70,6 +73,7 @@ scripts/                 vendor.mjs（拷贝 mermaid）、check-sensitive.mjs（
                          check-claude-hook.py（Claude Code hook 真实兼容性自检）、og-image.mjs（用本机 Chrome 生成分享图）、
                          builder-test/（Dockerfile、fingerprint.py、ai-sota-test、ai-sota-test.socket、ai-sota-test@.service、diagnostics.py、mcp.py：Builder 隔离自测共享测试镜像、宿主受控入口与 stdio MCP）
 test/                    node:test 测试；worker.test.js 驱动执行器全流程；discuss-isolation.sh 为 UID 隔离集成测试；
+                         report-mcp-read.test.js 覆盖 `/mcp/reports` 只读检索工具、公开隔离、章节读取、图片策略、分类限流与 schema；
                          check-sensitive.test.js 校验项目文档白名单与 .gitignore 一致；
                          builder-image.test.js、builder-runner.test.js、builder-mcp.test.js 与 run-agent.test.js 校验测试镜像指纹、宿主准入/隔离回收、MCP 协议边界及 OpenCode/Codex/Antigravity ACP 会话桥接与回退
 docs/                    项目文档（入口与导航见根目录 README.md，更新历史见 CHANGELOG.md）
