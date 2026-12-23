@@ -346,6 +346,177 @@ assert len(seen)==1 and set(seen[0])=={"type","token","request_id","op"}
   assert.equal(result.status, 0, result.stderr);
 });
 
+test('builder-test-session.py：队列到期交接跳过过期请求、转交与取消写入原子顺序（复现回归）', () => {
+  const py = String.raw`
+import importlib.util, json, socket, sys, threading, time
+
+spec = importlib.util.spec_from_file_location("bts", sys.argv[1])
+bts = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bts)
+
+# 1) P2 #1 复现：A 持锁，B 在 t=0 排队，C 在 t=10 排队；时钟推到 15.1s 后 release("A")。
+#    B 必须返回 busy_timeout 且不可启动，C 必须正常取得执行权。
+now = [0.0]
+q = bts._SessionRunQueue(max_wait_sec=15.0, clock=lambda: now[0])
+assert q.acquire("A", "js-check") == ("acquired", None, "")
+
+res_b = {}
+res_c = {}
+entered_b = threading.Event()
+entered_c = threading.Event()
+def wait_b():
+    entered_b.set()
+    res_b["val"] = q.acquire("B", "js-check")
+def wait_c():
+    entered_c.set()
+    res_c["val"] = q.acquire("C", "js-check")
+
+tb = threading.Thread(target=wait_b); tb.start(); assert entered_b.wait(2); time.sleep(0.05)
+now[0] = 10.0
+tc = threading.Thread(target=wait_c); tc.start(); assert entered_c.wait(2); time.sleep(0.05)
+now[0] = 15.1
+q.release("A")
+tb.join(timeout=3); tc.join(timeout=3)
+assert not tb.is_alive() and not tc.is_alive()
+assert res_b["val"][0] == "busy_timeout" and res_b["val"][1] == 15100, res_b
+assert res_c["val"] == ("acquired", 5100, ""), res_c
+
+# 1b) 唤醒后、发送前时钟跨过截止线：coordinate_send 拒绝发送并返回 BUSY，随后 release 继续授予 C。
+now2 = [0.0]
+q2 = bts._SessionRunQueue(max_wait_sec=15.0, clock=lambda: now2[0])
+assert q2.acquire("A", "js-check") == ("acquired", None, "")
+res_b2 = {}; res_c2 = {}
+eb2 = threading.Event(); ec2 = threading.Event()
+def wait_b2():
+    eb2.set()
+    res_b2["val"] = q2.acquire("B", "js-check")
+def wait_c2():
+    ec2.set()
+    res_c2["val"] = q2.acquire("C", "js-check")
+tb2 = threading.Thread(target=wait_b2); tb2.start(); assert eb2.wait(2); time.sleep(0.05)
+now2[0] = 10.0
+tc2 = threading.Thread(target=wait_c2); tc2.start(); assert ec2.wait(2); time.sleep(0.05)
+now2[0] = 14.9
+q2.release("A")
+tb2.join(timeout=3)
+assert res_b2["val"] == ("acquired", 14900, ""), res_b2
+now2[0] = 15.1
+sent_b2 = []
+out_b2 = q2.coordinate_send({"type": "run", "request_id": "B", "op": "js-check", "path": "src/b.js"}, lambda: sent_b2.append(True))
+assert not sent_b2, "过期请求绝不得调用发送函数"
+assert out_b2["category"] == "BUSY" and out_b2["started"] is False and out_b2["ok"] is False and out_b2["queue_wait_ms"] == 15100, out_b2
+q2.release("B")
+tc2.join(timeout=3)
+assert res_c2["val"] == ("acquired", 5100, ""), res_c2
+
+# 2) P2 #2a 复现：B 获得执行权后、调用 client.request(run) 前由线程屏障插入 cancel。
+#    cancel 必须本地返回 CANCELLED 且宿主 socket 不收到 B 的 cancel/run，B 返回 BUSY / started=False。
+def run_host_collector(sock_srv, received, stop_ev, reply_mode="cancel"):
+    buf = b""
+    sock_srv.settimeout(0.1)
+    while not stop_ev.is_set():
+        try:
+            chunk = sock_srv.recv(4096)
+        except TimeoutError:
+            continue
+        except OSError:
+            return
+        if not chunk:
+            return
+        buf += chunk
+        while b"\n" in buf:
+            line, buf = buf.split(b"\n", 1)
+            msg = json.loads(line.decode("utf-8"))
+            received.append(msg)
+            if reply_mode == "cancel":
+                if msg["type"] == "run":
+                    resp = {"type": "run", "ok": False, "request_id": msg["request_id"], "category": "CANCELLED", "started": False}
+                else:
+                    resp = {"type": "cancel", "ok": True, "request_id": msg["request_id"], "category": "CANCELLED"}
+                sock_srv.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+            elif reply_mode == "cancel_before_run_reply":
+                if msg["type"] == "cancel":
+                    sock_srv.sendall((json.dumps({"type": "cancel", "ok": True, "request_id": msg["request_id"], "category": "CANCELLED"}) + "\n").encode("utf-8"))
+                    sock_srv.sendall((json.dumps({"type": "run", "ok": False, "request_id": msg["request_id"], "category": "CANCELLED", "started": False}) + "\n").encode("utf-8"))
+
+cs1, hs1 = socket.socketpair()
+q_hand = bts._SessionRunQueue(max_wait_sec=15.0)
+c1 = bts._ControlClient(cs1, send_coordinator=q_hand.coordinate_send)
+recv1 = []; stop1 = threading.Event()
+ht1 = threading.Thread(target=run_host_collector, args=(hs1, recv1, stop1), daemon=True); ht1.start()
+assert q_hand.acquire("A", "js-check") == ("acquired", None, "")
+b_granted = threading.Event(); cancel_done = threading.Event(); b_out = {}; c_out = {}
+def run_b_thread():
+    assert q_hand.acquire("B", "js-check")[0] == "acquired"
+    b_granted.set()
+    assert cancel_done.wait(3)
+    b_out["resp"] = c1.request({"type": "run", "request_id": "B", "op": "js-check", "path": "src/b.js"}, timeout=3)
+    q_hand.release("B")
+tb_h = threading.Thread(target=run_b_thread); tb_h.start()
+time.sleep(0.05)
+q_hand.release("A")
+assert b_granted.wait(3)
+c_out["resp"] = c1.request({"type": "cancel", "request_id": "B"}, timeout=3)
+cancel_done.set()
+tb_h.join(timeout=3)
+stop1.set(); c1.close(); hs1.close()
+assert c_out["resp"]["category"] == "CANCELLED", c_out
+assert b_out["resp"]["category"] == "BUSY" and b_out["resp"]["started"] is False, b_out
+assert recv1 == [], f"取消胜出时宿主不得收到任何 B 的消息，实际: {recv1}"
+
+# 2b) P2 #2b 复现：run 先获得 _handoff_lock 进入 sendall 时并发插入 cancel；
+#     宿主收到消息顺序必须严格为 run -> cancel（绝不出现 cancel 先于 run / NOT_ACTIVE），且 _handoff_lock 不阻塞回执等待。
+raw_cs2, hs2 = socket.socketpair()
+run_in_sendall = threading.Event()
+allow_sendall_finish = threading.Event()
+class HookedSocket:
+    def __init__(self, sock):
+        self._sock = sock
+    def settimeout(self, t):
+        return self._sock.settimeout(t)
+    def recv(self, n):
+        return self._sock.recv(n)
+    def shutdown(self, how):
+        return self._sock.shutdown(how)
+    def close(self):
+        return self._sock.close()
+    def sendall(self, data):
+        if b'"type":"run"' in data and b'"request_id":"B"' in data:
+            run_in_sendall.set()
+            assert allow_sendall_finish.wait(3)
+        return self._sock.sendall(data)
+
+q_race = bts._SessionRunQueue(max_wait_sec=15.0)
+c2 = bts._ControlClient(HookedSocket(raw_cs2), send_coordinator=q_race.coordinate_send)
+recv2 = []; stop2 = threading.Event()
+ht2 = threading.Thread(target=run_host_collector, args=(hs2, recv2, stop2, "cancel_before_run_reply"), daemon=True); ht2.start()
+assert q_race.acquire("B", "js-check") == ("acquired", None, "")
+out_run2 = {}; out_cancel2 = {}
+def t_run():
+    out_run2["resp"] = c2.request({"type": "run", "request_id": "B", "op": "js-check", "path": "src/b.js"}, timeout=3)
+    q_race.release("B")
+def t_cancel():
+    out_cancel2["resp"] = c2.request({"type": "cancel", "request_id": "B"}, timeout=3)
+tr2 = threading.Thread(target=t_run); tr2.start()
+assert run_in_sendall.wait(3)
+tc2_race = threading.Thread(target=t_cancel); tc2_race.start()
+time.sleep(0.05)
+allow_sendall_finish.set()
+tr2.join(timeout=3); tc2_race.join(timeout=3)
+stop2.set(); c2.close(); hs2.close()
+assert [(m["type"], m["request_id"]) for m in recv2] == [("run", "B"), ("cancel", "B")], recv2
+assert out_run2["resp"]["category"] == "CANCELLED" and out_cancel2["resp"]["category"] == "CANCELLED"
+
+print("HANDOFF_RACE_OK")
+`;
+  const res = spawnSync('python3', ['-B', '-c', py, SESSION_PATH], {
+    encoding: 'utf8',
+    timeout: 15000,
+  });
+  assert.equal(res.status, 0, `队列交接竞态回归失败:\nSTDOUT:\n${res.stdout}\nSTDERR:\n${res.stderr}`);
+  assert.match(res.stdout, /HANDOFF_RACE_OK/);
+});
+
 test('builder-test-session.py + mcp.py：同会话并行 js-check/py-check 有界排队、超时/取消返回 BUSY、test-file/test-all 立即 BUSY', () => {
   const py = String.raw`
 import importlib.util, json, os, socket, subprocess, sys, tempfile, threading, time
