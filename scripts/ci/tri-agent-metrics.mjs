@@ -294,7 +294,10 @@ export function aggregateMetrics({ events = [], metadata = {}, invalidLines = 0 
         issue: null,
         phase: null,
         head_sha: null,
+        latest_head_sha: null,
+        merged_head_sha: null,
         merge_commit_sha: null,
+        approvals_by_sha: new Map(),
         first_dispatch_ms: null,
         final_approve_ms: null,
         merged_ms: null,
@@ -331,11 +334,15 @@ export function aggregateMetrics({ events = [], metadata = {}, invalidLines = 0 
       if (irec) irec.prs.add(rec.pr);
     }
     rec.phase = row?.phase || extractPhaseFromPr(row) || rec.phase;
-    if (typeof row?.head?.sha === 'string') rec.head_sha = row.head.sha;
+    if (typeof row?.head?.sha === 'string') {
+      rec.head_sha = row.head.sha;
+      rec.latest_head_sha = row.head.sha;
+    }
     if (typeof row?.merge_commit_sha === 'string') rec.merge_commit_sha = row.merge_commit_sha;
     const mergedMs = parseMs(row?.merged_at);
     if (mergedMs !== null) {
       rec.merged_ms = maxTime(rec.merged_ms, mergedMs);
+      if (typeof row?.head?.sha === 'string') rec.merged_head_sha = row.head.sha;
       if (row?.merged_by) {
         const isBot = row.merged_by?.type === 'Bot' && row.merged_by?.login === 'github-actions[bot]';
         rec.merge_mode = isBot ? 'auto' : 'human';
@@ -396,21 +403,33 @@ export function aggregateMetrics({ events = [], metadata = {}, invalidLines = 0 
   const ciFeedbackDurations = [];
   let ciFeedbackMissing = 0;
 
-  // 部署去重记录：key 为 run_id（或 deployed_sha）
+  // 部署去重记录：key 为 run_id（或 deployed_sha）；严格区分发布执行与独立验收。
   const deployGroups = new Map();
   const getDeployGroup = (key) => {
     if (!deployGroups.has(key)) {
-      deployGroups.set(key, { key, ts_ms: null, ok: false, prs: new Set(), issues: new Set() });
+      deployGroups.set(key, {
+        key,
+        deploy_executed_ok: false,
+        deploy_executed_failed: false,
+        verify_accepted_ok: false,
+        verify_accepted_failed: false,
+        accepted_ts_ms: null,
+        prs: new Set(),
+        issues: new Set(),
+      });
     }
     return deployGroups.get(key);
   };
 
-  // 按 PR / Issue 记录潜在暂停与重新派发事件，用于拆解 pause_wait_ms。
-  const pauseEvents = [];
-  const redispatchCandidates = [];
+  const pauseStageGroup = (stage) => (stage === 'review' || stage === 'archive' ? 'review' : (stage || 'unknown'));
+  // 按评审运行、尝试、PR/Issue、阶段与 HEAD 合并同次暂停，保留原因与 Reviewer 明细。
+  const pauseEpisodes = new Map();
+  const commitTimeline = [];
   const ciRunSeen = new Set();
+  let eventIndex = 0;
 
   for (const ev of effective) {
+    eventIndex += 1;
     const evMs = parseMs(ev.ts_utc);
     const irec = ensureIssue(ev.issue);
     const prec = ensurePr(ev.pr);
@@ -419,24 +438,32 @@ export function aggregateMetrics({ events = [], metadata = {}, invalidLines = 0 
       irec.prs.add(prec.pr);
     }
     if (prec && ev.phase && ev.phase !== 'deploy' && !prec.phase) prec.phase = ev.phase;
-    if (prec && ev.head_sha) prec.head_sha = ev.head_sha;
+    if (prec && ev.head_sha) {
+      prec.head_sha = ev.head_sha;
+      prec.latest_head_sha = ev.head_sha;
+    }
 
-    // 首次派发时间
+    // 首次派发与提交时间线（用于严格匹配暂停恢复或识别旧基线被替代）
     if (ev.event === 'auto_handoff_dispatched' || ev.event === 'run_prepared') {
       if (irec) irec.first_dispatch_ms = minTime(irec.first_dispatch_ms, evMs);
       if (prec) prec.first_dispatch_ms = minTime(prec.first_dispatch_ms, evMs);
-      if (ev.event === 'run_prepared') {
-        const runMeta = ev.run_id ? runById.get(ev.run_id) : null;
-        const dispatchMs = parseMs(runMeta?.created_at) ?? evMs;
-        if (dispatchMs !== null) {
-          redispatchCandidates.push({
-            ts_ms: dispatchMs,
-            issue: ev.issue,
-            pr: ev.pr,
-            head_sha: ev.head_sha,
-            run_id: ev.run_id,
-          });
-        }
+    }
+    if (['run_prepared', 'pr_published', 'ci_fix_published', 'pr_merged'].includes(ev.event)) {
+      const runMeta = ev.event === 'run_prepared' && ev.run_id ? runById.get(ev.run_id) : null;
+      const timelineMs = (ev.event === 'run_prepared' ? parseMs(runMeta?.created_at) : null) ?? evMs;
+      if (timelineMs !== null) {
+        commitTimeline.push({
+          ts_ms: timelineMs,
+          event: ev.event,
+          issue: ev.issue,
+          pr: ev.pr,
+          phase: ev.phase || null,
+          stage: ev.stage || null,
+          stage_group: pauseStageGroup(ev.stage),
+          head_sha: ev.head_sha || null,
+          run_id: ev.run_id || null,
+          workflow_action: ev.detail?.workflow_action || null,
+        });
       }
     }
 
@@ -530,24 +557,37 @@ export function aggregateMetrics({ events = [], metadata = {}, invalidLines = 0 
       prec.revisions += 1;
     }
 
-    // 暂停事件（额度/登录/缺回执）
+    // 暂停事件合并（额度/登录/缺回执）：同次 run/attempt/PR/阶段/HEAD 合并为 1 个暂停周期。
     if (ev.event === 'quota_paused'
       || (ev.event === 'review_paused' && ev.detail?.pause_reason !== 'head_drifted')) {
-      pauseEvents.push({
-        ts_ms: evMs,
-        issue: ev.issue,
-        pr: ev.pr,
-        head_sha: ev.head_sha,
-        run_id: ev.run_id,
-      });
+      const stageGroup = pauseStageGroup(ev.stage);
+      const epKey = Number.isSafeInteger(ev.run_id) && ev.run_id > 0
+        ? `${ev.run_id}|${ev.run_attempt || 1}|${ev.pr ?? ''}|${ev.issue ?? ''}|${ev.phase || ''}|${stageGroup}|${ev.head_sha || ''}`
+        : `ev:${eventIndex}`;
+      if (!pauseEpisodes.has(epKey)) {
+        pauseEpisodes.set(epKey, {
+          ts_ms: evMs,
+          issue: ev.issue,
+          pr: ev.pr,
+          phase: ev.phase || null,
+          stage_group: stageGroup,
+          head_sha: ev.head_sha || null,
+          run_id: ev.run_id || null,
+          reasons: new Set(),
+          reviewers: new Set(),
+        });
+      }
+      const ep = pauseEpisodes.get(epKey);
+      ep.ts_ms = minTime(ep.ts_ms, evMs);
+      const reason = ev.detail?.pause_reason || ev.outcome;
+      if (reason) ep.reasons.add(reason);
+      if (ev.reviewer) ep.reviewers.add(ev.reviewer);
     }
 
-    // 最终提交双批准（仅汇总级 review_archived，reviewer === null）
-    if (ev.event === 'review_archived' && !ev.reviewer && ev.outcome === 'approved') {
-      if (prec) prec.final_approve_ms = maxTime(prec.final_approve_ms, evMs);
-      if (irec && (!prec || prec.phase === 'code' || ev.phase === 'code')) {
-        irec.final_approve_ms = maxTime(irec.final_approve_ms, evMs);
-      }
+    // 最终提交双批准：按 (pr, head_sha) 存储，待合入 HEAD 确定后再精确匹配。
+    if (ev.event === 'review_archived' && !ev.reviewer && ev.outcome === 'approved' && prec && ev.head_sha) {
+      const prevApprove = prec.approvals_by_sha.get(ev.head_sha) ?? null;
+      prec.approvals_by_sha.set(ev.head_sha, maxTime(prevApprove, evMs));
     }
 
     // 人工介入
@@ -560,20 +600,40 @@ export function aggregateMetrics({ events = [], metadata = {}, invalidLines = 0 
       }
     }
 
-    // PR 合入
+    // PR 合入（记录合入时的 PR head_sha，不使用 squash 后的 merge_commit_sha 代替）
     if (ev.event === 'pr_merged' && prec) {
       prec.merged_ms = maxTime(prec.merged_ms, evMs);
+      if (ev.head_sha) prec.merged_head_sha = ev.head_sha;
       if (ev.detail?.merge_mode) prec.merge_mode = ev.detail.merge_mode;
       if (ev.detail?.merge_commit_sha) prec.merge_commit_sha = ev.detail.merge_commit_sha;
       if (ev.phase === 'code' && irec) irec.code_merge_ms = maxTime(irec.code_merge_ms, evMs);
     }
 
-    // 部署验收（支持一次部署关联多个 PR/Issue）
-    if (ev.event === 'deploy_accepted' && ev.outcome === 'ok') {
+    // 部署执行（仅标记 deploy 执行状态，不计作生产验收成功）
+    if (ev.event === 'stage_completed' && ev.phase === 'deploy' && ev.stage === 'deploy') {
       const gKey = ev.run_id ? `run:${ev.run_id}` : `sha:${ev.detail?.deployed_sha || ev.head_sha || ev.ts_utc}`;
       const group = getDeployGroup(gKey);
-      group.ok = true;
-      group.ts_ms = maxTime(group.ts_ms, evMs);
+      if (ev.outcome === 'ok') group.deploy_executed_ok = true;
+      else group.deploy_executed_failed = true;
+      if (ev.pr) group.prs.add(ev.pr);
+      if (ev.issue) group.issues.add(ev.issue);
+      for (const p of ev.detail?.associated_prs || []) group.prs.add(p);
+      for (const i of ev.detail?.associated_issues || []) group.issues.add(i);
+    }
+
+    // 部署验收（兼容旧 deploy Job 事件将其仅视作执行状态；其余视为独立验收）
+    if (ev.event === 'deploy_accepted') {
+      const gKey = ev.run_id ? `run:${ev.run_id}` : `sha:${ev.detail?.deployed_sha || ev.head_sha || ev.ts_utc}`;
+      const group = getDeployGroup(gKey);
+      if (ev.detail?.job === 'deploy') {
+        if (ev.outcome === 'ok') group.deploy_executed_ok = true;
+        else group.deploy_executed_failed = true;
+      } else if (ev.outcome === 'ok') {
+        group.verify_accepted_ok = true;
+        group.accepted_ts_ms = maxTime(group.accepted_ts_ms, evMs);
+      } else {
+        group.verify_accepted_failed = true;
+      }
       if (ev.pr) group.prs.add(ev.pr);
       if (ev.issue) group.issues.add(ev.issue);
       for (const p of ev.detail?.associated_prs || []) group.prs.add(p);
@@ -591,61 +651,122 @@ export function aggregateMetrics({ events = [], metadata = {}, invalidLines = 0 
     }
   }
 
-  // 将部署验收时间传播给同一部署下的所有关联 PR / Issue
+  // 合并 metadata.deployments（仅明确成功且含 accepted_at 才计为有效验收，绝不用 created_at 补齐）
+  const FAILURE_STATES = new Set(['failure', 'failed', 'error', 'cancelled', 'timed_out']);
+  const SUCCESS_STATES = new Set(['success', 'accepted']);
+  const metaDeployments = Array.isArray(metadata?.deployments) ? metadata.deployments : [];
+  for (const dep of metaDeployments) {
+    const key = dep?.run_id ? `run:${dep.run_id}` : `sha:${dep?.sha || dep?.accepted_at || dep?.created_at}`;
+    if (!key) continue;
+    const group = getDeployGroup(key);
+    for (const prNum of dep?.associated_prs || []) group.prs.add(prNum);
+    for (const issueNum of dep?.associated_issues || []) group.issues.add(issueNum);
+    const rawState = String(dep?.state ?? dep?.status ?? dep?.conclusion ?? '').trim().toLowerCase();
+    if (dep?.accepted === false || FAILURE_STATES.has(rawState)) {
+      group.verify_accepted_failed = true;
+      continue;
+    }
+    const acceptedMs = parseMs(dep?.accepted_at);
+    if ((dep?.accepted === true || SUCCESS_STATES.has(rawState)) && acceptedMs !== null) {
+      group.verify_accepted_ok = true;
+      group.accepted_ts_ms = maxTime(group.accepted_ts_ms, acceptedMs);
+    }
+  }
+
+  // 仅向全部核验通过且未失败、且具备明确验收时间的部署传播验收时间
+  const isDeployGroupAccepted = (group) => (
+    group.verify_accepted_ok
+    && !group.verify_accepted_failed
+    && !group.deploy_executed_failed
+    && group.accepted_ts_ms !== null
+  );
   for (const group of deployGroups.values()) {
-    if (!group.ok || group.ts_ms === null) continue;
+    if (!isDeployGroupAccepted(group)) continue;
     for (const prNum of group.prs) {
       const prec = ensurePr(prNum);
       if (prec) {
-        prec.deploy_accepted_ms = minTime(prec.deploy_accepted_ms, group.ts_ms);
+        prec.deploy_accepted_ms = minTime(prec.deploy_accepted_ms, group.accepted_ts_ms);
         if (prec.issue) group.issues.add(prec.issue);
       }
     }
     for (const issueNum of group.issues) {
       const irec = ensureIssue(issueNum);
-      if (irec) irec.deploy_accepted_ms = minTime(irec.deploy_accepted_ms, group.ts_ms);
+      if (irec) irec.deploy_accepted_ms = minTime(irec.deploy_accepted_ms, group.accepted_ts_ms);
     }
   }
 
-  // 合并 metadata.deployments（若事件未覆盖）
-  const metaDeployments = Array.isArray(metadata?.deployments) ? metadata.deployments : [];
-  for (const dep of metaDeployments) {
-    const depMs = parseMs(dep?.accepted_at || dep?.created_at);
-    const key = dep?.run_id ? `run:${dep.run_id}` : `sha:${dep?.sha || dep?.accepted_at}`;
-    if (!key) continue;
-    const group = getDeployGroup(key);
-    group.ok = true;
-    group.ts_ms = maxTime(group.ts_ms, depMs);
-    for (const prNum of dep?.associated_prs || []) {
-      group.prs.add(prNum);
-      const prec = ensurePr(prNum);
-      if (prec) prec.deploy_accepted_ms = minTime(prec.deploy_accepted_ms, depMs);
+  // 按合入时的 PR HEAD 精确绑定最终双批准时间（严禁用旧提交批准或 squash merge SHA 代替）
+  for (const prec of prs.values()) {
+    const isMerged = prec.merged_ms !== null || prec.merge_mode !== null;
+    if (isMerged) {
+      prec.final_approve_ms = (prec.merged_head_sha && prec.approvals_by_sha.has(prec.merged_head_sha))
+        ? prec.approvals_by_sha.get(prec.merged_head_sha)
+        : null;
+    } else {
+      prec.final_approve_ms = (prec.latest_head_sha && prec.approvals_by_sha.has(prec.latest_head_sha))
+        ? prec.approvals_by_sha.get(prec.latest_head_sha)
+        : null;
     }
-    for (const issueNum of dep?.associated_issues || []) {
-      group.issues.add(issueNum);
-      const irec = ensureIssue(issueNum);
-      if (irec) irec.deploy_accepted_ms = minTime(irec.deploy_accepted_ms, depMs);
+  }
+  for (const irec of issues.values()) {
+    const linkedPrs = [...irec.prs].map((n) => prs.get(n)).filter(Boolean);
+    const codePrs = linkedPrs.filter((p) => p.phase === 'code');
+    const targetPrs = codePrs.length ? codePrs : linkedPrs;
+    const mergedPrs = targetPrs.filter((p) => p.merged_ms !== null || p.merge_mode !== null);
+    if (mergedPrs.length) {
+      // 若任一已合入目标 PR 缺少其合入 HEAD 的批准事件，则该 Issue 标缺（不以旧提交或部分 PR 冒充）。
+      irec.final_approve_ms = mergedPrs.every((p) => p.final_approve_ms !== null)
+        ? mergedPrs.reduce((acc, p) => maxTime(acc, p.final_approve_ms), null)
+        : null;
+    } else {
+      irec.final_approve_ms = targetPrs.reduce((acc, p) => maxTime(acc, p.final_approve_ms), null);
     }
   }
 
-  // 计算暂停等待时长（暂停至同一 PR/Issue 的下一次重新派发）
+  // 计算暂停等待时长（按合并后的暂停周期，严格匹配同 PR/阶段/HEAD 的后续补审；新提交取代旧基线则标失效缺失）
+  commitTimeline.sort((a, b) => a.ts_ms - b.ts_ms);
   const pauseWaitDurations = [];
   let pauseWaitMissing = 0;
-  for (const pause of pauseEvents) {
-    if (pause.ts_ms === null) {
+  let pauseWaitSuperseded = 0;
+  const pauseByReason = {};
+  const pauseByReviewer = {};
+  for (const ep of pauseEpisodes.values()) {
+    for (const reason of ep.reasons) {
+      pauseByReason[reason] = (pauseByReason[reason] || 0) + 1;
+    }
+    for (const reviewer of ep.reviewers) {
+      pauseByReviewer[reviewer] = (pauseByReviewer[reviewer] || 0) + 1;
+    }
+    if (ep.ts_ms === null) {
       pauseWaitMissing += 1;
       continue;
     }
-    const next = redispatchCandidates.find((cand) => {
-      if (cand.ts_ms <= pause.ts_ms) return false;
-      if (pause.run_id && cand.run_id === pause.run_id) return false;
-      if (pause.pr && cand.pr === pause.pr) return true;
-      if (pause.issue && cand.issue === pause.issue && (!pause.pr || !cand.pr)) return true;
-      return false;
-    });
-    const w = next ? diffMs(pause.ts_ms, next.ts_ms) : null;
-    if (w !== null) pauseWaitDurations.push(w);
-    else pauseWaitMissing += 1;
+    let matchedWait = null;
+    let superseded = false;
+    for (const cand of commitTimeline) {
+      if (cand.ts_ms <= ep.ts_ms) continue;
+      if (ep.run_id && cand.run_id && cand.run_id === ep.run_id) continue;
+      const sameTarget = ep.pr
+        ? cand.pr === ep.pr
+        : (ep.issue && cand.issue === ep.issue && !cand.pr);
+      if (!sameTarget) continue;
+      if (ep.head_sha && cand.head_sha && cand.head_sha !== ep.head_sha) {
+        superseded = true;
+        break;
+      }
+      if (cand.event !== 'run_prepared') continue;
+      if (ep.phase && cand.phase && cand.phase !== ep.phase) continue;
+      if (ep.stage_group && cand.stage_group && cand.stage_group !== ep.stage_group) continue;
+      if (ep.head_sha && cand.head_sha !== ep.head_sha) continue;
+      matchedWait = diffMs(ep.ts_ms, cand.ts_ms);
+      break;
+    }
+    if (matchedWait !== null) {
+      pauseWaitDurations.push(matchedWait);
+    } else {
+      if (superseded) pauseWaitSuperseded += 1;
+      pauseWaitMissing += 1;
+    }
   }
 
   // 3. 汇总 CI 首轮通过率、修订统计、人工介入与合入交叉表
@@ -741,13 +862,18 @@ export function aggregateMetrics({ events = [], metadata = {}, invalidLines = 0 
     if (vals.length || miss) reviewerExecSummary[r] = summarizeDuration(vals, miss);
   }
 
-  const okDeployGroups = [...deployGroups.values()].filter((g) => g.ok);
+  const allDeployGroups = [...deployGroups.values()];
+  const okDeployGroups = allDeployGroups.filter(isDeployGroupAccepted);
+  const failedDeployments = allDeployGroups.filter((g) => g.verify_accepted_failed || g.deploy_executed_failed).length;
+  const unverifiedDeployments = allDeployGroups.filter((g) => !isDeployGroupAccepted(g) && !g.verify_accepted_failed && !g.deploy_executed_failed).length;
   const multiPrDeployments = okDeployGroups.filter((g) => g.prs.size > 1).length;
   const missingNotes = [];
   if (selftest.sessions_collection_failed > 0) missingNotes.push(`自测统计采集失败 ${selftest.sessions_collection_failed} 次`);
   if (selftest.sessions_fallback_plain > 0) missingNotes.push(`自测回退原 CI 路径 ${selftest.sessions_fallback_plain} 次（不计入耗时）`);
   if (e2eBuckets.merge_to_deploy_accepted_ms.missing > 0) missingNotes.push(`部署验收缺失 ${e2eBuckets.merge_to_deploy_accepted_ms.missing} 个 Issue`);
-  if (pauseWaitMissing > 0) missingNotes.push(`暂停等待未匹配到重新派发 ${pauseWaitMissing} 次`);
+  if (failedDeployments > 0) missingNotes.push(`部署或核验失败 ${failedDeployments} 次（未计入验收耗时）`);
+  if (unverifiedDeployments > 0) missingNotes.push(`部署缺少独立验收记录 ${unverifiedDeployments} 次`);
+  if (pauseWaitMissing > 0) missingNotes.push(`暂停等待未匹配到同基线重新派发 ${pauseWaitMissing} 次（其中被新提交替代 ${pauseWaitSuperseded} 次）`);
   if (queueMissing > 0) missingNotes.push(`派发排队时间戳缺失 ${queueMissing} 次`);
 
   return {
@@ -763,6 +889,8 @@ export function aggregateMetrics({ events = [], metadata = {}, invalidLines = 0 
       issues_tracked: issues.size,
       prs_tracked: prs.size,
       deployments_total: okDeployGroups.length,
+      failed_deployments: failedDeployments,
+      unverified_deployments: unverifiedDeployments,
       multi_pr_deployments: multiPrDeployments,
       missing_notes: missingNotes,
     },
@@ -794,7 +922,12 @@ export function aggregateMetrics({ events = [], metadata = {}, invalidLines = 0 
       revisions_per_pr: prs.size > 0 ? Number((reviewRevisionsTotal / prs.size).toFixed(2)) : null,
     },
     timing_breakdown: {
-      pause_wait_ms: summarizeDuration(pauseWaitDurations, pauseWaitMissing),
+      pause_wait_ms: {
+        ...summarizeDuration(pauseWaitDurations, pauseWaitMissing),
+        superseded_count: pauseWaitSuperseded,
+      },
+      pause_by_reason: pauseByReason,
+      pause_by_reviewer: pauseByReviewer,
       dispatch_queue_ms: summarizeDuration(queueDurations, queueMissing),
       execution_ms: {
         overall: summarizeDuration(executionAll, executionMissing),

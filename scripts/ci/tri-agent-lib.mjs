@@ -2325,6 +2325,27 @@ export function formatEventSummaryMarkdown(events, { title = '三工具运行事
   return `${lines.join('\n')}\n`;
 }
 
+export function readTimingFileSafe(timingPath, { warn = (msg) => console.warn(msg) } = {}) {
+  const empty = { exit_code: null, duration_ms: null, started_at_utc: null, completed_at_utc: null };
+  if (!timingPath || !existsSync(timingPath)) return empty;
+  try {
+    const raw = JSON.parse(readFileSync(timingPath, 'utf8'));
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      warn(`::warning::计时文件内容无效（已降级忽略）：${timingPath}`);
+      return empty;
+    }
+    return {
+      exit_code: intOrNull(raw.exit_code),
+      duration_ms: nonNegIntOrNull(raw.duration_ms),
+      started_at_utc: isoUtcOrNull(raw.started_at_utc),
+      completed_at_utc: isoUtcOrNull(raw.completed_at_utc),
+    };
+  } catch (error) {
+    warn(`::warning::读取计时文件失败（已降级忽略）：${error.message}`);
+    return empty;
+  }
+}
+
 export function appendEventsStepSummaryBestEffort(eventsOrFile, {
   summaryFile = process.env.GITHUB_STEP_SUMMARY,
   title = '三工具运行事件摘要',
@@ -2496,6 +2517,15 @@ async function main() {
         }
       }
     }
+    if (!detail || typeof detail !== 'object' || Array.isArray(detail)) detail = {};
+    if (args['exit-code'] !== undefined && args['exit-code'] !== '') {
+      const codeNum = intOrNull(args['exit-code']);
+      if (codeNum !== null) detail.exit_code = codeNum;
+    }
+    if (args.job) detail.job = String(args.job);
+    if (args['started-at-utc']) detail.started_at_utc = String(args['started-at-utc']);
+    if (args['completed-at-utc']) detail.completed_at_utc = String(args['completed-at-utc']);
+    if (args['pause-reason']) detail.pause_reason = String(args['pause-reason']);
     const result = appendEventBestEffort(args.file, {
       event: args.event,
       issue: args.issue,
@@ -2539,6 +2569,104 @@ async function main() {
       }
     } catch (error) {
       console.warn(`::warning::生成自测摘要事件失败（已降级忽略）：${error.message}`);
+      if (!bestEffort) throw error;
+    }
+    return;
+  }
+  if (command === 'record-agent-events') {
+    const bestEffort = Boolean(args['best-effort']);
+    try {
+      const timing = readTimingFileSafe(args['timing-file']);
+      const eventsFile = args.file || process.env.TRI_AGENT_EVENTS_FILE || '';
+      const phase = args.phase || '';
+      const stage = args.stage || '';
+      const job = args.job || stage || '';
+      const builder = args.builder || null;
+      const triggerType = args['trigger-type'] || null;
+
+      if (args['stats-file'] && phase === 'code' && AGENTS.includes(builder)) {
+        const expected = args.expected === true || String(args.expected || '').toLowerCase() === 'enabled' || String(args.expected || '').toLowerCase() === 'true';
+        const ev = buildSelftestEventFromFile(args['stats-file'], {
+          stage: stage || 'build',
+          issue: args.issue,
+          pr: args.pr,
+          head_sha: args.sha,
+          builder,
+          trigger_type: triggerType,
+          run_id: args['run-id'],
+          run_attempt: args['run-attempt'],
+        }, { expected });
+        const stRes = appendEventBestEffort(eventsFile, ev);
+        if (!stRes.ok && !stRes.skipped && !bestEffort) throw new Error(stRes.error || '写入自测事件失败');
+      }
+
+      let outcome = args.outcome ? String(args.outcome) : '';
+      if (!outcome) {
+        if (timing.exit_code === 0) outcome = 'ok';
+        else if (timing.exit_code === 10) outcome = 'login_required';
+        else if (timing.exit_code === 11) outcome = 'quota_exhausted';
+        else outcome = 'failed';
+      }
+
+      const detail = {
+        exit_code: timing.exit_code,
+        job: job || null,
+        started_at_utc: timing.started_at_utc,
+        completed_at_utc: timing.completed_at_utc,
+      };
+      if (stage === 'deploy') {
+        detail.deployed_sha = args['deployed-sha'] || null;
+        detail.previous_sha = args['previous-sha'] || null;
+        detail.force_skip = args['force-skip'] === true || String(args['force-skip'] || '').toLowerCase() === 'true';
+      }
+
+      const stageRes = appendEventBestEffort(eventsFile, {
+        event: 'stage_completed',
+        phase,
+        stage,
+        actor_type: stage === 'deploy' ? 'human' : 'bot',
+        issue: args.issue,
+        pr: args.pr,
+        head_sha: args.sha,
+        builder,
+        trigger_type: triggerType,
+        run_id: args['run-id'],
+        run_attempt: args['run-attempt'],
+        duration_ms: timing.duration_ms,
+        outcome,
+        detail,
+      });
+      if (!stageRes.ok && !stageRes.skipped && !bestEffort) throw new Error(stageRes.error || '写入阶段事件失败');
+
+      if (stage !== 'deploy' && (timing.exit_code === 10 || timing.exit_code === 11)) {
+        const pauseReason = timing.exit_code === 10 ? 'login_required' : 'quota_exhausted';
+        const pauseRes = appendEventBestEffort(eventsFile, {
+          event: 'quota_paused',
+          phase,
+          stage,
+          actor_type: 'bot',
+          issue: args.issue,
+          pr: args.pr,
+          head_sha: args.sha,
+          builder,
+          trigger_type: triggerType,
+          run_id: args['run-id'],
+          run_attempt: args['run-attempt'],
+          outcome: pauseReason,
+          detail: {
+            pause_reason: pauseReason,
+            exit_code: timing.exit_code,
+            job: job || null,
+          },
+        });
+        if (!pauseRes.ok && !pauseRes.skipped && !bestEffort) throw new Error(pauseRes.error || '写入暂停事件失败');
+      }
+
+      if (args['summary-title']) {
+        appendEventsStepSummaryBestEffort(eventsFile, { title: String(args['summary-title']) });
+      }
+    } catch (error) {
+      console.warn(`::warning::记录运行事件失败（已降级忽略）：${error.message}`);
       if (!bestEffort) throw error;
     }
     return;

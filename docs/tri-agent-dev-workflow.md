@@ -390,7 +390,9 @@ node scripts/ci/tri-agent-metrics.mjs \
 聚合口径边界：
 - **重复导入去重**：按事件规范化 JSON 去重，输出 `duplicate_events_dropped`；
 - **工作流重跑取舍**：按 `(run_id, stage, event, issue, pr, head_sha, reviewer, detail.job)` 分组，仅保留最高 `run_attempt`，避免重跑单个 Job 覆盖其他未重跑 Job；
-- **耗时拆分**：区分「暂停等待（`quota_paused`/`review_paused` → 下次重新派发）」「派发排队（`workflow_runs.run_started_at - created_at`）」与「实际执行（`stage_completed.duration_ms`）」；无法获知外部额度恢复时刻时统一统计为暂停等待时长；
+- **耗时拆分**：区分「暂停等待（按评审运行/尝试/PR/阶段/HEAD 合并同次 `quota_paused`/`review_paused` 并保留原因与 Reviewer 明细；仅匹配同一 PR/阶段/HEAD 的后续补审，被新提交替代时标记失效缺失）」「派发排队（`workflow_runs.run_started_at - created_at`）」与「实际执行（`stage_completed.duration_ms`）」；无法获知外部额度恢复时刻时统一统计为暂停等待时长；
+- **最终提交双批准与部署验收口径**：最终双批准先按 `(pr, head_sha)` 存储，仅按合入时的 PR HEAD（绝不用 squash `merge_commit_sha` 代替）匹配并汇总到 Issue；部署执行（`deploy` Job 的 `stage_completed`）与生产验收（`verify-issues` 的 `deploy_accepted` 或带明确成功状态及 `accepted_at` 的 `deployments` 元数据）严格分离，失败/未完成/缺少 `accepted_at` 均不计入验收耗时（绝不用 `created_at` 代替）；
+- **旁路降级与隔离**：`build`/`ci-fix`/`revise` 与 `deploy` 计时文件均以受保护写入 JSON（失败仅告警，绝不覆盖原退出码或 `login`/`quota` 输出），事件步骤经 `tri-agent-lib.mjs record-agent-events` 旁路记录且在 `working-directory: ${{ runner.temp }}` 下执行（避免直接加载临时 env 或在待审工作区运行内联脚本）；
 - **一次部署关联多 PR**：按 `run_id`（或 `deployed_sha`）计为一次部署并统计 `multi_pr_deployments`，同时将验收时间传播给该次部署包含的全部关联 PR/Issue；免部署（`no_deploy`）Issue 不计入部署验收缺失；
 - **缺值标缺**：缺失字段显式计入 `missing_count` 并在报告中标注「缺失」，严禁按 `0` 参与中位数/P90 计算；
 - **观测值与归因**：自测耗时、CI 首轮通过率、自动修复次数与端到端耗时均作为直接观测值输出，净收益归因留作复盘分析结论。

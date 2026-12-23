@@ -510,7 +510,25 @@ test('工作流 YAML 契约：按 Job 独立上传轻量事件 Artifact、隔离
   }
   const devText = readFileSync(join(REPO_ROOT, '.github/workflows/tri-agent-dev.yml'), 'utf8');
   assert.match(devText, /--builder-test-stats-out "\$\{RUNNER_TEMP\}\/builder-selftest-stats\.json"/);
-  assert.match(devText, /summarize-events/);
+  assert.match(devText, /record-agent-events/);
+  assert.doesNotMatch(devText, /timing\.env/);
+  const devWf = loadYaml(devText);
+  for (const [jobName, stepName] of [
+    ['build', '记录构建与自测运行事件'],
+    ['ci-fix', '记录 CI 自修运行事件'],
+    ['revise', '记录修订与自测运行事件'],
+  ]) {
+    const step = devWf.jobs[jobName].steps.find((s) => s.name === stepName);
+    assert.ok(step, `${jobName} 缺少 ${stepName}`);
+    assert.equal(step['working-directory'], '${{ runner.temp }}');
+    assert.doesNotMatch(step.run, /node -e/);
+  }
+  const deployWf = loadYaml(readFileSync(join(REPO_ROOT, '.github/workflows/deploy.yml'), 'utf8'));
+  const deployEventStep = deployWf.jobs.deploy.steps.find((s) => s.name === '记录部署执行事件');
+  assert.ok(deployEventStep);
+  assert.match(deployEventStep.run, /record-agent-events/);
+  assert.match(deployEventStep.run, /--stage deploy/);
+  assert.doesNotMatch(deployEventStep.run, /deploy_accepted/);
 });
 
 test('prepare() review_pr 事件：记录 manual_review_pr 与本地人工提交 manual_push（零额外 API）', async (t) => {
@@ -642,4 +660,161 @@ test('控制面降级：archive 与 runDeployPrecheck 在 eventsFile 不可写�
   });
   assert.equal(pre.ok, true);
   assert.equal(pre.outcome, 'pass');
+});
+
+test('工作流脚本级回归：计时文件不可写时保留 build/ci-fix/revise 与 deploy 原始退出码及 login/quota 标记', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-timing-degrade-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const control = join(dir, 'control');
+  const work = join(dir, 'work');
+  const deployDir = join(work, 'deploy');
+  mkdirSync(control, { recursive: true });
+  mkdirSync(deployDir, { recursive: true });
+  writeFileSync(join(control, 'run-agent.sh'), '#!/usr/bin/env bash\nexit "${AGENT_EXIT:-0}"\n');
+  writeFileSync(join(deployDir, 'deploy.sh'), '#!/usr/bin/env bash\nexit "${DEPLOY_EXIT:-0}"\n');
+  spawnSync('chmod', ['+x', join(control, 'run-agent.sh'), join(deployDir, 'deploy.sh')]);
+
+  const devWf = loadYaml(readFileSync(join(REPO_ROOT, '.github/workflows/tri-agent-dev.yml'), 'utf8'));
+  const deployWf = loadYaml(readFileSync(join(REPO_ROOT, '.github/workflows/deploy.yml'), 'utf8'));
+
+  // 1) build / ci-fix / revise：把 *-timing.json 预先建为目录以触发写入失败（EISDIR）
+  for (const [jobName, timingName, stepPrefix, cases] of [
+    ['build', 'build-timing.json', '运行 Builder（', [[0, ''], [10, 'login=true\n'], [11, 'quota=true\n']]],
+    ['ci-fix', 'cifix-timing.json', '运行 Builder 执行 CI 自修', [[0, ''], [11, 'quota=true\n']]],
+    ['revise', 'revise-timing.json', '运行 Builder 原地修订', [[0, ''], [11, 'quota=true\n']]],
+  ]) {
+    const step = devWf.jobs[jobName].steps.find((s) => s.name?.startsWith(stepPrefix));
+    assert.ok(step, jobName);
+    const runnerTemp = join(dir, `rt-${jobName}`);
+    mkdirSync(join(runnerTemp, timingName), { recursive: true });
+    mkdirSync(join(runnerTemp, 'control'), { recursive: true });
+    writeFileSync(join(runnerTemp, 'control/run-agent.sh'), '#!/usr/bin/env bash\nexit "${AGENT_EXIT:-0}"\n');
+    for (const [exitCode, expectedOutput] of cases) {
+      const ghOut = join(dir, `out-${jobName}-${exitCode}`);
+      writeFileSync(ghOut, '');
+      const finalRun = spawnSync('bash', ['-eo', 'pipefail', '-c', step.run], {
+        cwd: work,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          RUNNER_TEMP: runnerTemp,
+          GITHUB_WORKSPACE: work,
+          GITHUB_OUTPUT: ghOut,
+          GITHUB_RUN_ID: '100',
+          GITHUB_RUN_ATTEMPT: '1',
+          BUILDER: 'opencode',
+          PHASE: 'code',
+          AGENT_EXIT: String(exitCode),
+        },
+      });
+      assert.equal(finalRun.status, exitCode, `${jobName} exit=${exitCode} stderr=${finalRun.stderr}`);
+      assert.equal(readFileSync(ghOut, 'utf8'), expectedOutput, `${jobName} GITHUB_OUTPUT`);
+      assert.match(finalRun.stderr, /计时文件失败（已降级忽略）/);
+    }
+  }
+
+  // 2) deploy.yml release：deploy-timing.json 不可写时保留原退出码 0 与 7
+  const releaseStep = deployWf.jobs.deploy.steps.find((s) => s.id === 'release');
+  assert.ok(releaseStep);
+  const deployRunnerTemp = join(dir, 'rt-deploy');
+  mkdirSync(join(deployRunnerTemp, 'deploy-timing.json'), { recursive: true });
+  for (const deployExit of [0, 7]) {
+    const ghOut = join(dir, `out-deploy-${deployExit}`);
+    writeFileSync(ghOut, '');
+    const res = spawnSync('bash', ['-eo', 'pipefail', '-c', releaseStep.run], {
+      cwd: work,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        RUNNER_TEMP: deployRunnerTemp,
+        GITHUB_WORKSPACE: work,
+        GITHUB_OUTPUT: ghOut,
+        GITHUB_RUN_ID: '200',
+        GITHUB_RUN_ATTEMPT: '1',
+        CONFIRMED_SHA: SHA_A,
+        PRECHECK_BASE_SHA: SHA_A,
+        TARGET_SHA: SHA_A,
+        HAS_DISCUSS_KEY: 'false',
+        SKIP_TESTS: 'false',
+        SKIP_AGENTS: 'false',
+        SITE_URL: '',
+        DEPLOY_EXIT: String(deployExit),
+      },
+    });
+    assert.equal(res.status, deployExit, `deploy exit=${deployExit} stderr=${res.stderr}`);
+    assert.equal(readFileSync(ghOut, 'utf8'), '');
+    assert.match(res.stderr, /写入 deploy 计时文件失败（已降级忽略）/);
+  }
+});
+
+test('CLI record-agent-events：正常写入自测/阶段/暂停事件，损坏计时或不可写路径安全降级', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-record-agent-events-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const eventsFile = join(dir, 'events.jsonl');
+  const timingFile = join(dir, 'timing.json');
+  const statsFile = join(dir, 'stats.json');
+  const summaryFile = join(dir, 'summary.md');
+  writeFileSync(timingFile, JSON.stringify({
+    exit_code: 11,
+    duration_ms: 12340,
+    started_at_utc: '2026-12-23T08:00:00Z',
+    completed_at_utc: '2026-12-23T08:00:12Z',
+  }));
+  writeFileSync(statsFile, JSON.stringify({
+    schema: 1,
+    status: 'ok',
+    calls: 2,
+    total_duration_ms: 400,
+    queue_wait_ms: 50,
+    pass_count: 1,
+    test_failed_count: 1,
+    busy_count: 0,
+    other_count: 0,
+    by_op: { 'js-check': { calls: 1, pass: 1, test_failed: 0, busy: 0, other: 0, duration_ms: 100, queue_wait_ms: 50 }, 'test-file': { calls: 1, pass: 0, test_failed: 1, busy: 0, other: 0, duration_ms: 300, queue_wait_ms: null } },
+  }));
+
+  const ok = spawnSync(process.execPath, [
+    join(REPO_ROOT, 'scripts/ci/tri-agent-lib.mjs'),
+    'record-agent-events',
+    '--file', eventsFile,
+    '--timing-file', timingFile,
+    '--stats-file', statsFile,
+    '--expected', 'enabled',
+    '--phase', 'code',
+    '--stage', 'build',
+    '--job', 'build',
+    '--issue', '304',
+    '--pr', '307',
+    '--sha', SHA_A,
+    '--builder', 'opencode',
+    '--trigger-type', 'auto_issue',
+    '--summary-title', '测试构建摘要',
+    '--best-effort',
+  ], { encoding: 'utf8', env: { ...process.env, GITHUB_STEP_SUMMARY: summaryFile, GITHUB_RUN_ID: '888', GITHUB_RUN_ATTEMPT: '1' } });
+  assert.equal(ok.status, 0, ok.stderr);
+  const evs = readJsonl(eventsFile);
+  assert.equal(evs.length, 3);
+  assert.deepEqual(evs.map((e) => e.event), ['builder_selftest_summary', 'stage_completed', 'quota_paused']);
+  assert.ok(evs.every((e) => validateEvent(e).ok));
+  assert.equal(evs[1].duration_ms, 12340);
+  assert.equal(evs[1].outcome, 'quota_exhausted');
+  assert.match(readFileSync(summaryFile, 'utf8'), /测试构建摘要/);
+
+  // 损坏计时文件 + 不可写事件路径（目录）：必须退出 0 并打印告警
+  const badTiming = join(dir, 'bad-timing.json');
+  writeFileSync(badTiming, '{not-json');
+  const degraded = spawnSync(process.execPath, [
+    join(REPO_ROOT, 'scripts/ci/tri-agent-lib.mjs'),
+    'record-agent-events',
+    '--file', dir,
+    '--timing-file', badTiming,
+    '--phase', 'deploy',
+    '--stage', 'deploy',
+    '--job', 'deploy',
+    '--sha', SHA_A,
+    '--outcome', 'ok',
+    '--best-effort',
+  ], { encoding: 'utf8' });
+  assert.equal(degraded.status, 0, degraded.stderr);
+  assert.match(degraded.stderr, /降级忽略/);
 });

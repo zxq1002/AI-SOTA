@@ -215,10 +215,8 @@ jobs:
           SKIP_AGENTS: ${{ inputs.skip_agents }}
         run: |
           set -euo pipefail
-          started_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          started_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ || true)
           started=$SECONDS
-          echo "started_at_utc=${started_at_utc}" >> "$GITHUB_OUTPUT"
-          echo "started_epoch=${started}" >> "$GITHUB_OUTPUT"
           if [ -z "$CONFIRMED_SHA" ]; then
             [[ "$PRECHECK_BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "缺少预检基线，请核对并填写 target_sha" >&2; exit 1; }
             export EXPECTED_RUNNING_SHA="$PRECHECK_BASE_SHA"
@@ -232,8 +230,13 @@ jobs:
           fi
           code=0
           ./deploy/deploy.sh "${args[@]}" || code=$?
-          echo "duration_ms=$(( (SECONDS - started) * 1000 ))" >> "$GITHUB_OUTPUT"
-          echo "completed_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+          duration_ms=$(( (SECONDS - started) * 1000 ))
+          completed_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ || true)
+          {
+            printf '{"exit_code":%s,"duration_ms":%s,"started_at_utc":"%s","completed_at_utc":"%s"}\n' \
+              "$code" "$duration_ms" "$started_at_utc" "$completed_at_utc" \
+              > "$RUNNER_TEMP/deploy-timing.json"
+          } 2>/dev/null || echo "::warning::写入 deploy 计时文件失败（已降级忽略）" >&2
           exit "$code"
 
       - name: 记录部署执行事件
@@ -242,29 +245,25 @@ jobs:
           DEPLOY_OUTCOME: ${{ steps.release.outcome }}
           DEPLOYED_SHA: ${{ steps.release.outputs.accepted_sha || inputs.target_sha || github.sha }}
           PREVIOUS_SHA: ${{ steps.release.outputs.previous_accepted_sha || needs.precheck.outputs.previous_sha }}
-          DURATION_MS: ${{ steps.release.outputs.duration_ms }}
-          STARTED_AT_UTC: ${{ steps.release.outputs.started_at_utc }}
-          COMPLETED_AT_UTC: ${{ steps.release.outputs.completed_at_utc }}
           SKIP_MANUAL_VERIFICATION: ${{ inputs.skip_manual_verification }}
         run: |
           if [ ! -f scripts/ci/tri-agent-lib.mjs ]; then exit 0; fi
-          events_file="$RUNNER_TEMP/tri-agent-events.jsonl"
           outcome="failed"
           [ "$DEPLOY_OUTCOME" = "success" ] && outcome="ok"
-          detail=$(node -e 'console.log(JSON.stringify({ deployed_sha: process.env.DEPLOYED_SHA || null, previous_sha: process.env.PREVIOUS_SHA || null, force_skip: process.env.SKIP_MANUAL_VERIFICATION === "true", started_at_utc: process.env.STARTED_AT_UTC || null, completed_at_utc: process.env.COMPLETED_AT_UTC || null, job: "deploy" }))' || echo '{}')
-          node scripts/ci/tri-agent-lib.mjs record-event \
-            --file "$events_file" \
-            --event deploy_accepted \
+          node scripts/ci/tri-agent-lib.mjs record-agent-events \
+            --file "$RUNNER_TEMP/tri-agent-events.jsonl" \
+            --timing-file "$RUNNER_TEMP/deploy-timing.json" \
             --phase deploy \
             --stage deploy \
-            --actor-type human \
-            --trigger-type manual_deploy \
+            --job deploy \
             --sha "$DEPLOYED_SHA" \
-            --duration-ms "$DURATION_MS" \
+            --trigger-type manual_deploy \
             --outcome "$outcome" \
-            --detail-json "$detail" \
+            --deployed-sha "$DEPLOYED_SHA" \
+            --previous-sha "$PREVIOUS_SHA" \
+            --force-skip "$SKIP_MANUAL_VERIFICATION" \
+            --summary-title "Deploy 发布事件摘要" \
             --best-effort || true
-          node scripts/ci/tri-agent-lib.mjs summarize-events --file "$events_file" --title "Deploy 发布事件摘要" || true
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

@@ -195,3 +195,110 @@ test('CLI：tri-agent-metrics.mjs 端到端读取目录并输出 Markdown/JSON',
   assert.equal(parsed.data_quality.invalid_lines, 1);
   assert.match(readFileSync(mdOut, 'utf8'), /三工具研发流水线效能聚合报告/);
 });
+
+test('P2 回归：同次暂停合并且严格按 PR/阶段/HEAD 匹配恢复（新提交替代则标失效缺失）', () => {
+  // 场景 A：同一次 run/attempt/HEAD 的 quota_paused（0m）与 review_paused（1m）合并为 1 个周期，30m 同 HEAD 重派 → 1 样本 30min
+  const merged = aggregateMetrics({
+    events: [
+      buildEvent({ ts_utc: '2026-12-23T01:00:00Z', event: 'quota_paused', issue: 304, pr: 307, head_sha: SHA_1, phase: 'code', stage: 'review', actor_type: 'bot', reviewer: 'codex', run_id: 100, run_attempt: 1, outcome: 'quota_exhausted', detail: { pause_reason: 'quota_exhausted', job: 'review' } }),
+      buildEvent({ ts_utc: '2026-12-23T01:01:00Z', event: 'review_paused', issue: 304, pr: 307, head_sha: SHA_1, phase: 'code', stage: 'archive', actor_type: 'bot', run_id: 100, run_attempt: 1, outcome: 'partial_receipt', detail: { pause_reason: 'partial_receipt', job: 'archive' } }),
+      buildEvent({ ts_utc: '2026-12-23T01:30:00Z', event: 'run_prepared', issue: 304, pr: 307, head_sha: SHA_1, phase: 'code', stage: 'review', actor_type: 'human', run_id: 101, run_attempt: 1, outcome: 'ok', detail: { workflow_action: 'review_pr', job: 'prepare' } }),
+    ],
+  });
+  assert.equal(merged.timing_breakdown.pause_wait_ms.count, 1);
+  assert.equal(merged.timing_breakdown.pause_wait_ms.total_ms, 30 * 60_000);
+  assert.equal(merged.timing_breakdown.pause_wait_ms.missing_count, 0);
+  assert.equal(merged.timing_breakdown.pause_wait_ms.superseded_count, 0);
+  assert.equal(merged.timing_breakdown.pause_by_reason.quota_exhausted, 1);
+  assert.equal(merged.timing_breakdown.pause_by_reason.partial_receipt, 1);
+  assert.equal(merged.timing_breakdown.pause_by_reviewer.codex, 1);
+
+  // 场景 B：同一 PR 的重派 HEAD 换成 SHA_2 → 不得计作恢复，标失效缺失
+  const superseded = aggregateMetrics({
+    events: [
+      buildEvent({ ts_utc: '2026-12-23T01:00:00Z', event: 'quota_paused', issue: 304, pr: 307, head_sha: SHA_1, phase: 'code', stage: 'review', actor_type: 'bot', reviewer: 'codex', run_id: 100, run_attempt: 1, outcome: 'quota_exhausted', detail: { pause_reason: 'quota_exhausted', job: 'review' } }),
+      buildEvent({ ts_utc: '2026-12-23T01:01:00Z', event: 'review_paused', issue: 304, pr: 307, head_sha: SHA_1, phase: 'code', stage: 'archive', actor_type: 'bot', run_id: 100, run_attempt: 1, outcome: 'partial_receipt', detail: { pause_reason: 'partial_receipt', job: 'archive' } }),
+      buildEvent({ ts_utc: '2026-12-23T01:30:00Z', event: 'run_prepared', issue: 304, pr: 307, head_sha: SHA_2, phase: 'code', stage: 'review', actor_type: 'human', run_id: 102, run_attempt: 1, outcome: 'ok', detail: { workflow_action: 'review_pr', job: 'prepare' } }),
+    ],
+  });
+  assert.equal(superseded.timing_breakdown.pause_wait_ms.count, 0);
+  assert.equal(superseded.timing_breakdown.pause_wait_ms.missing_count, 1);
+  assert.equal(superseded.timing_breakdown.pause_wait_ms.superseded_count, 1);
+});
+
+test('P2 回归：最终双批准严格匹配合入 PR HEAD，不使用旧提交批准或 squash merge SHA', () => {
+  // 旧提交 SHA_1 已批准，10 分钟后合入 SHA_2（squash merge_commit_sha 为 SHA_3），SHA_2 缺少批准 → 标缺
+  const missingApproval = aggregateMetrics({
+    events: [
+      buildEvent({ ts_utc: '2026-12-23T01:00:00Z', event: 'review_archived', issue: 304, pr: 307, head_sha: SHA_1, phase: 'code', stage: 'archive', actor_type: 'bot', reviewer: null, run_id: 200, run_attempt: 1, outcome: 'approved', detail: { job: 'archive' } }),
+      buildEvent({ ts_utc: '2026-12-23T01:10:00Z', event: 'pr_merged', issue: 304, pr: 307, head_sha: SHA_2, phase: 'code', stage: 'auto_merge', actor_type: 'bot', run_id: 201, run_attempt: 1, outcome: 'merged', detail: { merge_mode: 'auto', merge_commit_sha: SHA_3, job: 'merge-approved' } }),
+    ],
+  });
+  assert.equal(missingApproval.end_to_end_latency.final_dual_approve_to_merge_ms.count, 0);
+  assert.equal(missingApproval.end_to_end_latency.final_dual_approve_to_merge_ms.missing_count, 1);
+  assert.equal(missingApproval.end_to_end_latency.issue_to_final_dual_approve_ms.count, 0);
+
+  // 补齐合入 PR HEAD（SHA_2）的双批准（1:05），且 squash merge SHA（SHA_3）另有记录也不影响匹配 → 样本为 5 分钟
+  const matched = aggregateMetrics({
+    events: [
+      buildEvent({ ts_utc: '2026-12-23T01:00:00Z', event: 'review_archived', issue: 304, pr: 307, head_sha: SHA_1, phase: 'code', stage: 'archive', actor_type: 'bot', reviewer: null, run_id: 200, run_attempt: 1, outcome: 'approved', detail: { job: 'archive' } }),
+      buildEvent({ ts_utc: '2026-12-23T01:05:00Z', event: 'review_archived', issue: 304, pr: 307, head_sha: SHA_2, phase: 'code', stage: 'archive', actor_type: 'bot', reviewer: null, run_id: 201, run_attempt: 1, outcome: 'approved', detail: { job: 'archive' } }),
+      buildEvent({ ts_utc: '2026-12-23T01:10:00Z', event: 'pr_merged', issue: 304, pr: 307, head_sha: SHA_2, phase: 'code', stage: 'auto_merge', actor_type: 'bot', run_id: 202, run_attempt: 1, outcome: 'merged', detail: { merge_mode: 'auto', merge_commit_sha: SHA_3, job: 'merge-approved' } }),
+    ],
+  });
+  assert.equal(matched.end_to_end_latency.final_dual_approve_to_merge_ms.count, 1);
+  assert.equal(matched.end_to_end_latency.final_dual_approve_to_merge_ms.median_ms, 5 * 60_000);
+});
+
+test('P2 回归：部署执行与生产验收严格分离，失败/未完成/仅 created_at 均不计成功验收', () => {
+  const mergeEv = buildEvent({ ts_utc: '2026-12-23T01:00:00Z', event: 'pr_merged', issue: 304, pr: 307, head_sha: SHA_1, phase: 'code', stage: 'auto_merge', actor_type: 'bot', run_id: 300, run_attempt: 1, outcome: 'merged', detail: { merge_mode: 'auto', merge_commit_sha: SHA_2, job: 'merge-approved' } });
+
+  // 1) metadata.deployments 仅 state=failure + created_at
+  const metaFailed = aggregateMetrics({
+    events: [mergeEv],
+    metadata: {
+      deployments: [{ run_id: 400, state: 'failure', created_at: '2026-12-23T01:20:00Z', associated_issues: [304], associated_prs: [307] }],
+    },
+  });
+  assert.equal(metaFailed.data_quality.deployments_total, 0);
+  assert.equal(metaFailed.data_quality.failed_deployments, 1);
+  assert.equal(metaFailed.end_to_end_latency.merge_to_deploy_accepted_ms.count, 0);
+  assert.equal(metaFailed.end_to_end_latency.merge_to_deploy_accepted_ms.missing_count, 1);
+
+  // 2) metadata.deployments state=success 但缺 accepted_at（只有 created_at）→ 绝不能用 created_at 补齐
+  const metaNoAcceptedAt = aggregateMetrics({
+    events: [mergeEv],
+    metadata: {
+      deployments: [{ run_id: 401, state: 'success', created_at: '2026-12-23T01:20:00Z', associated_issues: [304], associated_prs: [307] }],
+    },
+  });
+  assert.equal(metaNoAcceptedAt.data_quality.deployments_total, 0);
+  assert.equal(metaNoAcceptedAt.data_quality.unverified_deployments, 1);
+  assert.equal(metaNoAcceptedAt.end_to_end_latency.merge_to_deploy_accepted_ms.count, 0);
+  assert.equal(metaNoAcceptedAt.end_to_end_latency.merge_to_deploy_accepted_ms.missing_count, 1);
+
+  // 3) 同一 Run 的 deploy 报 ok，但 verify-issues 报 failed → 0 次验收成功
+  const deployOkVerifyFailed = aggregateMetrics({
+    events: [
+      mergeEv,
+      buildEvent({ ts_utc: '2026-12-23T01:20:00Z', event: 'stage_completed', issue: 304, pr: 307, head_sha: SHA_2, phase: 'deploy', stage: 'deploy', actor_type: 'human', run_id: 402, run_attempt: 1, outcome: 'ok', detail: { deployed_sha: SHA_2, job: 'deploy' } }),
+      buildEvent({ ts_utc: '2026-12-23T01:25:00Z', event: 'deploy_accepted', issue: 304, pr: 307, head_sha: SHA_2, phase: 'deploy', stage: 'deploy', actor_type: 'bot', run_id: 402, run_attempt: 1, outcome: 'failed', detail: { deployed_sha: SHA_2, job: 'verify-issues' } }),
+    ],
+  });
+  assert.equal(deployOkVerifyFailed.data_quality.deployments_total, 0);
+  assert.equal(deployOkVerifyFailed.data_quality.failed_deployments, 1);
+  assert.equal(deployOkVerifyFailed.end_to_end_latency.merge_to_deploy_accepted_ms.count, 0);
+  assert.equal(deployOkVerifyFailed.end_to_end_latency.merge_to_deploy_accepted_ms.missing_count, 1);
+
+  // 4) 仅 deploy 执行 ok（或旧 deploy Job 的 deploy_accepted），无 verify-issues 验收 → 不得计作生产验收成功
+  const deployOnly = aggregateMetrics({
+    events: [
+      mergeEv,
+      buildEvent({ ts_utc: '2026-12-23T01:20:00Z', event: 'deploy_accepted', issue: 304, pr: 307, head_sha: SHA_2, phase: 'deploy', stage: 'deploy', actor_type: 'human', run_id: 403, run_attempt: 1, outcome: 'ok', detail: { deployed_sha: SHA_2, job: 'deploy' } }),
+    ],
+  });
+  assert.equal(deployOnly.data_quality.deployments_total, 0);
+  assert.equal(deployOnly.data_quality.unverified_deployments, 1);
+  assert.equal(deployOnly.end_to_end_latency.merge_to_deploy_accepted_ms.count, 0);
+  assert.equal(deployOnly.end_to_end_latency.merge_to_deploy_accepted_ms.missing_count, 1);
+});
