@@ -2157,10 +2157,12 @@ export function appendEventBestEffort(filePath, input, { now, warn = (msg) => co
 }
 
 export function buildSelftestEventFromFile(statsPath, baseFields = {}, { expected = false, now } = {}) {
+  const stage = baseFields.stage || 'build';
+  const job = baseFields.job || stage || null;
   const base = {
     event: 'builder_selftest_summary',
     phase: 'code',
-    stage: baseFields.stage || 'build',
+    stage,
     actor_type: 'bot',
     issue: baseFields.issue,
     pr: baseFields.pr,
@@ -2191,6 +2193,7 @@ export function buildSelftestEventFromFile(statsPath, baseFields = {}, { expecte
       duration_ms: totalDuration,
       outcome: 'ok',
       detail: {
+        job,
         stats_status: calls > 0 ? 'ok' : 'no_calls',
         calls,
         total_duration_ms: totalDuration,
@@ -2212,6 +2215,7 @@ export function buildSelftestEventFromFile(statsPath, baseFields = {}, { expecte
       duration_ms: 0,
       outcome: 'ok',
       detail: {
+        job,
         stats_status: 'no_calls',
         calls: 0,
         total_duration_ms: 0,
@@ -2231,6 +2235,7 @@ export function buildSelftestEventFromFile(statsPath, baseFields = {}, { expecte
       duration_ms: null,
       outcome: 'skipped',
       detail: {
+        job,
         stats_status: 'fallback_plain',
         calls: null,
         total_duration_ms: null,
@@ -2245,6 +2250,7 @@ export function buildSelftestEventFromFile(statsPath, baseFields = {}, { expecte
       duration_ms: null,
       outcome: 'collection_failed',
       detail: {
+        job,
         stats_status: 'collection_failed',
         calls: null,
         total_duration_ms: null,
@@ -2258,6 +2264,7 @@ export function buildSelftestEventFromFile(statsPath, baseFields = {}, { expecte
     duration_ms: null,
     outcome: 'skipped',
     detail: {
+      job,
       stats_status: 'fallback_plain',
       calls: null,
       total_duration_ms: null,
@@ -2555,6 +2562,7 @@ async function main() {
     try {
       const ev = buildSelftestEventFromFile(args['stats-file'], {
         stage: args.stage || 'build',
+        job: args.job || args.stage || null,
         issue: args.issue,
         pr: args.pr,
         head_sha: args.sha,
@@ -2588,6 +2596,7 @@ async function main() {
         const expected = args.expected === true || String(args.expected || '').toLowerCase() === 'enabled' || String(args.expected || '').toLowerCase() === 'true';
         const ev = buildSelftestEventFromFile(args['stats-file'], {
           stage: stage || 'build',
+          job: job || stage || null,
           issue: args.issue,
           pr: args.pr,
           head_sha: args.sha,

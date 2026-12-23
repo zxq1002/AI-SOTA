@@ -100,8 +100,10 @@ export function loadEventsFromPaths({ dir = '', files = [] } = {}) {
 
 /**
  * 1. 重复导入去重（按规范化 JSON）；
- * 2. 工作流重跑取舍：按 (run_id, stage, event, issue, pr, head_sha, reviewer, detail.job)
- *    分组，仅保留最高 run_attempt 的事件，避免重跑单个 Job 覆盖其他未重跑 Job。
+ * 2. 工作流重跑取舍：按 (run_id, detail.job) 分组，仅保留该 Job 最高 run_attempt
+ *    下的全部事件，避免重跑单个 Job 时保留旧尝试的失败/成功记录，同时保留同 Run
+ *    下其他未重跑 Job 的有效结果与最新尝试内的全部 PR/Issue 明细。
+ *    对缺少 detail.job 的历史事件回退至稳定维度分组（deploy_accepted 按 Run 归并）。
  */
 export function deduplicateAndResolveReruns(events) {
   const seen = new Set();
@@ -122,15 +124,15 @@ export function deduplicateAndResolveReruns(events) {
   const rerunRunIds = new Set();
   const groupKey = (ev) => {
     if (!Number.isSafeInteger(ev.run_id) || ev.run_id <= 0) return null;
+    const job = typeof ev.detail?.job === 'string' ? ev.detail.job.trim() : '';
+    if (job) return `${ev.run_id}|job:${job}`;
+    if (ev.event === 'deploy_accepted') return `${ev.run_id}|fallback:deploy_verify`;
     return [
       ev.run_id,
+      'fallback',
       ev.stage || '',
       ev.event || '',
-      ev.issue ?? '',
-      ev.pr ?? '',
-      ev.head_sha || '',
       ev.reviewer || '',
-      ev.detail?.job || '',
     ].join('|');
   };
 

@@ -14,6 +14,7 @@ import {
   formatMetricsMarkdown,
   loadEventsFromPaths,
 } from '../scripts/ci/tri-agent-metrics.mjs';
+import { emitDeployVerifyEvents } from '../scripts/ci/verify-deploy-issues.mjs';
 
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 const SHA_1 = '1'.repeat(40);
@@ -301,4 +302,207 @@ test('P2 回归：部署执行与生产验收严格分离，失败/未完成/仅
   assert.equal(deployOnly.data_quality.unverified_deployments, 1);
   assert.equal(deployOnly.end_to_end_latency.merge_to_deploy_accepted_ms.count, 0);
   assert.equal(deployOnly.end_to_end_latency.merge_to_deploy_accepted_ms.missing_count, 1);
+});
+
+function runWithGithubRunEnv(runId, runAttempt, fn) {
+  const prevRunId = process.env.GITHUB_RUN_ID;
+  const prevAttempt = process.env.GITHUB_RUN_ATTEMPT;
+  process.env.GITHUB_RUN_ID = String(runId);
+  process.env.GITHUB_RUN_ATTEMPT = String(runAttempt);
+  try {
+    return fn();
+  } finally {
+    if (prevRunId === undefined) delete process.env.GITHUB_RUN_ID;
+    else process.env.GITHUB_RUN_ID = prevRunId;
+    if (prevAttempt === undefined) delete process.env.GITHUB_RUN_ATTEMPT;
+    else process.env.GITHUB_RUN_ATTEMPT = prevAttempt;
+  }
+}
+
+test('P2 回归：deploy verify-issues 重跑按 (run_id, detail.job) 取最新尝试（先失败后成功、先成功后失败、同尝试失败否决）', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-metrics-rerun-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const mergePr292 = buildEvent({
+    ts_utc: '2026-12-23T01:00:00Z',
+    event: 'pr_merged',
+    issue: 291, pr: 292, head_sha: SHA_1,
+    phase: 'code', stage: 'auto_merge', actor_type: 'bot',
+    run_id: 801, run_attempt: 1, outcome: 'merged',
+    detail: { merge_mode: 'auto', merge_commit_sha: SHA_3, job: 'merge-approved' },
+  });
+  const mergePr294 = buildEvent({
+    ts_utc: '2026-12-23T01:05:00Z',
+    event: 'pr_merged',
+    issue: 293, pr: 294, head_sha: SHA_2,
+    phase: 'code', stage: 'auto_merge', actor_type: 'bot',
+    run_id: 802, run_attempt: 1, outcome: 'merged',
+    detail: { merge_mode: 'auto', merge_commit_sha: SHA_3, job: 'merge-approved' },
+  });
+  const closedEntries = [
+    {
+      issueNumber: 291,
+      closed: true,
+      pr: { number: 292, head: { sha: SHA_1 }, merge_commit_sha: SHA_3 },
+      includedPrs: [{ number: 292, head: { sha: SHA_1 }, merge_commit_sha: SHA_3 }],
+    },
+    {
+      issueNumber: 293,
+      closed: true,
+      pr: { number: 294, head: { sha: SHA_2 }, merge_commit_sha: SHA_3 },
+      includedPrs: [{ number: 294, head: { sha: SHA_2 }, merge_commit_sha: SHA_3 }],
+    },
+  ];
+
+  // 1) attempt 1 核验失败（无 PR，head_sha=部署 SHA）→ attempt 2 核验成功关单多 PR（含 PR，head_sha=PR HEAD），且保留未重跑 deploy job
+  const fileFailThenOk = join(dir, 'fail-then-ok.jsonl');
+  runWithGithubRunEnv(910, 1, () => {
+    emitDeployVerifyEvents({
+      eventsFile: fileFailThenOk,
+      deployedSha: SHA_3,
+      version: '1.80.0',
+      health: { http: { ok: false, status: 503 }, worker: { ok: true } },
+      failed: true,
+      issueNumbers: [291, 293],
+    });
+  });
+  runWithGithubRunEnv(910, 2, () => {
+    emitDeployVerifyEvents({
+      eventsFile: fileFailThenOk,
+      deployedSha: SHA_3,
+      version: '1.80.0',
+      health: { http: { ok: true, status: 200 }, worker: { ok: true } },
+      closedEntries,
+      failed: false,
+      issueNumbers: [291, 293],
+    });
+  });
+  const deploy910 = buildEvent({
+    ts_utc: '2026-12-23T01:20:00Z',
+    event: 'stage_completed',
+    head_sha: SHA_3, phase: 'deploy', stage: 'deploy', actor_type: 'human',
+    run_id: 910, run_attempt: 1, duration_ms: 120000, outcome: 'ok',
+    detail: { deployed_sha: SHA_3, job: 'deploy' },
+  });
+  const resFailThenOk = aggregateMetrics({
+    events: [mergePr292, mergePr294, deploy910, ...loadEventsFromPaths({ files: [fileFailThenOk] }).events],
+  });
+  assert.equal(resFailThenOk.data_quality.superseded_rerun_events, 1);
+  assert.deepEqual(resFailThenOk.data_quality.rerun_run_ids, [910]);
+  assert.equal(resFailThenOk.timing_breakdown.execution_ms.by_stage.deploy.count, 1);
+  assert.equal(resFailThenOk.data_quality.deployments_total, 1);
+  assert.equal(resFailThenOk.data_quality.failed_deployments, 0);
+  assert.equal(resFailThenOk.data_quality.multi_pr_deployments, 1);
+  assert.equal(resFailThenOk.end_to_end_latency.merge_to_deploy_accepted_ms.count, 2);
+  assert.equal(resFailThenOk.end_to_end_latency.merge_to_deploy_accepted_ms.missing_count, 0);
+  assert.equal(resFailThenOk.end_to_end_latency.merge_to_issue_closed_ms.count, 2);
+
+  // 2) attempt 1 成功关单多 PR → attempt 2 失败：旧成功与旧关单事件全部被取代
+  const fileOkThenFail = join(dir, 'ok-then-fail.jsonl');
+  runWithGithubRunEnv(911, 1, () => {
+    emitDeployVerifyEvents({
+      eventsFile: fileOkThenFail,
+      deployedSha: SHA_3,
+      version: '1.80.0',
+      health: { http: { ok: true, status: 200 }, worker: { ok: true } },
+      closedEntries,
+      failed: false,
+      issueNumbers: [291, 293],
+    });
+  });
+  runWithGithubRunEnv(911, 2, () => {
+    emitDeployVerifyEvents({
+      eventsFile: fileOkThenFail,
+      deployedSha: SHA_3,
+      version: '1.80.0',
+      health: { http: { ok: false, status: 500 }, worker: { ok: true } },
+      failed: true,
+      issueNumbers: [291, 293],
+    });
+  });
+  const deploy911 = buildEvent({
+    ts_utc: '2026-12-23T01:20:00Z',
+    event: 'stage_completed',
+    head_sha: SHA_3, phase: 'deploy', stage: 'deploy', actor_type: 'human',
+    run_id: 911, run_attempt: 1, duration_ms: 90000, outcome: 'ok',
+    detail: { deployed_sha: SHA_3, job: 'deploy' },
+  });
+  const resOkThenFail = aggregateMetrics({
+    events: [mergePr292, mergePr294, deploy911, ...loadEventsFromPaths({ files: [fileOkThenFail] }).events],
+  });
+  assert.equal(resOkThenFail.data_quality.superseded_rerun_events, 4);
+  assert.deepEqual(resOkThenFail.data_quality.rerun_run_ids, [911]);
+  assert.equal(resOkThenFail.data_quality.deployments_total, 0);
+  assert.equal(resOkThenFail.data_quality.failed_deployments, 1);
+  assert.equal(resOkThenFail.end_to_end_latency.merge_to_deploy_accepted_ms.count, 0);
+  assert.equal(resOkThenFail.end_to_end_latency.merge_to_deploy_accepted_ms.missing_count, 2);
+  assert.equal(resOkThenFail.end_to_end_latency.merge_to_issue_closed_ms.count, 0);
+
+  // 3) 同一尝试内混合 ok 与 failed：失败仍阻止误判验收成功
+  const resSameAttemptMixed = aggregateMetrics({
+    events: [
+      mergePr292,
+      mergePr294,
+      buildEvent({
+        ts_utc: '2026-12-23T01:20:00Z', event: 'stage_completed',
+        head_sha: SHA_3, phase: 'deploy', stage: 'deploy', actor_type: 'human',
+        run_id: 912, run_attempt: 1, duration_ms: 60000, outcome: 'ok',
+        detail: { deployed_sha: SHA_3, job: 'deploy' },
+      }),
+      buildEvent({
+        ts_utc: '2026-12-23T01:25:00Z', event: 'deploy_accepted',
+        issue: 291, pr: 292, head_sha: SHA_1, phase: 'deploy', stage: 'deploy', actor_type: 'bot',
+        run_id: 912, run_attempt: 1, outcome: 'ok',
+        detail: { deployed_sha: SHA_3, associated_prs: [292, 294], associated_issues: [291, 293], job: 'verify-issues' },
+      }),
+      buildEvent({
+        ts_utc: '2026-12-23T01:26:00Z', event: 'deploy_accepted',
+        issue: 293, pr: 294, head_sha: SHA_2, phase: 'deploy', stage: 'deploy', actor_type: 'bot',
+        run_id: 912, run_attempt: 1, outcome: 'failed',
+        detail: { deployed_sha: SHA_3, associated_prs: [292, 294], associated_issues: [291, 293], job: 'verify-issues' },
+      }),
+    ],
+  });
+  assert.equal(resSameAttemptMixed.data_quality.superseded_rerun_events, 0);
+  assert.equal(resSameAttemptMixed.data_quality.deployments_total, 0);
+  assert.equal(resSameAttemptMixed.data_quality.failed_deployments, 1);
+  assert.equal(resSameAttemptMixed.end_to_end_latency.merge_to_deploy_accepted_ms.count, 0);
+  assert.equal(resSameAttemptMixed.end_to_end_latency.merge_to_deploy_accepted_ms.missing_count, 2);
+
+  // 4) 非部署 Job 跨事件名重跑：archive attempt 1 review_paused → attempt 2 review_archived，保留 build attempt 1
+  const resArchiveRerun = aggregateMetrics({
+    events: [
+      buildEvent({
+        ts_utc: '2026-12-23T02:00:00Z', event: 'stage_completed',
+        issue: 304, pr: 307, head_sha: SHA_1, phase: 'code', stage: 'build', actor_type: 'bot', builder: 'opencode',
+        run_id: 920, run_attempt: 1, duration_ms: 45000, outcome: 'ok',
+        detail: { job: 'build' },
+      }),
+      buildEvent({
+        ts_utc: '2026-12-23T02:10:00Z', event: 'review_paused',
+        issue: 304, pr: 307, head_sha: SHA_1, phase: 'code', stage: 'archive', actor_type: 'bot',
+        run_id: 920, run_attempt: 1, outcome: 'partial_receipt',
+        detail: { job: 'archive', pause_reason: 'partial_receipt' },
+      }),
+      buildEvent({
+        ts_utc: '2026-12-23T02:20:00Z', event: 'review_archived',
+        issue: 304, pr: 307, head_sha: SHA_1, phase: 'code', stage: 'archive', actor_type: 'bot', reviewer: null,
+        run_id: 920, run_attempt: 2, outcome: 'approved',
+        detail: { job: 'archive' },
+      }),
+      buildEvent({
+        ts_utc: '2026-12-23T02:30:00Z', event: 'pr_merged',
+        issue: 304, pr: 307, head_sha: SHA_1, phase: 'code', stage: 'auto_merge', actor_type: 'bot',
+        run_id: 921, run_attempt: 1, outcome: 'merged',
+        detail: { merge_mode: 'auto', merge_commit_sha: SHA_2, job: 'merge-approved' },
+      }),
+    ],
+  });
+  assert.equal(resArchiveRerun.data_quality.superseded_rerun_events, 1);
+  assert.deepEqual(resArchiveRerun.data_quality.rerun_run_ids, [920]);
+  assert.equal(resArchiveRerun.timing_breakdown.execution_ms.by_stage.build.count, 1);
+  assert.equal(resArchiveRerun.timing_breakdown.pause_wait_ms.count, 0);
+  assert.equal(resArchiveRerun.timing_breakdown.pause_wait_ms.missing_count, 0);
+  assert.equal(resArchiveRerun.end_to_end_latency.final_dual_approve_to_merge_ms.count, 1);
+  assert.equal(resArchiveRerun.end_to_end_latency.final_dual_approve_to_merge_ms.median_ms, 10 * 60_000);
 });
