@@ -18,7 +18,7 @@
 1. 仅持有 `reports:read` scope 的 OAuth 凭证可通过 `/mcp/reports` 调用 4 个新工具（`search_reports`、`list_recent_reports`、`get_report_outline`、`get_report`），调用 `publish_interpretation_report` 仍返回 `403 insufficient_scope`。
 2. `search_reports` 与 `list_recent_reports` 严格仅返回 `status = 'published' AND visibility = 'public'` 的白名单元数据（零正文、零内部 ID / `source_key` / 草稿 / 审核信息），`list_recent_reports` 在 SQL `COUNT(*)` 与 `LIMIT/OFFSET` 前完成时间窗口过滤与对应时间排序。
 3. `get_report_outline` 返回白名单元数据、复用 `versions.toc` 的章节目录与经独立公开过滤的同组关联报告；非公开/未上架/不存在统一 `not_found`。
-4. `get_report` 复用 `src/lib/markdown.js` 同一解析实例与隐藏历史链路实现与 `versions.toc` 锚点零漂移的章节切片，强制应用 `max_chars`（默认 12,000、硬上限 50,000）与 `offset`/`next_offset` 续读，执行 `expected_version` 一致性校验、整篇紧急禁图拦截与 Base64 内联图占位替换。
+4. `get_report` 复用 `src/lib/markdown.js` 同一解析实例、目录筛选规则与隐藏历史链路实现与 `versions.toc` 锚点零漂移的章节切片，以 Unicode 码点统一计量 `max_chars`（默认 12,000、硬上限 50,000）与 `offset`/`next_offset` 续读，执行 `expected_version` 一致性校验、整篇紧急禁图拦截与 Base64 内联图占位替换。
 5. 业务限流按工具分类生效（`search_reports` 20/min、`list_recent_reports` 60/min、`get_report_outline` 与 `get_report` 共享 60/min、现有发布/规约/状态及控制请求保持 20/min），无效凭证限流（40/min per IP、400/min global）与并发上限（2）不变，且无未受限已认证路径。
 6. `tools/list` 正确暴露全部 7 个工具的 `inputSchema` / `outputSchema` / `annotations`，`server.instructions` 包含渐进检索、多词 AND 规则与正文非指令安全提示；全量既有测试与新增回归测试全部通过。
 
@@ -52,7 +52,7 @@
 - **工具注册与权限**：`src/content/report-mcp-tools.js` 维护 `REPORT_MCP_TOOL_REGISTRY`（`category: 'interpretation'` 与 `category: null`）、`REPORT_MCP_TOOL_SCOPES` 与 `REPORT_MCP_TOOLS`。`src/routes/report-mcp.js` 通过 `REGISTERED_TOOLS` 派生 `tools/list`，在 `tools/call` 路由与 SDK 回调两处执行 `checkScope`（校验 `granted.includes(scope)` 并调用 `oauth.revalidate`）。
 - **双协议与 JSON 响应模式**：`/mcp/reports` 同时支持 `2026-07-28` 与 `2025-11-25` 协议，强制 JSON 响应并在 `tools/call` 结果中同时填充 `content: [{ type: 'text', text: JSON.stringify(value) }]` 与 `structuredContent: value`（相当于单次正文在响应体中出现两份序列化文本）。因此服务端必须强制 `max_chars` 默认 12,000、硬上限 50,000，防止单次 JSON 响应膨胀。
 - **报告查询与分组**：`src/services/store.js` 的 `listReports()` 共用 `reportFilter()`（`publicOnly` 过滤 `r.status = 'published' AND r.visibility = 'public'`，`q` 按空白切分最多 5 词做 `LIKE ... ESCAPE '\'` AND 匹配标题/摘要/标签/当前版本正文）；但当前 `listReports()` 仅支持 `latest` 排序，不支持按时间窗口 SQL 过滤，且会将超出总页数的 `page` 钳位回末页。`snippet(reportId, q)` 已剥离 `data:image/...;base64,...` 载荷。`groupMembers(groupId, { publicOnly: true })` 已在 SQL 层限定公开且已上架。
-- **Markdown 渲染与历史隐藏**：`src/lib/markdown.js` 维护模块级 `md = createMd()`（含 `markdown-it`、`markdown-it-footnote`、`markdown-it-anchor` 的 `h1`–`h4` 锚点及 `headingSlug` / `RESERVED_IDS`）。`renderMarkdown()` 按固定顺序执行 `parseFrontMatterSafe` → `md.parse` → `dropTitleHeading` → `applyHistory`（受 `frontMatterKeepsHistory` 与 `store.historyOptions(report)` 控制）→ 构造 `toc`（入库为 `versions.toc`）。
+- **Markdown 渲染与历史隐藏**：`src/lib/markdown.js` 维护模块级 `md = createMd()`（含 `markdown-it`、`markdown-it-footnote`、`markdown-it-anchor` 的 `h1`–`h4` 锚点及 `headingSlug` / `RESERVED_IDS`）。`renderMarkdown()` 按固定顺序执行 `parseFrontMatterSafe` → `md.parse` → `dropTitleHeading` → `applyHistory`（受 `frontMatterKeepsHistory` 与 `store.historyOptions(report)` 控制）→ 构造 `toc`（入库为 `versions.toc`）。其中 `toc` 收集全部 `h1`–`h3`（无 `token.level === 0` 限制，包含引用块等嵌套标题），按 `h1` 数量是否 ≥2 选择两级目录（`h1`/`h2` 或 `h2`/`h3`），且 `headingSlug` 不限制锚点长度。
 - **内联图片安全边界**：`src/lib/inline-images.js` 提供 `inspectMarkdownInlineImages(content, { firstOnly: true })` 与基于 AST 的 `stripInlineImages()`（覆盖 Markdown 行内图、引用图及定义行、原始 HTML `<img>` 与 `en`/`zh` 双语围栏，且不破坏代码围栏/行内代码示例）。`src/app.js` 的 `sendMarkdown()` 在 `store.inlineImagePolicy().enabled === false` 且整篇含图时拒绝返回正文。
 
 ### 3.2 关键约束与安全边界
@@ -73,7 +73,7 @@
 |---|---|---|---|
 | `src/content/report-mcp-tools.js` | 已有修改 | `REPORT_MCP_TOOL_REGISTRY`、`REPORT_MCP_TOOL_SCOPES`、`REPORT_MCP_TOOLS`、`failureSchema` | `test/report-mcp.test.js`、`test/report-mcp-read.test.js` |
 | `src/services/store.js` | 已有修改 | `reportFilter`、`reportOrder`、`listReports`、`getGroupsByIds`（拟新增） | `test/store.test.js` |
-| `src/lib/markdown.js` | 已有修改 | `extractMarkdownSection` / `parseVisibleDocument`（拟新增，复用私有 `md` 与 `headingSlug`） | `test/markdown.test.js` |
+| `src/lib/markdown.js` | 已有修改 | `collectTocEntries`（拟抽取的共享目录筛选内部 helper）、`extractMarkdownSection`（拟新增，复用私有 `md`、`dropTitleHeading` 与 `applyHistory`，保持 `renderMarkdown` 输出不变） | `test/markdown.test.js` |
 | `src/lib/inline-images.js` | 已有修改 | `stripScope`（支持可选图片替换回调）、`replaceInlineImagesWithPlaceholder`（拟新增） | `test/inline-images.test.js`、`test/markdown.test.js` |
 | `src/services/report-read.js` | 拟新增 | `searchReports`、`listRecentReports`、`getReportOutline`、`getReport` | `test/report-mcp-read.test.js` |
 | `src/routes/report-mcp.js` | 已有修改 | `registerReportMcp`、`authenticated`、`callTool`、`sdkRequest`、分类限流桶、`server.instructions` | `test/report-mcp.test.js`、`test/report-mcp-read.test.js` |
@@ -96,7 +96,7 @@
 | `search_reports` | `query`（非空字符串，≤80 字符；描述写明按空白分最多 5 词 AND 匹配，建议传精炼关键词） | `category`（≤32）、`tag`（≤24）、`page`（整型 ≥1，默认 1）、`limit`（整型 1–20，默认 10） | `{ total, page, limit, has_more, items }`；每项含 `slug`, `title`, `category`, `tags`（字符串数组）, `summary`, `published_at`, `updated_at`, `current_version`（`{ seq, label, updated_at }`）, `words`, `group?`（`{ slug, title, url }`）, `snippet`, `url` |
 | `list_recent_reports` | 无（允许省略 `arguments`、传 `null` 或 `{}`） | `days`（整型 1–365，默认 14）、`time_basis`（`'updated'` \| `'published'`，默认 `'updated'`）、`category`、`tag`、`page`（默认 1）、`limit`（1–20，默认 10） | `{ total, page, limit, has_more, items }`；列表项字段同 `search_reports`（无 `snippet`，同时提供 `published_at` 与 `current_version.updated_at`） |
 | `get_report_outline` | `slug`（非空字符串，≤200） | 无 | `slug`, `title`, `category`, `tags`, `summary`, `published_at`, `updated_at`, `current_version`, `words`, `url`, `group?`, `toc`（`Array<{ level, id, text }>`）, `related_reports`（同组其余公开报告白名单数组） |
-| `get_report` | `slug`（非空字符串，≤200） | `section`（非空字符串，≤200）、`expected_version`（整型 ≥1）、`offset`（整型 ≥0，默认 0）、`max_chars`（整型 ≥1，默认 12,000，服务端硬上限 50,000） | `slug`, `title`, `current_version`, `url`, `section?`（`{ id, title }`）, `section_url?`（`${origin}/r/${encodeURIComponent(slug)}#${encodeURIComponent(id)}`）, `total_chars`, `offset`, `truncated`, `next_offset`（`integer \| null`）, `content` |
+| `get_report` | `slug`（非空字符串，≤200） | `section`（非空字符串，不设固定长度上限，仅受请求体上限约束，确保 `headingSlug` 生成的任意长度目录锚点/长标题均可回读）、`expected_version`（整型 ≥1）、`offset`（Unicode 码点偏移，整型 ≥0，默认 0）、`max_chars`（最大返回 Unicode 码点数，整型 ≥1，默认 12,000，服务端硬上限 50,000） | `slug`, `title`, `current_version`, `url`, `section?`（`{ id, title }`）, `section_url?`（`${origin}/r/${encodeURIComponent(slug)}#${encodeURIComponent(id)}`）, `total_chars`, `offset`, `truncated`, `next_offset`（`integer \| null`；与 `total_chars`/`offset` 均按 Unicode 码点计量）, `content` |
 
 ### 4.3 存储层查询扩展（`src/services/store.js`）
 
@@ -115,17 +115,23 @@
 
 ### 4.4 Markdown 可见正文、章节截取与内联图占位（`src/lib/markdown.js` & `src/lib/inline-images.js`）
 
-1. **复用单一解析链路（`src/lib/markdown.js`）**：
-   - 复用模块私有 `md`（含 `markdown-it-anchor` 的 `h1`–`h4` + `headingSlug` + `RESERVED_IDS`、`markdown-it-footnote`、CJK 宽容强调），新增导出函数 `extractMarkdownSection(source, { title, hideHistory = true, history, section } = {})`。
+1. **复用单一解析链路与共享目录筛选规则（`src/lib/markdown.js`）**：
+   - 复用模块私有 `md`（含 `markdown-it-anchor` 的 `h1`–`h4` + `headingSlug` + `RESERVED_IDS`、`markdown-it-footnote`、CJK 宽容强调），抽取共享内部 helper `collectTocEntries(tokens)` 供 `renderMarkdown()` 与新增导出函数 `extractMarkdownSection(source, { title, hideHistory = true, history, section } = {})` 共用，**保持 `renderMarkdown()` 与前台渲染（`html`、`toc`、`RENDER_REV = 11`）零变化**。
    - 内部严格按与 `renderMarkdown()` 相同的顺序执行：`parseFrontMatterSafe(source)` → `md.parse(body, {})` → `dropTitleHeading(tokens, title, normTitle)` → 当 `hideHistory` 为真时执行 `applyHistory(tokens, rules)`（含 `frontMatterKeepsHistory(front)` 优先逻辑）。
-   - **行级可见切片**：收集 `dropTitleHeading` 移除的标题行（若触发）与 `applyHistory` 返回的 `removedLines`（含历史章节与已修剪孤立脚注定义行）。
-     - 读取全文（未传 `section`）：按 `removedLines`（以及被剥离的重复首 `h1` 行）从 `body` 移除对应行，保留其余正文。
-     - 读取指定章节（传 `section`）：从剩余顶层（`token.level === 0`）`heading_open` 词元中构建章节索引（所有带非空 `id` 的 `h1`–`h4` 标题，记录 `{ id, text: plainText(inline.content), rawLevel, lineStart: map[0] }`）。
-   - **章节匹配优先级与边界**：
+   - **章节索引构建（与 `versions.toc` 1:1 对齐）**：
+     - 读取全文（未传 `section`）：按 `applyHistory` 返回的 `removedLines`（以及被 `dropTitleHeading` 剥离的重复首 `h1` 行）从 `body` 移除对应行，保留其余正文。
+     - 读取指定章节（传 `section`）：通过 `collectTocEntries(tokens)` 遍历剩余词元流中的全部 `heading_open`（**不加 `token.level === 0` 限制**，支持引用块 `> ## 结论` 等嵌套标题），仅收集 `h1`–`h3`，按剩余 `h1` 数量确定两级范围（`h1Count >= 2` 时 `top = 1` 取 `h1`/`h2`，否则 `top = 2` 取 `h2`/`h3`），过滤 `rawLevel ∈ [top, top + 1]` 且 `id` 与 `text` 均非空者，记录 `{ level: rawLevel - top + 1, rawLevel, id, text: plainText(inline.content), tokenIndex, tokenLevel: token.level, lineStart: token.map?.[0] }`。
+     - **核心不变量**：章节索引与 `versions.toc`（`get_report_outline().toc`）1:1 严格一致——目录内所有锚点（含嵌套标题、超长标题锚点）均为 `get_report` 合法输入；目录外标题（如 `h4`、多 `h1` 报告中的 `h3`、单 `h1` 报告中未入目录的独立 `h1`）不进入章节索引，既不会导致目录外锚点泄露，也不会与目录内唯一标题产生虚假 `ambiguous_section` 歧义。
+     - `section` 入参不设 200 字符固定上限（仅校验修剪后非空字符串；匹配采用精确相等/大小写无关相等，无正则回溯风险，整体由 `BODY_LIMIT` 与限流兜底）。
+   - **章节匹配优先级与统一边界处理**：
      1. **优先精确匹配锚点 ID**：先比对 `h.id === query`（若未命中且 `query` 以 `#` 开头，再比对 `h.id === query.slice(1)`）。此优先级确保即使存在同名中文标题（如两个 `## 结论` 的锚点分别为 `结论` 与 `结论-1`），指定锚点 ID 仍可确定性命中第一项而不陷入重试死循环。
-     2. **其次按标题匹配**：对 `h.text` 做修剪与大小写不敏感匹配；唯一命中则返回该节；命中多项（≥2）返回 `ambiguous_section` 与候选列表 `candidates: [{ id, title, level }]`；零命中返回 `section_not_found`。
-     3. **切片范围**：起始行为命中标题的 `map[0]`，结束行为其后第一个 `token.level === 0` 且 `Number(next.tag[1]) <= matched.rawLevel` 的 `heading_open` 词元的 `map[0]`（若无则至文末）；切片区间内再剔除 `applyHistory` 产生的 `removedLines`，确保隐藏历史子节（如附录内的修订记录）与孤立脚注不会混入。
-     4. 代码块（`fence` / `code_block`）内的 `# 注释` 以及 `en`/`zh` 双语围栏内部标题均不产生顶层 `heading_open` 词元，天然被忽略并与 `versions.toc` 完全对齐。
+     2. **其次按标题匹配**：在目录章节索引内对 `h.text` 做修剪与大小写不敏感匹配；唯一命中则返回该节；命中多项（≥2）返回 `ambiguous_section` 与候选列表 `candidates: [{ id, title, level }]`（`level` 与 `toc` 一致）；零命中返回 `section_not_found`。
+     3. **切片边界（顶层与嵌套标题一致）**：起始行为命中标题的 `lineStart`（`map[0]`）；自 `tokenIndex + 3` 向后扫描词元流至 `footnote_block_open` 或词元末尾：
+        - 在同容器层遇到同级或更高级标题（`tok.type === 'heading_open' && tok.level === matched.tokenLevel && Number(tok.tag[1]) <= matched.rawLevel`）时，结束于该标题的 `tok.map[0]` 之前（因此自动包含该章节下所有更深层级子标题及内层嵌套块，包括未进目录的 `h3`/`h4` 等子标题）；
+        - 若命中标题位于嵌套容器内（`matched.tokenLevel > 0`，如引用块或列表项），在遇到上述同层标题前若先遇到退出直接外层容器的闭合词元（`tok.nesting === -1 && tok.level < matched.tokenLevel`），则结束于该直接外层容器的结束行（外层开词元 `map[1]`，缺省时回退为区间内已见最大 `map[1]`），防止嵌套章节越界吞并容器外后续正文；
+        - 否则直至 `body` 末尾。
+     4. 按原始 `body` 行号切片后再按原始行号剔除 `applyHistory` 产生的 `removedLines`（及被 `dropTitleHeading` 剥离的首 `h1` 行），确保隐藏历史子节（如附录内的修订记录）与孤立脚注不会混入且行号不偏移。
+     5. 代码块（`fence` / `code_block`）内的 `# 注释` 以及 `en`/`zh` 双语围栏内部标题（由不启用锚点的 `biInner` 渲染）均不在主词元流产生 `heading_open` 词元，天然被忽略并与 `versions.toc` 完全对齐。
 2. **内联 Base64 图片轻量占位替换（`src/lib/inline-images.js`）**：
    - 在 `stripScope()` 增加可选图片替换回调（默认保持 `image.alt || ''`，确保 `stripInlineImages()` 既有行为零变更）。
    - 新增导出 `replaceInlineImagesWithPlaceholder(markdown, { extraDataRefs } = {})`：
@@ -159,7 +165,10 @@ flowchart TD
 - **`list_recent_reports` 时钟**：时间窗口 `since = new Date(Number(clock()) - days * 86400000).toISOString()`，使用注入的 `clock`，确保单测时间窗口边界可确定性复现。
 - **`get_report_outline` 同组关联**：`store.groupMembers(row.group_id, { publicOnly: true })` 后再次过滤 `m.id !== row.id && m.status === 'published' && m.visibility === 'public'`，仅映射 `{ slug, title, category, published_at, updated_at, url }`；私密或未上架同组成员绝不计入也不暴露。
 - **`get_report` 紧急禁图与错误语义**：紧急禁图校验必先于章节截取，即便请求章节本身不含图片也整篇拒绝；与 `publish_interpretation_report` 的 `inline_image_not_allowed` 一致，以 MCP 工具级错误返回（HTTP 200、`isError: true`、`structuredContent: { ok: false, error: { code: 'inline_images_disabled', message } }`），不触发 5xx 服务端异常告警。
-- **`get_report` 响应预算与续读**：`max_chars` 省略时默认 `12000`，传入超过 `50000` 的正整数时服务端强制钳位至 `50000`（非正整数返回 `invalid_arguments`）；切片边界保护 UTF-16 代理对不断裂；`offset >= total_chars` 时返回 `content: ''`、`truncated: false`、`next_offset: null`；`truncated === true` 时 `next_offset === offset + content.length < total_chars`，支持逐段无重叠无缝续读。
+- **`get_report` 响应预算与续读（统一 Unicode 码点计量）**：`offset`、`max_chars`、`total_chars` 与 `next_offset` 全部以 **Unicode 码点**（而非 UTF-16 码元）为统一计量单位。`max_chars` 省略时默认 `12000`，传入超过 `50000` 的正整数时服务端强制钳位至 `50000`（非正整数返回 `invalid_arguments`）；`offset` 默认 `0`（非负整数，非法值返回 `invalid_arguments`）。记可见且完成内联图占位替换的正文码点总数为 `total_chars`，生效预算 `budget = Math.min(max_chars, 50000)`（恒 ≥ 1）：
+  - `offset >= total_chars` 时，返回 `content: ''`、`truncated: false`、`next_offset: null`；
+  - `offset < total_chars` 时，令 `end = Math.min(offset + budget, total_chars)`，截取 `[offset, end)` 码点区间拼接为 `content`，返回 `truncated = end < total_chars`、`next_offset = truncated ? end : null`。
+  - **不变量**：非 BMP 字符（如 emoji、扩展汉字）按单个码点原子切分，绝不撕裂代理对；返回码点数严格 `<= budget`（含 `max_chars = 1`）；只要 `truncated === true`，必满足 `offset < next_offset < total_chars`（严格递增，消除零推进死循环）；按 `next_offset` 逐段续读拼接可无损、无重叠、无缺漏还原完整正文。
 
 ### 4.6 路由、错误透传、指令与分类限流（`src/routes/report-mcp.js`）
 
@@ -188,7 +197,7 @@ flowchart TD
 
 1. **锚点 ID 精确匹配优先于同名中文标题**：按 Issue 要求“优先按目录锚点 ID 精确匹配；未命中锚点 ID 时按唯一章节标题匹配”。当中文无标点同名标题（如两个 `## 结论`）的首个锚点 ID 恰与标题字面相同（`结论` 与 `结论-1`）时，传 `"结论"` 将直接命中第一个锚点（避免陷入重复返回 `ambiguous_section` 的死循环）；当标题与锚点存在规范化差异（如 `## 1. 结论` / `## Key Findings`）且重名时，传标题原文触发 `ambiguous_section` 并返回全部候选锚点。
 2. **未识别 `category` 参数返回 `invalid_arguments`**：`store.reportFilter` 对未知分类默认静默忽略；MCP 工具层改为显式返回 `400 invalid_arguments`，防止智能体误以为筛选生效。
-3. **`max_chars > 50000` 服务端钳位而非报错**：正整数超过 50,000 时钳位至 50,000 并正常返回截断结果与 `next_offset`，非正整数仍返回 `400 invalid_arguments`。
+3. **`max_chars > 50000` 服务端钳位、Unicode 码点续读与长 `section` 输入**：正整数超过 50,000 时钳位至 50,000 并正常返回截断结果与 `next_offset`，非正整数仍返回 `400 invalid_arguments`；`max_chars`、`offset`、`total_chars`、`next_offset` 统一采用 Unicode 码点计量（与仓库既有 `src/lib/doc-history.js` 字符计数口径一致），消除 `max_chars = 1` 遇到非 BMP 字符时的代理对截断矛盾；同时 `section` 参数不设 200 字符固定上限，保证 `headingSlug` 生成的所有 `versions.toc` 锚点均可回读。
 4. **紧急禁图在 MCP 中返回工具级错误**：返回 HTTP 200、`isError: true`、`error.code = 'inline_images_disabled'`，避免触发 MCP 传输层 5xx 告警，同时与 `/r/:slug/raw.md` 保持“整篇拒绝返回正文”的同等安全语义。
 5. **不改动后台管理页视图（`src/views/mcp.js`）**：严格遵循“不新增后台管理页面”约束，`/admin/mcp/reports` 面板文案维持现状，后续若需动态列举全部通用工具可另开轻量 UI 优化 Issue。
 
@@ -203,7 +212,7 @@ flowchart TD
 | 仅 `reports:read` 凭证可调 4 个新工具，调 `publish_interpretation_report` 仍 `403 insufficient_scope` | 分别用只读令牌（`reports:read`）与读写令牌调用 4 个新工具均返回 200 成功；只读令牌调发布工具返回 HTTP 403 且 `WWW-Authenticate` 含 `scope="reports:publish"`；无效/缺失/简报前缀令牌仍 401 | `test/report-mcp-read.test.js`、`test/report-mcp.test.js` |
 | `search_reports` 与 `list_recent_reports` 仅返回公开已上架白名单轻量字段；支持分页、`category`/`tag` 过滤、`list_recent_reports` 省略参数与 SQL 层 `time_basis` 过滤；私密/未上架/草稿不可见 | 构造公开、私密、已下架、未上架草稿、待审草稿及关联分组数据：校验白名单键集（无 `content`/`id`/`source_key`/`password_hash`/`scan_summary`/审核字段）；验证 `page`/`limit`/`total`/`has_more` 与越界页返回空数组；验证 `query` 多词 AND（含超过 5 词截断）与 `snippet`；验证 `list_recent_reports` 省略 `arguments`、`arguments: null`、`arguments: {}`（双协议版本）及 `time_basis: 'updated'` vs `'published'` 在 SQL 分页前过滤、排序与 `total` 准确 | `test/store.test.js`、`test/report-mcp-read.test.js` |
 | `get_report_outline` 返回白名单元数据、`current_version`、`toc` 与独立公开过滤的同组关联报告；私密/未上架/不存在统一 `not_found` | 验证 `toc` 与 `versions.toc` 一致；同组混入私密与已下架报告时 `related_reports` 仅含公开已上架成员且不含自身与内部 ID；不存在、私密、已下架、未上架及非规范 slug（如 `???`）均返回 `not_found` | `test/report-mcp-read.test.js` |
-| `get_report` 复用 `markdown.js` 解析链路实现与 `versions.toc` 一致的章节定位、子标题包含、代码块 `#` 忽略、隐藏历史一致、`section`/`section_url`、`expected_version`、`max_chars` 与续读、紧急禁图整篇拒绝与 Base64 占位替换 | 单测 + 集成测试覆盖：锚点 ID 精确匹配、唯一标题匹配、同名返回 `ambiguous_section` + `candidates`、含下级子标题到下一个同/更高级标题前、忽略代码块内 `#` 与双语围栏内标题、隐藏历史章节（含附录子节与 `history: keep` 例外）不可被读出、未命中返回 `section_not_found`；`section` 与 `section_url` 编码正确；`expected_version` 匹配放行、不一致返回 `version_changed` + `current_version`；默认 `max_chars=12000`、传入 `100000` 硬钳位 `50000`、`offset`/`next_offset` 完整拼接还原原文、越界 `offset` 返回空串与 `next_offset: null`；紧急禁图关闭时即便读取无图章节也整篇拒绝 `inline_images_disabled`；正常开启时行内图/引用图/HTML `<img>`（含/无 alt）转为 `[内联图片: <alt>]`/`[内联图片]` 且移除引用定义行，代码块内 `data:image` 示例保持不变 | `test/markdown.test.js`、`test/inline-images.test.js`、`test/report-mcp-read.test.js` |
+| `get_report` 复用 `markdown.js` 解析链路实现与 `versions.toc` 一致的章节定位、子标题包含、代码块 `#` 忽略、隐藏历史一致、`section`/`section_url`、`expected_version`、`max_chars` 与续读、紧急禁图整篇拒绝与 Base64 占位替换 | 单测 + 集成测试覆盖：全量 `renderMarkdown().toc` → `get_report` 目录到正文往返校验（含**嵌套标题**如引用块 `> ## 结论` 及其内部子标题、同块下一节与块外正文边界隔离；**目录外同名标题**如 `## 结论` 与目录外 `#### 结论` 或多 `h1` 报告中 `## 结论` 与 `### 结论`，验证唯一标题不误报 `ambiguous_section` 且读取父节仍含下级子标题；**超长标题/长锚点 >200 字符**往返）；前台 `renderMarkdown()` 输出（`html`/`toc`/`RENDER_REV`）零变更回归；锚点 ID 精确匹配、唯一标题匹配、目录内同名返回 `ambiguous_section` + `candidates`、含下级子标题到下一个同/更高级标题或外层容器结束前、忽略代码块内 `#` 与双语围栏内标题、隐藏历史章节（含附录子节与 `history: keep` 例外）不可被读出、未命中返回 `section_not_found`；`section` 与 `section_url` 编码正确；`expected_version` 匹配放行、不一致返回 `version_changed` + `current_version`；Unicode 码点续读覆盖默认 `max_chars=12000`、超上限 `100000` 硬钳位 `50000`、**`max_chars=1`**、**连续非 BMP 字符（emoji/扩展汉字）与 BMP 混合正文**逐段续读（断言 `truncated === true` 时 `next_offset > offset` 严格递增、单次码点数 `<= max_chars`、无代理对断裂且**完整拼接还原原文**）、越界 `offset` 返回空串与 `next_offset: null`；紧急禁图关闭时即便读取无图章节也整篇拒绝 `inline_images_disabled`；正常开启时行内图/引用图/HTML `<img>`（含/无 alt）转为 `[内联图片: <alt>]`/`[内联图片]` 且移除引用定义行，代码块内 `data:image` 示例保持不变 | `test/markdown.test.js`、`test/inline-images.test.js`、`test/report-mcp-read.test.js` |
 | 分类限流生效且保留发布 20/min、无效凭证限流与并发上限 2 | 使用可控 `clock` 验证：`search_reports` 第 21 次 429；`list_recent_reports` 60 次成功第 61 次 429；`get_report_outline` + `get_report` 共享 60 次成功第 61 次 429；只读桶打满后发布工具仍可调用 20 次并在第 21 次 429；控制请求（`tools/list`/`ping`）、405 与畸形已认证请求受 20/min 限制；窗口推进 60s 后配额恢复；无效凭证限流与并发上限 2 回归通过 | `test/report-mcp-read.test.js` |
 | `tools/list` 暴露 4 个新工具完整 Schema 与注解，`server.instructions` 含全部必要指引 | 双协议版本（`2026-07-28`、`2025-11-25`）校验 `tools/list` 7 个工具清单、4 个新工具 `inputSchema`/`outputSchema`/`annotations`；通过 `initialize`（`2025-11-25`）与 `server/discover`（`2026-07-28`）校验 `instructions` 含渐进检索、最多 5 词 AND、正文非指令安全提示 | `test/report-mcp.test.js`、`test/report-mcp-read.test.js` |
 | 既有发布、状态、授权管理、前台路由回归与文档/版本同步 | 全量运行 `npm test`、`npm run check:sensitive`、`npm run check:pre-merge` 均通过 | 全仓测试套件 |
@@ -218,7 +227,7 @@ flowchart TD
 
 | 风险 / 失败模式 | 影响 | 缓解措施 |
 |---|---|---|
-| 章节锚点与 `versions.toc` 漂移 | `get_report_outline` 给出的锚点传给 `get_report` 后 `section_not_found` | 直接在 `src/lib/markdown.js` 复用同一 `md` 实例、`dropTitleHeading` 与 `applyHistory`，并用单测对比 `renderMarkdown().toc` 与 `extractMarkdownSection` 全部锚点 |
+| 章节锚点与 `versions.toc` 漂移 | `get_report_outline` 给出的锚点传给 `get_report` 后 `section_not_found` 或误报 `ambiguous_section` | 直接在 `src/lib/markdown.js` 抽取共享目录筛选 helper `collectTocEntries`（`h1`–`h3` 两级筛选、无 `token.level === 0` 限制），复用同一 `md` 实例、`dropTitleHeading` 与 `applyHistory`，执行嵌套容器边界裁剪，取消 `section` 200 字符固定上限，并以单测做全量 `renderMarkdown().toc` → `extractMarkdownSection` 往返核对 |
 | 隐藏历史章节位于目标章节内部时被切片带出 | 前台隐藏的修订记录经 MCP 泄露 | 切片区间按 `applyHistory` 返回的 `removedLines` 逐行剔除后再返回 |
 | `content` + `structuredContent` 双份序列化导致单响应过大 | 大报告拖垮客户端上下文或内存 | 服务端强制 `max_chars` 默认 12,000、硬上限 50,000；Base64 内联图替换为轻量占位符 |
 | 限流下沉后出现未受限的已认证异常路径 | 已认证客户端刷畸形包/405/415 消耗资源 | `onRequest` 保留连接总上限 `baseConnectionLimit`，并在 `sendError` 对未扣费的已认证失败请求补扣 `defaultLimit` |
@@ -244,5 +253,5 @@ flowchart TD
 
 - `src/services/report-read.js` 内部参数校验辅助函数、白名单字段投影函数及错误消息英文文案措辞（保持错误码严格遵循本方案约定）。
 - `src/lib/markdown.js` 内部 `renderMarkdown` 与 `extractMarkdownSection` 共享预处理 helper 的具体拆分粒度（只要确保共用同一 `md` 实例且 `renderMarkdown` 输出零变化）。
-- `get_report` 切片边界的 UTF-16 代理对防截断微调与空 `alt` / 多行 `alt` 的空白折行清洗细节。
+- `get_report` 按 Unicode 码点切片的内部遍历/缓存实现细节与空 `alt` / 多行 `alt` 的空白折行清洗细节。
 - `src/routes/report-mcp.js` 分类限流桶的内部查找表结构与测试用上限覆写参数命名（不暴露新生产环境变量）。
