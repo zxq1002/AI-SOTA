@@ -12,6 +12,7 @@ import { GitHubApi, parseArgs, truncate } from './tri-agent-lib.mjs';
 const COMMENT_WITHOUT_PUSH = new Set([
   'no_changes', 'design_handoff_failed',
   'ci_wait_failed', 'ci_sensitive_failed', 'ci_non_fixable_failed', 'ci_fix_exhausted',
+  'review_resume_exhausted',
 ]);
 
 const messages = {
@@ -27,6 +28,7 @@ const messages = {
   revisions_exhausted: ['自动修订次数用尽', '人工修改当前分支，再执行 review_pr。'],
   login_required: ['模型订阅登录失效', '恢复对应 CLI 的订阅登录后重跑原阶段。'],
   quota_exhausted: ['模型订阅额度不足', '等待额度恢复后重跑原阶段，已成功的审核可继续沿用。'],
+  review_resume_exhausted: ['三工具双审自动续跑已达上限（硬停）', '连续自动续跑仍未收齐两位 Reviewer 有效回执，已停止自动重试；请维护者核查外部额度或日志后手动执行 review_pr。'],
   ci_wait_failed: ['CI 等待未取得通过结论（Fail-Closed）', 'CI 被取消、超时或查询持续失败，已跳过双审；请核对 CI 运行记录后重跑。'],
   ci_sensitive_failed: ['CI 敏感信息扫描失败（硬停）', 'check:sensitive 失败禁止自动自修，已跳过双审；请维护者人工排查并清理敏感内容。'],
   ci_non_fixable_failed: ['CI 基础设施或未知失败（硬停）', '非代码/测试类失败禁止自动自修，已跳过双审；请查看 CI 运行日志排查。'],
@@ -72,7 +74,7 @@ async function builderReason(file) {
 }
 
 export async function notifyAutomation({
-  api, kind, pr, sha, issue, phase = '', stage = '', runId = process.env.GITHUB_RUN_ID, mergeSha = '', reasonFile,
+  api, kind, pr, sha, issue, phase = '', stage = '', runId = process.env.GITHUB_RUN_ID, mergeSha = '', reasonFile, reviewEpoch = '',
   notifier = createPushNotifier({ pushplus: {
     token: process.env.TRI_AGENT_PUSHPLUS_TOKEN, channel: process.env.TRI_AGENT_PUSHPLUS_CHANNEL,
   } }),
@@ -90,7 +92,10 @@ export async function notifyAutomation({
   const runKey = /^[1-9][0-9]*$/.test(runId || '') ? String(runId) : '';
   if (kind === 'runner_queue_timeout' && !runKey) return false;
   const perRun = kind === 'runner_queue_timeout' || kind === 'no_changes' || kind === 'design_handoff_failed';
-  const fingerprint = perRun && runKey ? `run-${runKey}` : head || issueKey;
+  const epochKey = typeof reviewEpoch === 'string' && /^\d+\.\d+$/.test(reviewEpoch.trim()) ? reviewEpoch.trim() : '0';
+  const fingerprint = kind === 'review_resume_exhausted' && head
+    ? `${head}:${epochKey}`
+    : (perRun && runKey ? `run-${runKey}` : head || issueKey);
   const marker = `<!-- tri-agent-alert:${kind}:${fingerprint} -->`;
   const [title, advice] = messages[kind];
   const repo = `https://github.com/${api.repo}`;
@@ -120,6 +125,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const opts = parseArgs();
   await notifyAutomation({
     api: new GitHubApi({ repo: process.env.GITHUB_REPOSITORY, token: process.env.GITHUB_TOKEN }),
-    kind: opts.kind, pr: opts.pr, sha: opts.sha, issue: opts.issue, phase: opts.phase, stage: opts.stage, reasonFile: opts['reason-file'],
+    kind: opts.kind, pr: opts.pr, sha: opts.sha, issue: opts.issue, phase: opts.phase, stage: opts.stage,
+    reasonFile: opts['reason-file'], reviewEpoch: opts['review-epoch'] || '',
   });
 }

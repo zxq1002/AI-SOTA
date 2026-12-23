@@ -9,6 +9,9 @@ on:
   pull_request_target:
     types: [closed]
     branches: [main]
+  # 低频巡检因外部额度/瞬态波动暂停的双审 PR（每 30 分钟一次，无待续跑 PR 时秒级退出）。
+  schedule:
+    - cron: '7,37 * * * *'
 
   workflow_dispatch:
     inputs:
@@ -148,6 +151,45 @@ jobs:
         continue-on-error: true
         with:
           name: tri-agent-events-${{ github.run_id }}-${{ github.run_attempt }}-merge-approved
+          path: ${{ runner.temp }}/tri-agent-events.jsonl
+          if-no-files-found: ignore
+          retention-days: 90
+
+  resume-paused-reviews:
+    name: resume paused reviews
+    if: github.event_name == 'schedule' && github.ref == 'refs/heads/main' && github.event.repository.default_branch == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+      actions: write
+    concurrency:
+      group: tri-agent-auto-resume-reviews
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+      - name: 巡检暂停的双审 PR 并按分级退避派发受控续跑
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TRI_AGENT_AUTO_PAUSED: ${{ vars.TRI_AGENT_AUTO_PAUSED }}
+          TRI_AGENT_PUSHPLUS_TOKEN: ${{ secrets.TRI_AGENT_PUSHPLUS_TOKEN }}
+          TRI_AGENT_PUSHPLUS_CHANNEL: ${{ vars.TRI_AGENT_PUSHPLUS_CHANNEL }}
+          TRI_AGENT_EVENTS_FILE: ${{ runner.temp }}/tri-agent-events.jsonl
+        run: node scripts/ci/tri-agent-auto.mjs resume-paused-reviews
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        continue-on-error: true
+        with:
+          name: tri-agent-events-${{ github.run_id }}-${{ github.run_attempt }}-resume-paused-reviews
           path: ${{ runner.temp }}/tri-agent-events.jsonl
           if-no-files-found: ignore
           retention-days: 90

@@ -8,15 +8,21 @@ import { evaluateGate } from './check-tri-agent-gate.mjs';
 import { notifyAutomation } from './tri-agent-notify.mjs';
 import { findPlanFile, isValidRequireDesignPaths } from './tri-agent-control.mjs';
 import {
+  AGENTS,
+  RETRYABLE_REVIEWER_ERRORS,
   appendEventBestEffort,
   appendEventsStepSummaryBestEffort,
   classifyManagement,
+  findLatestArchiveState,
   GATE_CONTEXT,
   GitHubApi,
   GitHubApiError,
+  legalReviewers,
   parseManualVerification,
   parsePipelineBranch,
+  renderUpstreamDispatchMarker,
   REQUIRE_DEPLOY_LABEL,
+  resolveReviewAutoResumeConfig,
   runGit,
 } from './tri-agent-lib.mjs';
 import {
@@ -720,6 +726,282 @@ export function verifyDeployRange(from, config, cwd = process.cwd()) {
   return 'forward';
 }
 
+const ACTIVE_RUN_STATUSES = ['in_progress', 'queued', 'waiting', 'pending', 'requested'];
+const RUN_TITLE_RE = /^tri-agent:(draft_design|implement_code|review_pr|supplement_design):issue=(\d+):pr=(\d+)$/;
+
+async function loadActiveDevRuns(api) {
+  const seen = new Set();
+  const active = [];
+  const root = `/repos/${api.repo}/actions`;
+  for (const status of ACTIVE_RUN_STATUSES) {
+    const pages = (page) => api.request(
+      'GET',
+      `${root}/workflows/tri-agent-dev.yml/runs?branch=${BASE}&event=workflow_dispatch&status=${status}&per_page=100&page=${page}`,
+    ).then((row) => row?.workflow_runs || []);
+    for await (const runs of listDeliveryPages(pages)) {
+      for (const run of runs) {
+        if (!positiveNumber(run?.id) || seen.has(run.id)) continue;
+        if (run.path && run.path !== '.github/workflows/tri-agent-dev.yml') continue;
+        seen.add(run.id);
+        active.push(run);
+      }
+    }
+  }
+  return active;
+}
+
+function hasActiveDevRunForPull(activeRuns, prNumber, issueNumber) {
+  for (const run of activeRuns) {
+    const match = RUN_TITLE_RE.exec(String(run.display_title || ''));
+    // 标题无法解析时 Fail-Closed，视为可能冲突以防重入。
+    if (!match) return true;
+    const runIssue = Number(match[2]);
+    const runPr = Number(match[3]);
+    if (runPr > 0 && runPr === prNumber) return true;
+    if (runIssue > 0 && runIssue === issueNumber) return true;
+  }
+  return false;
+}
+
+function isResumeCandidatePull(pr, repo) {
+  if (!pr || pr.state !== 'open' || pr.draft !== false
+      || pr.base?.ref !== BASE
+      || pr.base?.repo?.full_name !== repo
+      || pr.head?.repo?.full_name !== repo
+      || !SHA.test(pr.head?.sha || '')) {
+    return null;
+  }
+  const meta = classifyManagement(pr);
+  if (!meta.managed || meta.error || !meta.branch_rule
+      || !positiveNumber(meta.issue_number)
+      || !AGENTS.includes(meta.builder)) {
+    return null;
+  }
+  return meta;
+}
+
+/**
+ * 低频定时巡检暂停的双审 PR，按分级退避窗口与上限幂等派发受控 review_pr 续跑。
+ * - 无开放纳管待续跑 PR 时秒级退出。
+ * - 任一缺失 Reviewer 属不可自动重试错误（auth_error/permission_error/other）时直接跳过转人工。
+ * - 达到自动重试上限时硬停并发送去重人工介入告警。
+ * - 派发前检查在途评审运行、双回执齐备与幂等键 PR + head_sha + review_epoch + retry_count。
+ */
+export async function resumePausedReviews({
+  api,
+  config,
+  paused = false,
+  now = Date.now(),
+  alert = async () => {},
+  runId = Number(process.env.GITHUB_RUN_ID || 0),
+  runAttempt = Number(process.env.GITHUB_RUN_ATTEMPT || 1),
+  eventsFile = process.env.TRI_AGENT_EVENTS_FILE ?? '',
+} = {}) {
+  const result = { outcome: 'ok', scanned: 0, dispatched: [], exhausted: [], skipped: [], errors: [], message: '' };
+  if (paused) {
+    result.outcome = 'skipped';
+    result.message = 'TRI_AGENT_AUTO_PAUSED=true，自动续跑巡检已暂停';
+    return result;
+  }
+  const resumeConfig = resolveReviewAutoResumeConfig(config);
+  if (!resumeConfig.enabled) {
+    result.outcome = 'skipped';
+    result.message = 'review_auto_resume 未启用，跳过自动续跑巡检';
+    return result;
+  }
+  const nowMs = Number(now);
+  if (!Number.isFinite(nowMs)) throw new Error('自动续跑巡检缺少有效当前时间戳');
+
+  const candidates = [];
+  const readPage = (page) => api.request('GET', `/repos/${api.repo}/pulls?state=open&base=${BASE}&per_page=100&page=${page}`);
+  for await (const rows of listDeliveryPages(readPage)) {
+    for (const pr of rows) {
+      const meta = isResumeCandidatePull(pr, api.repo);
+      if (meta) candidates.push({ pr, meta });
+    }
+  }
+  result.scanned = candidates.length;
+  if (!candidates.length) {
+    result.message = '无开放纳管 PR，自动续跑巡检快速退出';
+    return result;
+  }
+
+  let activeRunsCache = null;
+  const getActiveRuns = async () => {
+    if (activeRunsCache === null) activeRunsCache = await loadActiveDevRuns(api);
+    return activeRunsCache;
+  };
+
+  for (const { pr, meta } of candidates) {
+    try {
+      const comments = await api.listIssueComments(pr.number, { requireComplete: true });
+      const latestArchive = findLatestArchiveState(comments);
+      if (!latestArchive.found || latestArchive.invalid || latestArchive.legacy || latestArchive.marker?.status !== 'paused') {
+        result.skipped.push({ pr: pr.number, reason: 'not_paused' });
+        continue;
+      }
+      const marker = latestArchive.marker;
+      const currentEpoch = meta.review_epoch ?? null;
+      if (marker.pr_number !== pr.number || marker.head_sha !== pr.head.sha || marker.review_epoch !== currentEpoch) {
+        result.skipped.push({ pr: pr.number, reason: 'stale_pause' });
+        continue;
+      }
+      const reviewers = legalReviewers(meta.builder);
+      const uniqueMissing = [...new Set(marker.missing_reviewers)];
+      if (!uniqueMissing.length || uniqueMissing.length !== marker.missing_reviewers.length
+          || !uniqueMissing.every((r) => reviewers.includes(r))) {
+        result.skipped.push({ pr: pr.number, reason: 'invalid_missing_reviewers' });
+        continue;
+      }
+      if (!uniqueMissing.every((r) => RETRYABLE_REVIEWER_ERRORS.has(marker.reviewer_errors[r]))) {
+        result.skipped.push({ pr: pr.number, reason: 'non_retryable_error' });
+        continue;
+      }
+      if (marker.auto_retry_count >= resumeConfig.max_retries) {
+        await alert('review_resume_exhausted', pr.number, pr.head.sha, meta.issue_number, {
+          phase: meta.phase,
+          stage: 'review',
+          reviewEpoch: currentEpoch || '',
+        });
+        result.exhausted.push({ pr: pr.number, head_sha: pr.head.sha, review_epoch: currentEpoch, auto_retry_count: marker.auto_retry_count });
+        continue;
+      }
+      const nextRetryMs = marker.next_retry_after_utc ? Date.parse(marker.next_retry_after_utc) : NaN;
+      if (!Number.isFinite(nextRetryMs) || nextRetryMs > nowMs) {
+        result.skipped.push({ pr: pr.number, reason: 'backoff_active' });
+        continue;
+      }
+
+      const nextRetryCount = marker.auto_retry_count + 1;
+      const epochKey = currentEpoch || '0';
+      const idempotencyMarker = `<!-- tri-agent-auto:review-resume:${pr.number}:${pr.head.sha}:${epochKey}:${nextRetryCount} -->`;
+      const alreadyDispatched = comments.some((row) => isActionsBot(row?.user)
+        && String(row?.body || '').startsWith(`${idempotencyMarker}\n`));
+      if (alreadyDispatched) {
+        result.skipped.push({ pr: pr.number, reason: 'already_dispatched' });
+        continue;
+      }
+
+      const activeRuns = await getActiveRuns();
+      if (hasActiveDevRunForPull(activeRuns, pr.number, meta.issue_number)) {
+        result.skipped.push({ pr: pr.number, reason: 'in_flight_run' });
+        continue;
+      }
+
+      // 纵深防御：若双回执已齐备（即便含 blocking > 0）绝不因代码阻塞触发续跑。
+      const receiptResults = {};
+      let transientFailure = false;
+      for (const reviewer of reviewers) {
+        const found = await api.findReceipt({
+          prNumber: pr.number,
+          sha: pr.head.sha,
+          phase: meta.phase,
+          builder: meta.builder,
+          reviewer,
+          issueNumber: meta.issue_number,
+          minRunId: meta.review_min_run_id,
+          minRunAttempt: meta.review_min_run_attempt,
+        });
+        if (found?.transient) {
+          transientFailure = true;
+          break;
+        }
+        receiptResults[reviewer] = found;
+      }
+      if (transientFailure) {
+        result.skipped.push({ pr: pr.number, reason: 'receipt_lookup_transient' });
+        continue;
+      }
+      const stillMissing = reviewers.filter((r) => !receiptResults[r]?.ok);
+      if (!stillMissing.length) {
+        result.skipped.push({ pr: pr.number, reason: 'receipts_complete' });
+        continue;
+      }
+      if (!stillMissing.every((r) => uniqueMissing.includes(r) && RETRYABLE_REVIEWER_ERRORS.has(marker.reviewer_errors[r]))) {
+        result.skipped.push({ pr: pr.number, reason: 'missing_set_drifted' });
+        continue;
+      }
+
+      if (!positiveNumber(runId) || !positiveNumber(runAttempt)) {
+        throw new Error('自动续跑巡检缺少有效的 GITHUB_RUN_ID / GITHUB_RUN_ATTEMPT');
+      }
+      const freshPr = await api.getPull(pr.number);
+      const freshMeta = isResumeCandidatePull(freshPr, api.repo);
+      if (!freshMeta || freshPr.head.sha !== marker.head_sha || (freshMeta.review_epoch ?? null) !== currentEpoch) {
+        result.skipped.push({ pr: pr.number, reason: 'pr_changed_before_dispatch' });
+        continue;
+      }
+
+      const upstreamMarker = renderUpstreamDispatchMarker({
+        upstream_run_id: runId,
+        upstream_run_attempt: runAttempt,
+        source: 'review-resume',
+        pr_number: pr.number,
+        head_sha: pr.head.sha,
+        review_epoch: currentEpoch,
+        retry_count: nextRetryCount,
+      });
+      const commentBody = [
+        idempotencyMarker,
+        `已到达退避窗口，正在自动派发第 ${nextRetryCount}/${resumeConfig.max_retries} 次受控 \`review_pr\` 续跑（仅补跑缺失 Reviewer：${stillMissing.join('、')}，保留已有有效回执与阻塞项）。`,
+        '',
+        `Relates to #${meta.issue_number}`,
+        '',
+        upstreamMarker,
+      ].join('\n');
+      const receipt = await api.commentIssue(pr.number, commentBody);
+      const commentId = Number(receipt?.id);
+      if (!positiveNumber(commentId)) {
+        throw new Error(`PR #${pr.number} 自动续跑登记评论未返回有效 comment_id`);
+      }
+      const inputs = {
+        action: 'review_pr',
+        pr_number: String(pr.number),
+        upstream_comment_id: String(commentId),
+      };
+      try {
+        await api.dispatchWorkflow('tri-agent-dev.yml', BASE, inputs);
+      } catch (error) {
+        if (error instanceof GitHubApiError
+            && [400, 401, 403, 404, 422, 429].includes(error.status)
+            && positiveNumber(commentId)) {
+          await api.request('DELETE', `/repos/${api.repo}/issues/comments/${commentId}`);
+        }
+        throw error;
+      }
+      if (eventsFile) {
+        appendEventBestEffort(eventsFile, {
+          event: 'auto_handoff_dispatched',
+          issue: meta.issue_number,
+          pr: pr.number,
+          head_sha: pr.head.sha,
+          phase: meta.phase,
+          stage: 'review',
+          actor_type: 'bot',
+          builder: meta.builder,
+          trigger_type: 'auto_review_resume',
+          run_id: runId,
+          run_attempt: runAttempt,
+          outcome: 'dispatched',
+          detail: {
+            dispatch_source: 'review-resume',
+            missing_reviewers: stillMissing,
+            auto_retry_count: nextRetryCount,
+            review_epoch: currentEpoch,
+            job: 'resume-paused-reviews',
+          },
+        });
+      }
+      result.dispatched.push({ pr: pr.number, head_sha: pr.head.sha, review_epoch: currentEpoch, retry_count: nextRetryCount, missing_reviewers: stillMissing });
+    } catch (error) {
+      result.errors.push({ pr: pr.number, message: error.message });
+    }
+  }
+
+  result.message = `自动续跑巡检完成：扫描 ${result.scanned} 个开放纳管 PR，派发 ${result.dispatched.length} 个，达上限硬停 ${result.exhausted.length} 个，跳过 ${result.skipped.length} 个，异常 ${result.errors.length} 个`;
+  return result;
+}
+
 async function main() {
   if (process.argv[2] === 'verify-deploy-range') {
     console.log(verifyDeployRange(process.argv[3], readConfig()));
@@ -730,10 +1012,24 @@ async function main() {
     console.log(skipped('TRI_AGENT_AUTO_PAUSED=true，自动接力已暂停').message);
     return;
   }
-  const event = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
   const api = new GitHubApi({ repo: process.env.GITHUB_REPOSITORY, token: process.env.GITHUB_TOKEN });
   const alert = (kind, pr, sha, issue, options) => notifyAutomation({ api, kind, pr, sha, issue, ...options });
   const config = readConfig();
+  if (process.argv[2] === 'resume-paused-reviews') {
+    try {
+      const result = await resumePausedReviews({ api, config, paused, alert });
+      console.log(result.message);
+      if (result.errors.length) {
+        for (const err of result.errors) console.warn(`PR #${err.pr} 巡检异常：${err.message}`);
+      }
+    } finally {
+      if (process.env.TRI_AGENT_EVENTS_FILE) {
+        appendEventsStepSummaryBestEffort(process.env.TRI_AGENT_EVENTS_FILE, { title: '三工具自动续跑巡检事件摘要' });
+      }
+    }
+    return;
+  }
+  const event = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
   if (process.argv[2] === 'merge-approved' && !/^[1-9][0-9]*$/.test(event.inputs?.pr_number || '')) {
     throw new Error('PR 编号无效');
   }

@@ -14,7 +14,7 @@
  *   post-status     仅在目标 SHA 仍是 PR 当前 head 时写入 Commit Status
  */
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
@@ -289,10 +289,86 @@ export function isActionsBot(user) {
 export const UPSTREAM_DISPATCH_PREFIX = '<!-- tri-agent-dispatch-review:';
 const UPSTREAM_DISPATCH_MARKER_RE = /<!-- tri-agent-dispatch-review:([^\n]*?) -->/g;
 const UPSTREAM_DISPATCH_KEYS = ['upstream_run_id', 'upstream_run_attempt', 'source', 'pr_number', 'head_sha'];
+const UPSTREAM_DISPATCH_RESUME_KEYS = [
+  'upstream_run_id',
+  'upstream_run_attempt',
+  'source',
+  'pr_number',
+  'head_sha',
+  'review_epoch',
+  'retry_count',
+];
+
+export const REVIEWER_ERROR_CATEGORIES = [
+  'quota_exhausted',
+  'transient_error',
+  'auth_error',
+  'permission_error',
+  'other',
+];
+export const RETRYABLE_REVIEWER_ERRORS = new Set(['quota_exhausted', 'transient_error']);
+export const DEFAULT_REVIEW_AUTO_RESUME = Object.freeze({
+  enabled: true,
+  max_retries: 3,
+  transient_backoff_minutes: Object.freeze([30, 60, 120]),
+  quota_backoff_minutes: Object.freeze([60, 120, 300]),
+});
+export const MAX_EXPLICIT_RESET_WINDOW_MS = 24 * 60 * 60 * 1000;
+export const ARCHIVE_STATE_PREFIX = '<!-- tri-agent-archive:';
+export const ARCHIVE_STATE_SCHEMA = 1;
+const ARCHIVE_STATE_MARKER_RE = /<!-- tri-agent-archive:([^\n]*?) -->/g;
+const ARCHIVE_PAUSE_KEYS = [
+  'schema',
+  'status',
+  'pr_number',
+  'head_sha',
+  'review_epoch',
+  'missing_reviewers',
+  'reviewer_errors',
+  'auto_retry_count',
+  'next_retry_after_utc',
+];
+const ARCHIVE_FINAL_KEYS = [
+  'schema',
+  'status',
+  'pr_number',
+  'head_sha',
+  'review_epoch',
+  'blocking_count',
+];
+const ARCHIVE_FINAL_STATUSES = new Set(['approved', 'revise', 'escalated', 'head_drifted']);
+
+function isCanonicalEpochOrNull(value) {
+  if (value === null) return true;
+  if (typeof value !== 'string') return false;
+  try {
+    return normalizeReviewEpoch(value) === value;
+  } catch {
+    return false;
+  }
+}
+
+function isValidIsoUtcString(value) {
+  if (typeof value !== 'string' || !EVENT_ISO_UTC_RE.test(value)) return false;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms);
+}
 
 function isValidUpstreamDispatchPayload(obj) {
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
   const keys = Object.keys(obj);
+  if (obj.source === 'review-resume') {
+    if (keys.length !== UPSTREAM_DISPATCH_RESUME_KEYS.length
+        || !UPSTREAM_DISPATCH_RESUME_KEYS.every((key) => Object.hasOwn(obj, key))) {
+      return false;
+    }
+    return Number.isSafeInteger(obj.upstream_run_id) && obj.upstream_run_id > 0
+      && Number.isSafeInteger(obj.upstream_run_attempt) && obj.upstream_run_attempt > 0
+      && Number.isSafeInteger(obj.pr_number) && obj.pr_number > 0
+      && typeof obj.head_sha === 'string' && COMMIT_SHA_RE.test(obj.head_sha)
+      && isCanonicalEpochOrNull(obj.review_epoch)
+      && Number.isSafeInteger(obj.retry_count) && obj.retry_count > 0;
+  }
   if (keys.length !== UPSTREAM_DISPATCH_KEYS.length || !UPSTREAM_DISPATCH_KEYS.every((key) => Object.hasOwn(obj, key))) {
     return false;
   }
@@ -308,13 +384,23 @@ export function renderUpstreamDispatchMarker(payload) {
   if (!isValidUpstreamDispatchPayload(payload)) {
     throw new Error('上游接力登记标记字段无效');
   }
-  const ordered = {
-    upstream_run_id: payload.upstream_run_id,
-    upstream_run_attempt: payload.upstream_run_attempt,
-    source: payload.source,
-    pr_number: payload.pr_number,
-    head_sha: payload.head_sha,
-  };
+  const ordered = payload.source === 'review-resume'
+    ? {
+      upstream_run_id: payload.upstream_run_id,
+      upstream_run_attempt: payload.upstream_run_attempt,
+      source: payload.source,
+      pr_number: payload.pr_number,
+      head_sha: payload.head_sha,
+      review_epoch: payload.review_epoch,
+      retry_count: payload.retry_count,
+    }
+    : {
+      upstream_run_id: payload.upstream_run_id,
+      upstream_run_attempt: payload.upstream_run_attempt,
+      source: payload.source,
+      pr_number: payload.pr_number,
+      head_sha: payload.head_sha,
+    };
   return `${UPSTREAM_DISPATCH_PREFIX}${JSON.stringify(ordered)} -->`;
 }
 
@@ -344,6 +430,415 @@ export function parseUpstreamDispatchMarkers(body) {
     invalidCount += prefixCount - matchedCount;
   }
   return { markers, invalidCount };
+}
+
+function normalizePositiveMinutesArray(raw, fallback) {
+  if (!Array.isArray(raw) || !raw.length) return [...fallback];
+  const valid = raw.filter((item) => Number.isFinite(item) && item > 0 && item <= 1440);
+  if (valid.length !== raw.length) return [...fallback];
+  return valid.map((item) => Number(item));
+}
+
+/** 安全解析 review_auto_resume 配置，缺省或非法项回退默认值。 */
+export function resolveReviewAutoResumeConfig(config) {
+  const raw = config?.automation?.review_auto_resume;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      enabled: DEFAULT_REVIEW_AUTO_RESUME.enabled,
+      max_retries: DEFAULT_REVIEW_AUTO_RESUME.max_retries,
+      transient_backoff_minutes: [...DEFAULT_REVIEW_AUTO_RESUME.transient_backoff_minutes],
+      quota_backoff_minutes: [...DEFAULT_REVIEW_AUTO_RESUME.quota_backoff_minutes],
+    };
+  }
+  const enabled = raw.enabled === true;
+  const maxRetries = Number.isSafeInteger(raw.max_retries) && raw.max_retries >= 1 && raw.max_retries <= 10
+    ? raw.max_retries
+    : DEFAULT_REVIEW_AUTO_RESUME.max_retries;
+  return {
+    enabled,
+    max_retries: maxRetries,
+    transient_backoff_minutes: normalizePositiveMinutesArray(
+      raw.transient_backoff_minutes,
+      DEFAULT_REVIEW_AUTO_RESUME.transient_backoff_minutes,
+    ),
+    quota_backoff_minutes: normalizePositiveMinutesArray(
+      raw.quota_backoff_minutes,
+      DEFAULT_REVIEW_AUTO_RESUME.quota_backoff_minutes,
+    ),
+  };
+}
+
+/** 按 CLI 类型提取诊断摘要，避免将所审仓库源码正文误判为外部鉴权/额度错误。 */
+export function extractAgentDiagnostics(agent, logText = '', rawText = '') {
+  const log = typeof logText === 'string' ? logText : '';
+  const raw = typeof rawText === 'string' ? rawText : '';
+  if (agent === 'codex') {
+    const lines = log.split(/\r?\n/);
+    const matched = lines.filter((line) => /^(?:error:|not logged in(?:\s|\.|$)|AUTH_EXPIRED|QUOTA_EXHAUSTED)/i.test(line.trim()));
+    if (matched.length) return matched.join('\n');
+    // 无显式 error: 前缀时仅取尾部少量诊断行，避免吞入工具输出源码。
+    return lines.filter((line) => line.trim()).slice(-6).join('\n');
+  }
+  if (agent === 'antigravity') {
+    const diags = [];
+    for (const line of log.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let event;
+      try {
+        event = JSON.parse(trimmed);
+      } catch {
+        diags.push(trimmed);
+        continue;
+      }
+      if (!event || typeof event !== 'object') continue;
+      if (event.event === 'result' && event.result?.error) {
+        const err = event.result.error;
+        diags.push(typeof err === 'string' ? err : JSON.stringify(err));
+      } else if (event.event === 'error' && (event.error || event.message)) {
+        const err = event.error || event.message;
+        diags.push(typeof err === 'string' ? err : JSON.stringify(err));
+      }
+    }
+    return diags.join('\n');
+  }
+  const merged = [log, raw.slice(0, 4096)].filter(Boolean).join('\n');
+  return merged;
+}
+
+function clampResetMs(candidateMs, nowMs) {
+  if (!Number.isFinite(candidateMs) || !Number.isFinite(nowMs)) return null;
+  if (candidateMs <= nowMs || candidateMs > nowMs + MAX_EXPLICIT_RESET_WINDOW_MS) return null;
+  return new Date(candidateMs).toISOString();
+}
+
+/**
+ * 仅从外部明确、无歧义的错误文本中提取额度重置 UTC 时间：
+ * - 带明确时区的 ISO/UTC/GMT 时间戳
+ * - HTTP-date 格式 Retry-After
+ * - 明确的相对秒数或时长（Retry-After: 5400 / resets in 1h 30m / try again in 45 minutes）
+ * 模糊无时区本地时间或超过 24h 的时间返回 null，回退默认分级退避。
+ */
+export function parseQuotaResetTime(text, nowMs = Date.now()) {
+  if (typeof text !== 'string' || !text.trim()) return null;
+  const now = Number(nowMs);
+  if (!Number.isFinite(now)) return null;
+  const cleaned = stripVTControlCharacters(text);
+
+  // 1) 带明确时区偏移的 ISO / UTC / GMT 重置时间戳
+  const absRe = /(?:resets?(?:\s+at)?|reset[_ ]at|try\s+again\s+(?:at|after)|retry[- ]after|available\s+(?:at|after))[\s:=]+["']?(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:\s*(?:Z|UTC|GMT)|[+-]\d{2}:?\d{2}))/gi;
+  for (const match of cleaned.matchAll(absRe)) {
+    let rawTs = match[1].trim().replace(/\s+(UTC|GMT)$/i, 'Z').replace(/\s+Z$/i, 'Z');
+    if (/^\d{4}-\d{2}-\d{2} /.test(rawTs)) rawTs = rawTs.replace(' ', 'T');
+    if (/[+-]\d{4}$/.test(rawTs)) rawTs = `${rawTs.slice(0, -2)}:${rawTs.slice(-2)}`;
+    const parsed = clampResetMs(Date.parse(rawTs), now);
+    if (parsed) return parsed;
+  }
+
+  // 2) HTTP-date 格式 Retry-After（严格要求 GMT/UTC）
+  const httpDateRe = /retry[- ]after[\s:=]+["']?([A-Za-z]{3},\s+\d{2}\s+[A-Za-z]{3}\s+\d{4}\s+\d{2}:\d{2}:\d{2}\s+(?:GMT|UTC))/gi;
+  for (const match of cleaned.matchAll(httpDateRe)) {
+    const parsed = clampResetMs(Date.parse(match[1].trim()), now);
+    if (parsed) return parsed;
+  }
+
+  // 3) Retry-After 明确秒数
+  const retrySecondsRe = /retry[- ]after[\s:=]+["']?(\d{1,6})\b(?!\s*(?:ms|milliseconds?|[hm]))/gi;
+  for (const match of cleaned.matchAll(retrySecondsRe)) {
+    const secs = Number(match[1]);
+    if (Number.isFinite(secs) && secs > 0) {
+      const parsed = clampResetMs(now + secs * 1000, now);
+      if (parsed) return parsed;
+    }
+  }
+
+  // 4) 明确相对时长（如 resets in 1h 30m / try again in 2 hours 15 minutes / retry after 45m）
+  const relRe = /(?:resets?\s+in|try\s+again\s+in|retry[- ]after(?:\s+in)?|available\s+in)[\s:=]+["']?((?:\d+\s*(?:hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)[\s,]*(?:and\s+)?)+)/gi;
+  for (const match of cleaned.matchAll(relRe)) {
+    const expr = match[1];
+    let totalMs = 0;
+    let matchedAny = false;
+    for (const part of expr.matchAll(/(\d+)\s*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b/gi)) {
+      const val = Number(part[1]);
+      const unit = part[2].toLowerCase();
+      if (!Number.isFinite(val) || val < 0) continue;
+      matchedAny = true;
+      if (unit.startsWith('h')) totalMs += val * 3600_000;
+      else if (unit.startsWith('m')) totalMs += val * 60_000;
+      else totalMs += val * 1000;
+    }
+    if (matchedAny && totalMs > 0) {
+      const parsed = clampResetMs(now + totalMs, now);
+      if (parsed) return parsed;
+    }
+  }
+
+  return null;
+}
+
+const AUTH_ERROR_RE = /\bAUTH_EXPIRED\b|not logged in|please (?:log ?in|login)|sign ?in|authentication (?:failed|required)|unauthorized|invalid credentials|token[^\n]*expired|expired[^\n]*token|auth(?:entication)? expired|\b401\b/i;
+const QUOTA_ERROR_RE = /\bQUOTA_EXHAUSTED\b|quota|rate[ _-]?limit|usage limit|limit reached|insufficient (?:quota|credits)|exceeded[^\n]*(?:limit|quota)|too many requests|\b429\b|resets? at|resource[_ ]exhausted/i;
+const PERMISSION_ERROR_RE = /\b403\b|forbidden|permission denied|access denied|insufficient permissions|not authorized|account suspended|organization restricted|policy violation/i;
+const TRANSIENT_ERROR_RE = /\b50[0234]\b|\b52[0-9]\b|bad gateway|service unavailable|gateway timeout|internal server error|overloaded|temporarily unavailable|timed? ?out|timeout|econnreset|econnrefused|etimedout|enotfound|ehostunreach|eai_again|socket hang up|network error|connection reset|connection closed|stream disconnected|fetch failed|tls handshake/i;
+const NON_RETRYABLE_FAIL_REASONS = new Set(['worktree_dirty', 'head_changed', 'invalid_receipt']);
+
+/** 对单个 Reviewer 的失败做严格优先级分类（未知错误一律归入 other 且不自动重试）。 */
+export function classifyReviewerFailure({
+  agent = '',
+  exitCode = null,
+  logText = '',
+  rawText = '',
+  reason = '',
+  nowMs = Date.now(),
+} = {}) {
+  const normalizedReason = String(reason || '').trim();
+  if (NON_RETRYABLE_FAIL_REASONS.has(normalizedReason)) {
+    return { category: 'other', retryable: false, reset_at_utc: null };
+  }
+  const code = exitCode === null || exitCode === undefined || exitCode === ''
+    ? null
+    : Number(exitCode);
+  const diag = extractAgentDiagnostics(agent, logText, rawText);
+  if (code === 10) {
+    return { category: 'auth_error', retryable: false, reset_at_utc: null };
+  }
+  if (code === 11) {
+    return { category: 'quota_exhausted', retryable: true, reset_at_utc: parseQuotaResetTime(diag, nowMs) };
+  }
+  if (AUTH_ERROR_RE.test(diag)) {
+    return { category: 'auth_error', retryable: false, reset_at_utc: null };
+  }
+  if (QUOTA_ERROR_RE.test(diag)) {
+    return { category: 'quota_exhausted', retryable: true, reset_at_utc: parseQuotaResetTime(diag, nowMs) };
+  }
+  if (PERMISSION_ERROR_RE.test(diag)) {
+    return { category: 'permission_error', retryable: false, reset_at_utc: null };
+  }
+  if (code === 124 || TRANSIENT_ERROR_RE.test(diag)) {
+    return { category: 'transient_error', retryable: true, reset_at_utc: null };
+  }
+  return { category: 'other', retryable: false, reset_at_utc: null };
+}
+
+/**
+ * 计算暂停状态与分级退避时间。
+ * 只要任一缺失 Reviewer 不可自动重试（auth_error / permission_error / other），整体即不可自动续跑。
+ */
+export function computeReviewPauseState({
+  prNumber,
+  headSha,
+  reviewEpoch = null,
+  missingReviewers,
+  reviewerErrors = {},
+  resetAtByReviewer = {},
+  autoRetryCount = 0,
+  config = null,
+  nowMs = Date.now(),
+}) {
+  if (!Number.isSafeInteger(prNumber) || prNumber <= 0) throw new Error(`暂停状态缺少有效 PR 编号：${prNumber}`);
+  if (!COMMIT_SHA_RE.test(String(headSha || ''))) throw new Error(`暂停状态缺少有效 head_sha：${headSha}`);
+  const epoch = reviewEpoch ? normalizeReviewEpoch(reviewEpoch) : null;
+  if (!Array.isArray(missingReviewers) || !missingReviewers.length) {
+    throw new Error('暂停状态缺少 missingReviewers');
+  }
+  const uniqueMissing = [...new Set(missingReviewers.filter((r) => AGENTS.includes(r)))].sort();
+  if (!uniqueMissing.length) throw new Error('暂停状态 missingReviewers 无合法 Reviewer');
+  const retryCount = Number.isSafeInteger(autoRetryCount) && autoRetryCount >= 0 ? autoRetryCount : 0;
+  const resolved = resolveReviewAutoResumeConfig(config);
+  const normalizedErrors = {};
+  for (const reviewer of uniqueMissing) {
+    const rawCat = reviewerErrors?.[reviewer];
+    normalizedErrors[reviewer] = REVIEWER_ERROR_CATEGORIES.includes(rawCat) ? rawCat : 'other';
+  }
+  const nonRetryableReviewers = uniqueMissing.filter((r) => !RETRYABLE_REVIEWER_ERRORS.has(normalizedErrors[r]));
+  const retryable = nonRetryableReviewers.length === 0;
+  const exhausted = retryable && retryCount >= resolved.max_retries;
+  const now = Number(nowMs);
+  let nextRetryAfterUtc = null;
+  if (retryable && !exhausted && Number.isFinite(now)) {
+    let latestMs = now;
+    for (const reviewer of uniqueMissing) {
+      const cat = normalizedErrors[reviewer];
+      if (cat === 'quota_exhausted') {
+        const explicit = resetAtByReviewer?.[reviewer];
+        const explicitMs = typeof explicit === 'string' && isValidIsoUtcString(explicit)
+          ? Date.parse(explicit)
+          : NaN;
+        if (Number.isFinite(explicitMs) && explicitMs > now && explicitMs <= now + MAX_EXPLICIT_RESET_WINDOW_MS) {
+          latestMs = Math.max(latestMs, explicitMs);
+          continue;
+        }
+        const ladder = resolved.quota_backoff_minutes;
+        const waitMin = ladder[Math.min(retryCount, ladder.length - 1)];
+        latestMs = Math.max(latestMs, now + waitMin * 60_000);
+      } else {
+        const ladder = resolved.transient_backoff_minutes;
+        const waitMin = ladder[Math.min(retryCount, ladder.length - 1)];
+        latestMs = Math.max(latestMs, now + waitMin * 60_000);
+      }
+    }
+    nextRetryAfterUtc = new Date(latestMs).toISOString();
+  }
+  const markerPayload = {
+    schema: ARCHIVE_STATE_SCHEMA,
+    status: 'paused',
+    pr_number: prNumber,
+    head_sha: headSha,
+    review_epoch: epoch,
+    missing_reviewers: uniqueMissing,
+    reviewer_errors: normalizedErrors,
+    auto_retry_count: retryCount,
+    next_retry_after_utc: nextRetryAfterUtc,
+  };
+  return {
+    markerPayload,
+    retryable,
+    exhausted,
+    maxRetries: resolved.max_retries,
+    nonRetryableReviewers,
+  };
+}
+
+function isValidArchiveStatePayload(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+  if (obj.schema !== ARCHIVE_STATE_SCHEMA) return false;
+  if (!Number.isSafeInteger(obj.pr_number) || obj.pr_number <= 0) return false;
+  if (typeof obj.head_sha !== 'string' || !COMMIT_SHA_RE.test(obj.head_sha)) return false;
+  if (!isCanonicalEpochOrNull(obj.review_epoch)) return false;
+  const keys = Object.keys(obj);
+  if (obj.status === 'paused') {
+    if (keys.length !== ARCHIVE_PAUSE_KEYS.length || !ARCHIVE_PAUSE_KEYS.every((k) => Object.hasOwn(obj, k))) {
+      return false;
+    }
+    if (!Array.isArray(obj.missing_reviewers) || !obj.missing_reviewers.length) return false;
+    const seen = new Set();
+    for (const r of obj.missing_reviewers) {
+      if (!AGENTS.includes(r) || seen.has(r)) return false;
+      seen.add(r);
+    }
+    if (!obj.reviewer_errors || typeof obj.reviewer_errors !== 'object' || Array.isArray(obj.reviewer_errors)) {
+      return false;
+    }
+    const errKeys = Object.keys(obj.reviewer_errors);
+    if (errKeys.length !== seen.size || !errKeys.every((r) => seen.has(r) && REVIEWER_ERROR_CATEGORIES.includes(obj.reviewer_errors[r]))) {
+      return false;
+    }
+    if (!Number.isSafeInteger(obj.auto_retry_count) || obj.auto_retry_count < 0) return false;
+    if (obj.next_retry_after_utc !== null && !isValidIsoUtcString(obj.next_retry_after_utc)) return false;
+    return true;
+  }
+  if (!ARCHIVE_FINAL_STATUSES.has(obj.status)) return false;
+  if (keys.length !== ARCHIVE_FINAL_KEYS.length || !ARCHIVE_FINAL_KEYS.every((k) => Object.hasOwn(obj, k))) {
+    return false;
+  }
+  return Number.isSafeInteger(obj.blocking_count) && obj.blocking_count >= 0;
+}
+
+/** 渲染归档评论首行隐藏状态标记（paused 或终态覆盖标记）。 */
+export function renderArchiveStateMarker(payload) {
+  if (!isValidArchiveStatePayload(payload)) {
+    throw new Error('归档状态标记字段无效');
+  }
+  const ordered = payload.status === 'paused'
+    ? {
+      schema: payload.schema,
+      status: payload.status,
+      pr_number: payload.pr_number,
+      head_sha: payload.head_sha,
+      review_epoch: payload.review_epoch,
+      missing_reviewers: [...payload.missing_reviewers].sort(),
+      reviewer_errors: Object.fromEntries(
+        [...payload.missing_reviewers].sort().map((r) => [r, payload.reviewer_errors[r]]),
+      ),
+      auto_retry_count: payload.auto_retry_count,
+      next_retry_after_utc: payload.next_retry_after_utc,
+    }
+    : {
+      schema: payload.schema,
+      status: payload.status,
+      pr_number: payload.pr_number,
+      head_sha: payload.head_sha,
+      review_epoch: payload.review_epoch,
+      blocking_count: payload.blocking_count,
+    };
+  return `${ARCHIVE_STATE_PREFIX}${JSON.stringify(ordered)} -->`;
+}
+
+/** 解析归档评论中的隐藏状态标记，区分合法标记与损坏标记数量。 */
+export function parseArchiveStateMarkers(body) {
+  const text = String(body || '');
+  const markers = [];
+  let invalidCount = 0;
+  let matchedCount = 0;
+  for (const match of text.matchAll(ARCHIVE_STATE_MARKER_RE)) {
+    matchedCount += 1;
+    let parsed;
+    try {
+      parsed = JSON.parse(match[1].trim());
+    } catch {
+      invalidCount += 1;
+      continue;
+    }
+    if (!isValidArchiveStatePayload(parsed)) {
+      invalidCount += 1;
+      continue;
+    }
+    markers.push(parsed);
+  }
+  const prefixCount = text.split(ARCHIVE_STATE_PREFIX).length - 1;
+  if (prefixCount > matchedCount) {
+    invalidCount += prefixCount - matchedCount;
+  }
+  return { markers, invalidCount };
+}
+
+/** 查找 PR 评论中最新一条由 github-actions[bot] 发布的归档汇总状态。 */
+export function findLatestArchiveState(comments) {
+  const list = Array.isArray(comments) ? comments : [];
+  const botComments = list
+    .filter((comment) => isActionsBot(comment?.user) && Number.isSafeInteger(comment?.id) && comment.id > 0)
+    .sort((a, b) => b.id - a.id);
+  for (const comment of botComments) {
+    const body = String(comment.body || '');
+    const hasMarker = body.includes(ARCHIVE_STATE_PREFIX);
+    const isSummary = /^## 三工具双审汇总/m.test(body);
+    if (!hasMarker && !isSummary) continue;
+    if (!hasMarker) {
+      return { found: true, comment, marker: null, invalid: false, legacy: true };
+    }
+    const { markers, invalidCount } = parseArchiveStateMarkers(body);
+    if (invalidCount > 0 || markers.length !== 1) {
+      return { found: true, comment, marker: null, invalid: true, legacy: false };
+    }
+    return { found: true, comment, marker: markers[0], invalid: false, legacy: false };
+  }
+  return { found: false, comment: null, marker: null, invalid: false, legacy: false };
+}
+
+function readBoundedFileText(file, maxEdgeBytes = 65536) {
+  if (!file || !existsSync(file)) return '';
+  let fd;
+  try {
+    fd = openSync(file, 'r');
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size <= 0) return '';
+    if (stat.size <= maxEdgeBytes * 2) {
+      const buf = Buffer.alloc(stat.size);
+      const read = readSync(fd, buf, 0, stat.size, 0);
+      return buf.subarray(0, read).toString('utf8');
+    }
+    const head = Buffer.alloc(maxEdgeBytes);
+    const tail = Buffer.alloc(maxEdgeBytes);
+    const headRead = readSync(fd, head, 0, maxEdgeBytes, 0);
+    const tailRead = readSync(fd, tail, 0, maxEdgeBytes, stat.size - maxEdgeBytes);
+    return `${head.subarray(0, headRead).toString('utf8')}\n${tail.subarray(0, tailRead).toString('utf8')}`;
+  } catch {
+    return '';
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch {}
+    }
+  }
 }
 
 export function renderManagedMarker(marker) {
@@ -1770,6 +2265,7 @@ export const EVENT_TRIGGER_TYPES = [
   'auto_publish',
   'auto_revision',
   'auto_ci_fix',
+  'auto_review_resume',
   'auto_merge',
   'manual_dispatch',
   'manual_review_pr',
@@ -1963,6 +2459,18 @@ function sanitizeByOp(raw) {
   return out;
 }
 
+function sanitizeReviewerErrors(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (!AGENTS.includes(key)) continue;
+    if (typeof value === 'string' && REVIEWER_ERROR_CATEGORIES.includes(value)) {
+      out[key] = value;
+    }
+  }
+  return Object.keys(out).length ? out : null;
+}
+
 // detail 字段严格白名单；刻意排除 source / code / diff / patch / prompt / body / token / secret / log / stdout / stderr 等。
 export const DETAIL_WHITELIST = {
   // 自测统计
@@ -1990,8 +2498,13 @@ export const DETAIL_WHITELIST = {
   verdict: (v) => enumOrNull(['APPROVE', 'REQUEST_CHANGES', 'MISSING'], v),
   receipt_source: (v) => enumOrNull(['本轮', '既有', 'revision', 'ci-fix'], v),
   missing_reviewers: agentArray,
+  reviewer_errors: sanitizeReviewerErrors,
+  auto_retry_count: nonNegIntOrNull,
+  next_retry_after_utc: isoUtcOrNull,
+  auto_resume_exhausted: boolOrNull,
+  review_epoch: shortStrOrNull(32),
   pause_reason: shortStrOrNull(64),
-  dispatch_source: (v) => enumOrNull(['revision', 'ci-fix', 'issue_to_design', 'design_merge_to_code', 'authorization'], v),
+  dispatch_source: (v) => enumOrNull(['revision', 'ci-fix', 'review-resume', 'issue_to_design', 'design_merge_to_code', 'authorization'], v),
   ci_fix_number: nonNegIntOrNull,
   max_ci_fixes: nonNegIntOrNull,
   ci_category: shortStrOrNull(64),
@@ -2685,6 +3198,48 @@ async function main() {
       summaryFile: args['summary-file'] || process.env.GITHUB_STEP_SUMMARY,
       title: args.title || '三工具运行事件摘要',
     });
+    return;
+  }
+  if (command === 'classify-review-error') {
+    const reviewer = normalizeAgent(args.reviewer || '');
+    const prNumber = Number(args.pr || 0);
+    const sha = String(args.sha || '').trim();
+    const runId = Number(args['run-id'] || process.env.GITHUB_RUN_ID || 0);
+    const runAttempt = Number(args['run-attempt'] || process.env.GITHUB_RUN_ATTEMPT || 1);
+    const exitCodeRaw = args['exit-code'];
+    const exitCode = exitCodeRaw === undefined || exitCodeRaw === '' ? null : Number(exitCodeRaw);
+    if (!reviewer) throw new Error(`classify-review-error 无效 reviewer：${args.reviewer}`);
+    if (!Number.isSafeInteger(prNumber) || prNumber <= 0) throw new Error(`classify-review-error 无效 pr：${args.pr}`);
+    if (!COMMIT_SHA_RE.test(sha)) throw new Error(`classify-review-error 无效 sha：${sha}`);
+    if (!Number.isSafeInteger(runId) || runId <= 0) throw new Error(`classify-review-error 无效 run-id：${runId}`);
+    if (!Number.isSafeInteger(runAttempt) || runAttempt <= 0) throw new Error(`classify-review-error 无效 run-attempt：${runAttempt}`);
+    const outFile = args.out;
+    if (!outFile) throw new Error('classify-review-error 缺少 --out');
+    const logText = readBoundedFileText(args.log);
+    const rawText = readBoundedFileText(args.raw);
+    const classified = classifyReviewerFailure({
+      agent: reviewer,
+      exitCode: Number.isInteger(exitCode) ? exitCode : null,
+      logText,
+      rawText,
+      reason: args.reason || '',
+      nowMs: args['now-ms'] ? Number(args['now-ms']) : Date.now(),
+    });
+    const record = {
+      schema: 1,
+      pr_number: prNumber,
+      checked_out_sha: sha,
+      run_id: runId,
+      run_attempt: runAttempt,
+      reviewer,
+      exit_code: Number.isInteger(exitCode) ? exitCode : null,
+      category: classified.category,
+      retryable: classified.retryable,
+      reset_at_utc: classified.reset_at_utc,
+    };
+    mkdirSync(dirname(outFile), { recursive: true });
+    writeFileSync(outFile, `${JSON.stringify(record, null, 2)}\n`);
+    console.log(JSON.stringify(record));
     return;
   }
   throw new Error(`未知子命令：${command}`);

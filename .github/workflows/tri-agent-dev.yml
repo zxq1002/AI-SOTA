@@ -111,6 +111,8 @@ jobs:
       revisions_used: ${{ steps.prepare.outputs.revisions_used }}
       review_min_run_id: ${{ steps.prepare.outputs.review_min_run_id }}
       review_min_run_attempt: ${{ steps.prepare.outputs.review_min_run_attempt }}
+      review_epoch: ${{ steps.prepare.outputs.review_epoch }}
+      auto_retry_count: ${{ steps.prepare.outputs.auto_retry_count }}
       handoff_blocked: ${{ steps.prepare.outputs.handoff_blocked }}
       trigger_type: ${{ steps.prepare.outputs.trigger_type }}
     steps:
@@ -954,11 +956,14 @@ jobs:
                 --job review \
                 --best-effort >/dev/null || true
             fi
+            fail_reason="exit_nonzero"
             if [ "$code" -eq 0 ]; then
               if [ -n "$(git status --porcelain)" ]; then
+                fail_reason="worktree_dirty"
                 echo "Reviewer ${REVIEWER} 修改了工作区，拒绝其回执"
                 git status --short
               elif [ "$(git rev-parse HEAD)" != "$SHA" ]; then
+                fail_reason="head_changed"
                 echo "Reviewer ${REVIEWER} 导致 HEAD 变化，拒绝其回执"
               else
                 set +e
@@ -975,12 +980,30 @@ jobs:
                   --run-attempt "${GITHUB_RUN_ATTEMPT:-1}"
                 rc=$?
                 set -e
-                [ "$rc" -eq 0 ] || echo "Reviewer ${REVIEWER} 回执校验失败"
+                if [ "$rc" -eq 0 ]; then
+                  fail_reason=""
+                else
+                  fail_reason="invalid_receipt"
+                  echo "Reviewer ${REVIEWER} 回执校验失败"
+                fi
               fi
             else
               if [ "$code" -eq 10 ]; then echo "login=true" >> "$GITHUB_OUTPUT"; fi
               if [ "$code" -eq 11 ]; then echo "quota=true" >> "$GITHUB_OUTPUT"; fi
               echo "Reviewer ${REVIEWER} 执行失败（退出码 ${code}）"
+            fi
+            if [ ! -f ".tri-agent/review-${REVIEWER}.json" ]; then
+              node "$RUNNER_TEMP/control/tri-agent-lib.mjs" classify-review-error \
+                --reviewer "$REVIEWER" \
+                --pr "$PR" \
+                --sha "$SHA" \
+                --run-id "$GITHUB_RUN_ID" \
+                --run-attempt "${GITHUB_RUN_ATTEMPT:-1}" \
+                --exit-code "$code" \
+                --reason "${fail_reason:-other}" \
+                --log ".tri-agent/raw-${REVIEWER}.txt.log" \
+                --raw ".tri-agent/raw-${REVIEWER}.txt" \
+                --out ".tri-agent/review-error-${REVIEWER}.json" >/dev/null || true
             fi
             git reset --hard "$SHA" >/dev/null 2>&1 || true
             git clean -fd >/dev/null 2>&1 || true
@@ -1021,6 +1044,7 @@ jobs:
           name: ${{ steps.raw-meta.outputs.name }}
           path: |
             .tri-agent/review-*.json
+            .tri-agent/review-error-*.json
             .tri-agent/raw-*.txt.log
           if-no-files-found: ignore
           include-hidden-files: true
@@ -1045,6 +1069,7 @@ jobs:
       approved: ${{ steps.archive.outputs.approved }}
       paused: ${{ steps.archive.outputs.paused }}
       escalated: ${{ steps.archive.outputs.escalated }}
+      auto_resume_exhausted: ${{ steps.archive.outputs.auto_resume_exhausted }}
     env:
       PR_NUMBER: ${{ needs.publish.outputs.pr_number || needs.prepare.outputs.pr_number }}
       HEAD_SHA: ${{ needs.publish.outputs.head_sha || needs.prepare.outputs.head_sha }}
@@ -1087,6 +1112,9 @@ jobs:
           RAW_REVIEW_RUN_ATTEMPT: ${{ needs.review.outputs.review_run_attempt }}
           REVIEW_MIN_RUN_ID: ${{ needs.prepare.outputs.review_min_run_id }}
           REVIEW_MIN_RUN_ATTEMPT: ${{ needs.prepare.outputs.review_min_run_attempt }}
+          REVIEW_EPOCH: ${{ needs.prepare.outputs.review_epoch }}
+          AUTO_RETRY_COUNT: ${{ needs.prepare.outputs.auto_retry_count }}
+          TRIGGER_TYPE: ${{ needs.prepare.outputs.trigger_type }}
         run: |
           extra_archive=()
           [ -n "${PUBLISHED_SHA:-}" ] && extra_archive+=(--published-sha "$PUBLISHED_SHA")
@@ -1109,6 +1137,8 @@ jobs:
             --review-run-attempt "${RAW_REVIEW_RUN_ATTEMPT:-${GITHUB_RUN_ATTEMPT:-1}}" \
             --review-min-run-id "${REVIEW_MIN_RUN_ID:-}" \
             --review-min-run-attempt "${REVIEW_MIN_RUN_ATTEMPT:-}" \
+            --review-epoch "${REVIEW_EPOCH:-}" \
+            --auto-retry-count "${AUTO_RETRY_COUNT:-0}" \
             --trigger-type "${TRIGGER_TYPE:-}" \
             --events-out "${RUNNER_TEMP}/tri-agent-events.jsonl" \
             --verify-head \
@@ -1517,6 +1547,7 @@ jobs:
              needs.publish-ci-fix.result == 'failure' ||
              needs.publish.outputs.publish_result == 'no_changes' || needs.publish-revision.outputs.publish_result == 'no_changes' || needs.publish-ci-fix.outputs.publish_result == 'no_changes' ||
              needs.archive.outputs.escalated == 'true' ||
+             needs.archive.outputs.auto_resume_exhausted == 'true' ||
              needs.build.outputs.login == 'true' || needs.build.outputs.quota == 'true' ||
              needs.ci-fix.outputs.login == 'true' || needs.ci-fix.outputs.quota == 'true' ||
              needs.review.outputs.login == 'true' || needs.review.outputs.quota == 'true' ||
@@ -1561,6 +1592,8 @@ jobs:
           PUBLISH_CI_FIX_FAILED: ${{ needs.publish-ci-fix.result == 'failure' }}
           NO_CHANGES: ${{ needs.publish.outputs.publish_result == 'no_changes' || needs.publish-revision.outputs.publish_result == 'no_changes' || needs.publish-ci-fix.outputs.publish_result == 'no_changes' }}
           ESCALATED: ${{ needs.archive.outputs.escalated }}
+          AUTO_RESUME_EXHAUSTED: ${{ needs.archive.outputs.auto_resume_exhausted }}
+          REVIEW_EPOCH: ${{ needs.prepare.outputs.review_epoch }}
           BUILD_LOGIN: ${{ needs.build.outputs.login }}
           BUILD_QUOTA: ${{ needs.build.outputs.quota }}
           CIFIX_LOGIN: ${{ needs.ci-fix.outputs.login }}
@@ -1588,6 +1621,7 @@ jobs:
             notify no_changes revise --reason-file .tri-agent/no-changes/no-changes-reason.txt
           fi
           if [ "$ESCALATED" = "true" ]; then notify revisions_exhausted revise; fi
+          if [ "$AUTO_RESUME_EXHAUSTED" = "true" ]; then notify review_resume_exhausted review --review-epoch "$REVIEW_EPOCH"; fi
           if [ "$BUILD_LOGIN" = "true" ]; then notify login_required build; fi
           if [ "$BUILD_QUOTA" = "true" ]; then notify quota_exhausted build; fi
           if [ "$CIFIX_LOGIN" = "true" ]; then notify login_required revise; fi
