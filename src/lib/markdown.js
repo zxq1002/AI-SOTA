@@ -9,7 +9,7 @@ import { parseFrontMatterSafe } from './front-matter.js';
 import { esc } from './html.js';
 import { plainText, countWords, normTitle } from './meta.js';
 import { applyHistory, removeLines, frontMatterKeepsHistory, dropTitleHeading } from './doc-history.js';
-import { parseDataImageUri, normalizeImageSrc, isDataImageSrc, INLINE_IMAGE_DEFAULTS } from './inline-images.js';
+import { parseDataImageUri, normalizeImageSrc, isDataImageSrc, INLINE_IMAGE_DEFAULTS, replaceInlineImagesWithPlaceholder } from './inline-images.js';
 
 // 渲染逻辑变更时递增，服务启动时会自动重渲染旧版本
 // 9：en/zh 成对围栏渲染为中英对照双栏（bi-pair）
@@ -368,6 +368,192 @@ const SANITIZE = {
 };
 
 
+// 目录：收集 h1–h3；若正文存在多个 h1，则 h1 作为一级，否则从 h2 开始。
+// 渲染目录与按章节读取共用同一筛选规则与锚点来源，保证 get_report_outline 的 toc 锚点可回读。
+function collectTocEntries(tokens) {
+  const heads = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.type === 'heading_open' && ['h1', 'h2', 'h3'].includes(t.tag)) {
+      heads.push({
+        level: Number(t.tag[1]), id: t.attrGet('id'), text: plainText(tokens[i + 1]?.content ?? ''),
+        tokenIndex: i, tokenLevel: t.level, lineStart: t.map ? t.map[0] : null,
+      });
+    }
+  }
+  const h1Count = heads.filter((h) => h.level === 1).length;
+  const top = h1Count >= 2 ? 1 : 2;
+  return heads
+    .filter((h) => h.level >= top && h.level <= top + 1 && h.id && h.text)
+    .map((h) => ({
+      level: h.level - top + 1, rawLevel: h.level, id: h.id, text: h.text,
+      tokenIndex: h.tokenIndex, tokenLevel: h.tokenLevel, lineStart: h.lineStart,
+    }));
+}
+
+export class MarkdownSectionError extends Error {
+  constructor(code, message, extra = {}) {
+    super(message);
+    this.name = 'MarkdownSectionError';
+    this.code = code;
+    Object.assign(this, extra);
+  }
+}
+
+function firstBlockIndex(tokens) {
+  return tokens.findIndex((t) => t.block && (t.nesting === 1 || ['fence', 'hr', 'html_block', 'code_block'].includes(t.type)));
+}
+
+function normalizeTocExpectation(value) {
+  if (!Array.isArray(value)) return null;
+  const out = [];
+  for (const entry of value) {
+    if (!entry || typeof entry !== 'object' || !Number.isInteger(entry.level)
+      || typeof entry.id !== 'string' || typeof entry.text !== 'string') return null;
+    out.push({ level: entry.level, id: entry.id, text: entry.text });
+  }
+  return out;
+}
+
+function tocMatches(entries, expected) {
+  if (entries.length !== expected.length) return false;
+  return entries.every((entry, i) => entry.level === expected[i].level
+    && entry.id === expected[i].id && entry.text === expected[i].text);
+}
+
+function buildSectionCandidate(tokens, { title, front, hideHistory, history, mode }) {
+  let droppedTitleLines = null;
+  if (mode === 'title') {
+    // 沿用 dropTitleHeading 判定，并记录被剥离首标题的源码行，全文与章节读取均不返回该行。
+    if (title) {
+      const first = firstBlockIndex(tokens);
+      const candidate = first >= 0 ? tokens[first] : null;
+      const inline = first >= 0 ? tokens[first + 1] : null;
+      if (candidate?.type === 'heading_open' && candidate.tag === 'h1' && inline
+        && normTitle(inline.content).startsWith(normTitle(title)) && candidate.map) {
+        droppedTitleLines = [candidate.map[0], candidate.map[1]];
+      }
+    }
+    if (!dropTitleHeading(tokens, title, normTitle)) droppedTitleLines = null;
+  } else if (mode === 'first-h1') {
+    // 标题被后台改名后，按发布时既有的首标题剥离结果校准（仅当首个块就是 h1 时剥离）。
+    const first = firstBlockIndex(tokens);
+    const candidate = first >= 0 ? tokens[first] : null;
+    if (candidate?.type === 'heading_open' && candidate.tag === 'h1' && tokens[first + 1]) {
+      if (candidate.map) droppedTitleLines = [candidate.map[0], candidate.map[1]];
+      tokens.splice(first, 3);
+    }
+  }
+  const removedLines = [];
+  if (hideHistory) {
+    const rules = { ...(history || {}) };
+    if (frontMatterKeepsHistory(front)) rules.mode = 'keep';
+    removedLines.push(...(applyHistory(tokens, rules).removedLines || []));
+  }
+  return { tokens, droppedTitleLines, removedLines, entries: collectTocEntries(tokens) };
+}
+
+/**
+ * 从报告正文提取可见全文或指定章节，复用 renderMarkdown 同一解析实例、首标题剥离、
+ * 历史隐藏与目录筛选规则；传入 expectedToc（如持久化的 versions.toc）时据此校准首标题处理
+ * 与章节索引，保证后台改名后目录锚点仍可逐项回读。命中章节标题与 versions.toc 保持 1:1 对齐。
+ * @param {string} source 报告 Markdown（可含 front matter）
+ * @param {object} [opts] { title, hideHistory, history, section, expectedToc, imagePlaceholders }
+ * @returns {{ content: string, section: { id: string, title: string, level: number } | null, toc: Array<{level:number,id:string,text:string}> }}
+ */
+export function extractMarkdownSection(source, {
+  title = '', hideHistory = true, history = {}, section, expectedToc, imagePlaceholders = false,
+} = {}) {
+  // 与 renderMarkdown 一致先按原始换行解析 front matter（其分隔行只认 LF/CRLF，
+  // 单独 CR 的 front matter 不被识别，避免提前规范化而激活前台未生效的 history: keep）；
+  // 再仅对提取出的正文统一换行，供词元解析、图片替换与按行切片共用同一行坐标。
+  const raw = String(source || '');
+  const { data: front, content: rawBody } = parseFrontMatterSafe(raw);
+  const body = rawBody.replace(/\r\n?/g, '\n');
+  const expected = normalizeTocExpectation(expectedToc);
+  let chosen = null;
+  for (const mode of expected ? ['title', 'first-h1', 'none'] : ['title']) {
+    const candidate = buildSectionCandidate(md.parse(body, {}), { title, front, hideHistory, history, mode });
+    if (!chosen) chosen = candidate;
+    if (!expected || tocMatches(candidate.entries, expected)) { chosen = candidate; break; }
+  }
+  const { tokens, droppedTitleLines, removedLines, entries } = chosen;
+  const removed = new Set();
+  for (const [a, b] of removedLines) {
+    if (!Number.isFinite(a) || !Number.isFinite(b)) continue;
+    for (let n = Math.max(0, a); n < b; n++) removed.add(n);
+  }
+  if (droppedTitleLines) for (let n = droppedTitleLines[0]; n < droppedTitleLines[1]; n++) removed.add(n);
+
+  const lines = body.split('\n');
+  let outputLines = lines;
+  if (imagePlaceholders) {
+    // 基于整篇可见 Markdown 的解析位置替换内联图，避免章节切片丢失列表/引用等容器上下文。
+    const replaced = replaceInlineImagesWithPlaceholder(body, { bodyOnly: true });
+    const replacedLines = replaced.split('\n');
+    if (replacedLines.length === lines.length) outputLines = replacedLines;
+  }
+  let matched = null;
+  if (section !== undefined && section !== null) {
+    const query = String(section).trim();
+    const findId = (id) => entries.find((entry) => entry.id === id);
+    matched = findId(query);
+    if (!matched && query.startsWith('#')) matched = findId(query.slice(1));
+    if (!matched) {
+      const norm = (value) => String(value).trim().toLowerCase();
+      const wanted = norm(query);
+      const hits = entries.filter((entry) => norm(entry.text) === wanted);
+      if (hits.length === 1) matched = hits[0];
+      else if (hits.length > 1) {
+        throw new MarkdownSectionError('ambiguous_section', 'Section title matches multiple headings; pass an anchor id from get_report_outline', {
+          candidates: hits.map((entry) => ({ id: entry.id, title: entry.text, level: entry.level })),
+        });
+      } else {
+        throw new MarkdownSectionError('section_not_found', 'Section not found; call get_report_outline for the chapter list');
+      }
+    }
+  }
+
+  let startLine = 0;
+  let endLine = lines.length;
+  if (matched) {
+    startLine = Number.isInteger(matched.lineStart) ? matched.lineStart : 0;
+    const startMapEnd = tokens[matched.tokenIndex]?.map?.[1];
+    let maxEnd = Number.isInteger(startMapEnd) ? startMapEnd : startLine;
+    let boundary = null;
+    for (let j = matched.tokenIndex + 3; j < tokens.length; j++) {
+      const tok = tokens[j];
+      if (tok.type === 'footnote_block_open') break;
+      if (tok.map && Number.isInteger(tok.map[1]) && tok.map[1] > maxEnd) maxEnd = tok.map[1];
+      if (tok.type === 'heading_open' && tok.level === matched.tokenLevel && Number(tok.tag[1]) <= matched.rawLevel) {
+        if (tok.map && Number.isInteger(tok.map[0])) { boundary = tok.map[0]; break; }
+        continue;
+      }
+      if (matched.tokenLevel > 0 && tok.nesting === -1 && tok.level < matched.tokenLevel) {
+        let open = null;
+        for (let k = matched.tokenIndex - 1; k >= 0; k--) {
+          if (tokens[k].nesting === 1 && tokens[k].level === tok.level) { open = tokens[k]; break; }
+        }
+        const outerEnd = open?.map?.[1];
+        boundary = Number.isInteger(outerEnd) ? outerEnd : maxEnd;
+        break;
+      }
+    }
+    endLine = Number.isInteger(boundary) ? boundary : lines.length;
+    if (endLine < startLine) endLine = startLine;
+  }
+
+  const kept = [];
+  for (let n = startLine; n < endLine && n < outputLines.length; n++) {
+    if (!removed.has(n)) kept.push(outputLines[n]);
+  }
+  return {
+    content: kept.join('\n'),
+    section: matched ? { id: matched.id, title: matched.text, level: matched.level } : null,
+    toc: entries.map(({ level, id, text }) => ({ level, id, text })),
+  };
+}
+
 /**
  * 渲染 Markdown
  * @param {string} source 脱敏后的 Markdown
@@ -406,18 +592,7 @@ export function renderMarkdown(source, opts = {}) {
   }
 
   // 目录：收集 h1–h3；若正文存在多个 h1，则 h1 作为一级，否则从 h2 开始
-  const heads = [];
-  for (let i = 0; i < tokens.length; i++) {
-    const t = tokens[i];
-    if (t.type === 'heading_open' && ['h1', 'h2', 'h3'].includes(t.tag)) {
-      heads.push({ level: Number(t.tag[1]), id: t.attrGet('id'), text: plainText(tokens[i + 1].content) });
-    }
-  }
-  const h1Count = heads.filter((h) => h.level === 1).length;
-  const top = h1Count >= 2 ? 1 : 2;
-  const toc = heads
-    .filter((h) => h.level >= top && h.level <= top + 1 && h.id && h.text)
-    .map((h) => ({ level: h.level - top + 1, id: h.id, text: h.text }));
+  const toc = collectTocEntries(tokens).map(({ level, id, text }) => ({ level, id, text }));
 
   const rendered = md.renderer.render(tokens, md.options, env);
   const baseSanitize = opts.removeImages ? {

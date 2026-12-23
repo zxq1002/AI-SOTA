@@ -308,3 +308,37 @@ test('openDb 在数据库版本高于代码支持的迁移版本时拒绝启动'
   db.close();
   assert.throws(() => openDb(file), /数据库版本 \(999\) 高于当前代码支持的版本/);
 });
+
+test('listReports 支持 SQL 时间窗口、time_basis 排序与不钳位分页，getGroupsByIds 批量返回公开分组信息', (t) => {
+  const { db, store, group } = fixture(t, 4);
+  const gid = group([1, 2]);
+  // report-1: 新版本旧发布；report-2: 旧版本新发布；report-3 旧；report-4 新
+  db.run("UPDATE versions SET created_at = '2026-12-22T00:00:00.000Z' WHERE report_id = 1");
+  db.run("UPDATE reports SET published_at = '2026-09-01T00:00:00.000Z' WHERE id = 1");
+  db.run("UPDATE versions SET created_at = '2026-10-01T00:00:00.000Z' WHERE report_id = 2");
+  db.run("UPDATE reports SET published_at = '2026-12-21T00:00:00.000Z' WHERE id = 2");
+  db.run("UPDATE versions SET created_at = '2026-10-02T00:00:00.000Z' WHERE report_id = 3");
+  db.run("UPDATE reports SET published_at = '2026-10-02T00:00:00.000Z' WHERE id = 3");
+  db.run("UPDATE versions SET created_at = '2026-12-20T00:00:00.000Z' WHERE report_id = 4");
+  db.run("UPDATE reports SET published_at = '2026-12-20T00:00:00.000Z' WHERE id = 4");
+  const since = '2026-12-01T00:00:00.000Z';
+  const updated = store.listReports({ publicOnly: true, since, timeBasis: 'updated', pageSize: 10, page: 1 });
+  assert.equal(updated.total, 2);
+  assert.deepEqual(updated.rows.map((r) => r.id), [1, 4]);
+  const published = store.listReports({ publicOnly: true, since, timeBasis: 'published', pageSize: 1, page: 1, clampPage: false });
+  assert.equal(published.total, 2);
+  assert.deepEqual(published.rows.map((r) => r.id), [2]);
+  assert.equal(published.page, 1);
+  const beyond = store.listReports({ publicOnly: true, since, timeBasis: 'published', pageSize: 1, page: 9, clampPage: false });
+  assert.equal(beyond.page, 9);
+  assert.deepEqual(beyond.rows, []);
+  // 默认仍钳位末页
+  const clamped = store.listReports({ publicOnly: true, since, timeBasis: 'published', pageSize: 1, page: 9 });
+  assert.equal(clamped.page, 2);
+  assert.deepEqual(clamped.rows.map((r) => r.id), [4]);
+  const groups = store.getGroupsByIds([gid, gid, 0, null, 'bad']);
+  assert.equal(groups.size, 1);
+  assert.deepEqual(groups.get(gid), { slug: store.getGroup(gid).slug, title: store.getGroup(gid).title });
+  assert.equal(Object.keys(groups.get(gid)).sort().join(','), 'slug,title');
+  assert.equal(store.getGroupsByIds([]).size, 0);
+});

@@ -799,31 +799,53 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15, onReportMu
         p[`q${i}`] = `%${likeEscape(t)}%`;
       });
     }
+    if (opts.since) {
+      // 时间窗口在当前版本创建时间或首次上架时间上过滤；条件在 COUNT(*) 与分页查询中共用，total 与页数据一致。
+      const col = opts.timeBasis === 'published' ? 'r.published_at' : 'v.created_at';
+      where.push(`${col} >= :since`);
+      p.since = String(opts.since);
+    }
     return { whereSql: where.length ? 'WHERE ' + where.join(' AND ') : '', params: p };
   }
 
   function reportOrder(opts) {
-    return opts.latest
-      ? 'v.created_at DESC, r.id DESC'
-      : opts.publicOnly
-        // 文档未标注日期时按首次上架日期排序；不用 updated_at，否则补充脱敏、改标签都会让旧报告跳到最前
-        ? 'r.pinned DESC, COALESCE(v.doc_date, substr(COALESCE(r.published_at, r.created_at), 1, 10)) DESC, r.created_at DESC, r.id DESC'
-        : 'r.updated_at DESC, r.id DESC';
+    if (opts.timeBasis === 'published') return 'r.published_at DESC, r.id DESC';
+    if (opts.timeBasis === 'updated' || opts.latest) return 'v.created_at DESC, r.id DESC';
+    return opts.publicOnly
+      // 文档未标注日期时按首次上架日期排序；不用 updated_at，否则补充脱敏、改标签都会让旧报告跳到最前
+      ? 'r.pinned DESC, COALESCE(v.doc_date, substr(COALESCE(r.published_at, r.created_at), 1, 10)) DESC, r.created_at DESC, r.id DESC'
+      : 'r.updated_at DESC, r.id DESC';
   }
 
   /**
    * 报告列表
-   * opts: { publicOnly, status, category, tag, q, page, pageSize }
+   * opts: { publicOnly, status, category, tag, q, page, pageSize, since, timeBasis, clampPage }
    */
   function listReports(opts = {}) {
     const { whereSql, params } = reportFilter(opts);
     const pageSize = Math.min(pageInteger(opts.pageSize, 20), 2000);
     const total = db.get(`SELECT COUNT(*) AS n FROM reports r LEFT JOIN versions v ON v.id = r.current_version_id ${whereSql}`, params).n;
     const pages = Math.max(1, Math.ceil(total / pageSize));
-    const page = Math.min(pageInteger(opts.page, 1), pages);
-    const rows = db.all(`SELECT ${REPORT_COLS} FROM reports r LEFT JOIN versions v ON v.id = r.current_version_id
-      ${whereSql} ORDER BY ${reportOrder(opts)} LIMIT :limit OFFSET :offset`, { ...params, limit: pageSize, offset: (page - 1) * pageSize });
+    const requested = pageInteger(opts.page, 1);
+    const page = opts.clampPage === false ? requested : Math.min(requested, pages);
+    const rows = opts.clampPage === false && (total === 0 || page > pages)
+      ? []
+      : db.all(`SELECT ${REPORT_COLS} FROM reports r LEFT JOIN versions v ON v.id = r.current_version_id
+          ${whereSql} ORDER BY ${reportOrder(opts)} LIMIT :limit OFFSET :offset`, { ...params, limit: pageSize, offset: (page - 1) * pageSize });
     return { rows, total, page, pageSize, pages };
+  }
+
+  // 当前页批量读取分组公开元数据，避免逐行查询；只返回 slug/title，不暴露主报告或成员统计。
+  function getGroupsByIds(ids) {
+    const list = [...new Set((Array.isArray(ids) ? ids : [])
+      .map((id) => Number(id))
+      .filter((id) => Number.isSafeInteger(id) && id > 0))];
+    const map = new Map();
+    if (!list.length) return map;
+    const params = Object.fromEntries(list.map((id, i) => [`g${i}`, id]));
+    const rows = db.all(`SELECT id, slug, title FROM report_groups WHERE id IN (${list.map((_, i) => `:g${i}`).join(',')})`, params);
+    for (const row of rows) map.set(row.id, { slug: row.slug, title: row.title });
+    return map;
   }
 
   // 若查询命中正文，优先选取能解释最多查询词的片段
@@ -1965,6 +1987,6 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15, onReportMu
     rerenderStale, fillMissingDocDates, historyRules, historyOptions, saveHistoryRules, setReportHistory, historyOverview,
     purgeExpiredDrafts, backup, deleteBackup, pruneBackups, backupStatus, backupIfDue, backupPolicy, saveBackupPolicy, listBackupFiles,
     listCategories, saveCategory, deleteCategory,
-    listGroups, getGroup, groupMembers, groupCandidates, saveGroup, deleteGroup, setReportGroup, reorderGroup, setGroupPrimary, pickPrimary,
+    listGroups, getGroup, groupMembers, groupCandidates, getGroupsByIds, saveGroup, deleteGroup, setReportGroup, reorderGroup, setGroupPrimary, pickPrimary,
   };
 }
