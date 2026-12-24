@@ -81,13 +81,27 @@ export function mcpServiceOverviewBody({ service, resource, scopes, enabled = tr
     })}`;
 }
 
-export function reportCategoriesPanel() {
-  const registry = REPORT_MCP_TOOL_REGISTRY.filter((entry) => entry.category);
+const joinCodes = (names) => names.map((name) => html`<code>${name}</code>`).reduce((acc, item, i) => i ? html`${acc}${' '}${item}` : item, '');
+
+export function reportCategoriesPanel({ registry = REPORT_MCP_TOOL_REGISTRY, tools = REPORT_MCP_TOOLS } = {}) {
+  const categories = registry.filter((entry) => entry.category);
+  const defined = new Set(tools.map((tool) => tool.name));
+  const common = [];
+  const seen = new Set();
+  for (const entry of registry) {
+    if (entry.category !== null) continue;
+    for (const name of entry.tools || []) {
+      if (seen.has(name)) continue;
+      seen.add(name);
+      if (defined.has(name)) common.push(name);
+    }
+  }
+  const commonTools = common.length ? html`${joinCodes(common)}（跨分类）` : '';
   return html`<section class="panel"><h2>已开放分类</h2><p class="desc">报告类型通过不同 tools 区分，MCP 服务地址与 OAuth 授权保持不变。未登记工具的分类不会出现在这里，也不能经 MCP 发布。</p>
-    ${registry.map((entry) => {
-      const tools = REPORT_MCP_TOOLS.filter((tool) => entry.tools.includes(tool.name));
+    ${categories.map((entry) => {
+      const categoryTools = tools.filter((tool) => entry.tools.includes(tool.name));
       return html`<article class="oauth-connection"><div class="page-head"><strong>${entry.category === 'interpretation' ? '报告解读' : entry.category}</strong>${badge(true, '已开放', '')}</div>
-        <dl class="oauth-facts"><dt>分类标识</dt><dd><code>${entry.category}</code></dd><dt>工具</dt><dd>${tools.map((tool) => html`<code>${tool.name}</code>`).reduce((acc, item, i) => i ? html`${acc}${' '}${item}` : item, '')}</dd><dt>通用工具</dt><dd><code>get_report_status</code>（跨分类）</dd><dt>权限</dt><dd><code>reports:publish</code> · <code>reports:read</code></dd></dl></article>`;
+        <dl class="oauth-facts"><dt>分类标识</dt><dd><code>${entry.category}</code></dd><dt>工具</dt><dd>${joinCodes(categoryTools.map((tool) => tool.name))}</dd><dt>通用工具</dt><dd>${commonTools}</dd><dt>权限</dt><dd><code>reports:publish</code> · <code>reports:read</code></dd></dl></article>`;
     })}
   </section>`;
 }

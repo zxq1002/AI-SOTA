@@ -6,6 +6,7 @@ import Fastify from 'fastify';
 import { openDb } from '../src/db.js';
 import { buildApp } from '../src/app.js';
 import { registerMcpAdmin } from '../src/routes/mcp-admin.js';
+import { reportCategoriesPanel } from '../src/views/mcp.js';
 
 const verifier = 'm'.repeat(43);
 const challenge = createHash('sha256').update(verifier).digest('base64url');
@@ -313,4 +314,70 @@ test('同名客户端只读提示，不合并授权与操作', async (t) => {
   assert.equal((page.match(/class="oauth-connection" id="client-/g) || []).length, 2);
   assert.ok(page.includes(first.client_id) && page.includes(second.client_id));
   assert.equal((page.match(/\/admin\/mcp\/clients\/[^/]+\/disable/g) || []).length, 2, '每个身份独立停用');
+});
+
+test('报告发布 MCP 页面通用工具按注册表展示全部工具且与分类工具隔离', async (t) => {
+  const s = await setup(t);
+  const page = (await s.get('/admin/mcp/reports')).body;
+  const panel = page.slice(page.indexOf('<h2>已开放分类</h2>'));
+  const commonRow = panel.match(/<dt>通用工具<\/dt><dd>([\s\S]*?)<\/dd>/)?.[1];
+  assert.equal(
+    commonRow,
+    '<code>get_report_status</code> <code>search_reports</code> <code>list_recent_reports</code> <code>get_report_outline</code> <code>get_report</code>（跨分类）',
+  );
+  assert.ok(!commonRow.includes('get_interpretation_format_spec'));
+  assert.ok(!commonRow.includes('publish_interpretation_report'));
+  const toolsRow = panel.match(/<dt>工具<\/dt><dd>([\s\S]*?)<\/dd>/)?.[1];
+  assert.equal(toolsRow, '<code>get_interpretation_format_spec</code> <code>publish_interpretation_report</code>');
+  assert.match(panel, /<dt>权限<\/dt><dd><code>reports:publish<\/code> · <code>reports:read<\/code><\/dd>/);
+});
+
+test('reportCategoriesPanel 动态派生通用工具：注册表增删、声明顺序、去重与未定义过滤', () => {
+  const tools = [
+    { name: 'alpha' }, { name: 'beta' }, { name: 'zeta' },
+    { name: 'spec_tool' }, { name: 'publish_tool' }, { name: 'research_tool' },
+  ];
+  const registry = [
+    { category: null, tools: ['zeta', 'alpha', 'alpha', 'ghost'] },
+    { category: 'interpretation', spec: 'report-format-spec', tools: ['spec_tool', 'publish_tool'] },
+    { category: null, tools: ['beta', 'zeta', 'ghost', 'alpha'] },
+    { category: 'research', spec: 'x', tools: ['research_tool'] },
+  ];
+  const rendered = String(reportCategoriesPanel({ registry, tools }));
+  const commonRows = [...rendered.matchAll(/<dt>通用工具<\/dt><dd>([\s\S]*?)<\/dd>/g)].map((match) => match[1]);
+  assert.equal(commonRows.length, 2);
+  for (const row of commonRows) {
+    assert.equal(row, '<code>zeta</code> <code>alpha</code> <code>beta</code>（跨分类）');
+    assert.ok(!row.includes('ghost'));
+    assert.ok(!row.includes('spec_tool'));
+    assert.ok(!row.includes('publish_tool'));
+    assert.ok(!row.includes('get_report_status'));
+  }
+  assert.match(rendered, /<strong>报告解读<\/strong>/);
+  assert.match(rendered, /<dt>工具<\/dt><dd><code>spec_tool<\/code> <code>publish_tool<\/code><\/dd>/);
+  assert.match(rendered, /<strong>research<\/strong>/);
+  assert.match(rendered, /<dt>工具<\/dt><dd><code>research_tool<\/code><\/dd>/);
+
+  const added = String(reportCategoriesPanel({
+    registry: [{ category: 'interpretation', tools: ['spec_tool'] }, { category: null, tools: ['beta'] }],
+    tools: [{ name: 'beta' }, { name: 'spec_tool' }],
+  }));
+  assert.match(added, /<dt>通用工具<\/dt><dd><code>beta<\/code>（跨分类）<\/dd>/);
+  assert.ok(!added.includes('get_report_status'));
+  assert.ok(!added.includes('search_reports'));
+
+  const removed = String(reportCategoriesPanel({
+    registry: [{ category: 'interpretation', tools: ['spec_tool'] }],
+    tools: [{ name: 'spec_tool' }, { name: 'get_report_status' }],
+  }));
+  assert.ok(!removed.includes('get_report_status'));
+  assert.ok(!removed.includes('search_reports'));
+  assert.match(removed, /<dt>工具<\/dt><dd><code>spec_tool<\/code><\/dd>/);
+
+  const escaped = String(reportCategoriesPanel({
+    registry: [{ category: 'x', tools: ['<img src=x>'] }, { category: null, tools: ['<script>'] }],
+    tools: [{ name: '<img src=x>' }, { name: '<script>' }],
+  }));
+  assert.ok(!escaped.includes('<img src=x>') && !escaped.includes('<script>'));
+  assert.match(escaped, /<code>&lt;script&gt;<\/code>/);
 });
