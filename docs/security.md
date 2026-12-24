@@ -1,6 +1,6 @@
 # 安全与敏感信息
 
-> 版本 v1.79.0 · 更新日期 2026-12-23 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.82.1 · 更新日期 2026-12-24 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 面向互联网的安全设计、报告内容的敏感信息检测与脱敏，以及代码仓库的去敏约束。讨论执行器的隔离与边界见[议题申请与讨论执行器 §6](discussion-worker.md#6-安全边界)。
 
@@ -133,7 +133,7 @@ flowchart LR
 
 ### 3.1 公开仓库约束
 
-仓库公开后：漏洞通过 GitHub 私密漏洞报告提交（见 [SECURITY](../SECURITY.md)）；贡献规则见 [CONTRIBUTING](../CONTRIBUTING.md)。`SECURITY.md`、`CONTRIBUTING.md` 属项目文档，已纳入 `.gitignore` 与 `check-sensitive.mjs` 的放行范围。三工具流水线仅响应 `.github/tri-agent.json` 白名单账号，模型执行 Job 只能由 `workflow_dispatch` 从 `main` 触发；Fork PR 只运行无密钥的测试，不会执行自托管 Runner 作业。`ci.yml` 与 `tri-agent-dev.yml` 显式声明 `cache-mode: none`，PR 代码即使在默认分支上下文运行也不具备 Actions 缓存读写权限，避免缓存投毒；CI 的 PR 作业不再恢复或保存 npm 缓存。
+仓库公开后：漏洞通过 GitHub 私密漏洞报告提交（见 [SECURITY](../SECURITY.md)）；贡献规则见 [CONTRIBUTING](../CONTRIBUTING.md)。`SECURITY.md`、`CONTRIBUTING.md` 属项目文档，已纳入 `.gitignore` 与 `check-sensitive.mjs` 的放行范围。三工具流水线仅响应 `.github/tri-agent.json` 白名单账号，模型执行 Job 只能由 `workflow_dispatch` 从 `main` 触发；Fork PR 只运行无密钥的测试，不会执行自托管 Runner 作业。`ci.yml` 与 `tri-agent-dev.yml` 显式声明 `cache-mode: none`，PR 代码即使在默认分支上下文运行也不具备 Actions 缓存读写权限，避免缓存投毒；CI 的 PR 作业不再恢复或保存 npm 缓存。CodeQL `actions/cache-poisoning/poisonable-step` 查询当前版本尚未识别 `cache-mode`（见上游 `github/codeql#23006`，修复 PR 尚未合并），因此仍可能对 `tri-agent-dev.yml` 的 `ci-fix` Job 报静态告警；实际缓存隔离由 GitHub Actions 服务端按 scoped token 强制，`test/workflow-cache-policy.test.js` 锁定两份工作流的 `cache-mode: none` 与禁用 `actions/cache`/`setup-node` 缓存配置，防止后续回退。服务端 HTML/Markdown 清洗链路的传递依赖 `domutils` 保持升级到修复版本（当前 `sanitize-html → htmlparser2 → domutils@4.1.2`），以消除深层嵌套文档导致的 CPU 消耗、二次复杂度与栈溢出拒绝服务风险。
 
 异地备份脚本 `deploy/backup-remote.sh` 读取快照元数据时兼容 GNU/BSD `stat`，便于在 macOS 本地运行测试与自检。
 

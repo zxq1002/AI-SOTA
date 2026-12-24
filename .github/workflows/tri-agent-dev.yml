@@ -83,6 +83,8 @@ concurrency:
 
 # 模型/审查 Job 会检出并执行 PR 代码；该工作流仅由 main 上的 workflow_dispatch 触发，
 # 默认拥有主干缓存写权限。显式关闭所有缓存访问，阻止不可信 PR 内容污染主干 Actions 缓存。
+# 注意：CodeQL 查询当前尚未识别 cache-mode（github/codeql#23006），静态告警按误报处置；
+# 缓存配置由 test/workflow-cache-policy.test.js 锁定，不得回退。
 cache-mode: none
 
 jobs:
