@@ -5,6 +5,7 @@ import { isValidRequireDesignPaths } from './tri-agent-control.mjs';
 import {
   classifyManagement,
   ENV_COMMENT_ONLY_PATH,
+  findNonNormalFiles,
   isEnvCommentOnlyText,
   parsePipelineBranch,
   REQUIRE_DEPLOY_LABEL,
@@ -110,9 +111,15 @@ export async function isEnvCommentOnlyChange(api, path, baseSha, headSha) {
     return false;
   }
   try {
+    const [baseNonNormal, headNonNormal] = await Promise.all([
+      findNonNormalFiles(api, [path], baseSha),
+      findNonNormalFiles(api, [path], headSha),
+    ]);
+    if (baseNonNormal.length || headNonNormal.length) return false;
     const encoded = path.split('/').map(encodeURIComponent).join('/');
     const read = (sha) => api.request('GET', `/repos/${api.repo}/contents/${encoded}?ref=${sha}`, {
       accept: 'application/vnd.github.raw+json',
+      rawText: true,
     });
     const [base, head] = await Promise.all([read(baseSha), read(headSha)]);
     return isEnvCommentOnlyText(base, head);
@@ -191,7 +198,7 @@ export async function codeAutoMergeScope(api, pr, files, config, mainSha) {
     for (const path of envCommentFiles) {
       if (!current) block('包含部署配置模板变更的 PR 未包含当前 main，请更新分支后重新核验', path);
       else if (!await isEnvCommentOnlyChange(api, path, mainSha, pr.head.sha)) {
-        block('部署配置模板存在非注释改动或证据缺失', path);
+        block('部署配置模板存在非注释改动、文件模式异常或证据缺失', path);
       }
     }
   }
@@ -212,7 +219,7 @@ export async function classifyPull(api, pr, files, rules) {
     if (next === 'deploy' && !file.previous_filename && (file.status === undefined || file.status === 'modified')
         && rules.versionOnly.includes(file.filename)) {
       versionFiles.push(file.filename);
-    } else if (next === 'manual' && !file.previous_filename && (file.status === undefined || file.status === 'modified')
+    } else if (next === 'manual' && !file.previous_filename && file.status === 'modified'
         && file.filename === ENV_COMMENT_ONLY_PATH
         && !DEPLOY_GUARD_MANUAL_PATHS.has(file.filename)
         && !rules.manual.includes(file.filename)) {

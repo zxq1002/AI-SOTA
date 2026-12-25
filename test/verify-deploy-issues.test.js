@@ -22,6 +22,7 @@ import {
   selectLinkedCodePrs,
   timelineSourceMatchesRepo,
 } from '../scripts/ci/verify-deploy-issues.mjs';
+import { GitHubApi } from '../scripts/ci/tri-agent-lib.mjs';
 
 const DEPLOYED = 'a'.repeat(40);
 const MERGED = 'b'.repeat(40);
@@ -461,4 +462,88 @@ test('确认关联完整后重新核验线上验收记录，旧运行不能写�
     },
   }), /验收记录失效/);
   assert.equal(updated, false);
+});
+
+test('resolveLinkedIssue 经真实 GitHubApi 适配器核验 deploy/deploy.env.example 双端模式、状态与起始 BOM', async () => {
+  const envPath = 'deploy/deploy.env.example';
+  const baseSha = 'd'.repeat(40);
+  const headSha = 'e'.repeat(40);
+  const commonSha = 'f'.repeat(40);
+  const baseEnv = '# 说明\nPORT=3000\n# TOKEN=\n';
+  const commentOnlyEnv = '# 更新说明\n\nPORT=3000\n# TOKEN=\n';
+  const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  const siblingA = pr(125, { body: 'Relates to #123' });
+  const siblingB = pr(127, {
+    body: 'Relates to #123',
+    changed_files: 1,
+    merge_commit_sha: 'c'.repeat(40),
+    base: { ref: 'main', sha: baseSha, repo: { full_name: 'o/r' } },
+    head: { ref: 'codex/env-comment', sha: headSha, repo: { full_name: 'o/r' } },
+  });
+
+  const runCase = async ({
+    file = { filename: envPath, status: 'modified' },
+    baseBytes = Buffer.from(baseEnv),
+    headBytes = Buffer.from(commentOnlyEnv),
+    modes = { [commonSha]: '100644', [headSha]: '100644' },
+    treeTruncated = false,
+    treeError = false,
+  } = {}) => {
+    const github = new GitHubApi({
+      repo: 'o/r',
+      token: 'fixture',
+      async fetchImpl(urlString) {
+        const url = new URL(urlString);
+        if (url.pathname.includes('/timeline')) return new Response(JSON.stringify([crossReference(125)]), { status: 200 });
+        if (url.pathname === '/repos/o/r/pulls/125') return new Response(JSON.stringify(siblingA), { status: 200 });
+        if (url.pathname === '/repos/o/r/pulls/127') return new Response(JSON.stringify(siblingB), { status: 200 });
+        if (url.pathname === '/repos/o/r/pulls') return new Response(JSON.stringify([listedPr(127, siblingB)]), { status: 200 });
+        if (url.pathname.startsWith('/repos/o/r/compare/')) {
+          return new Response(JSON.stringify({ merge_base_commit: { sha: commonSha } }), { status: 200 });
+        }
+        if (url.pathname.startsWith('/repos/o/r/git/commits/')) {
+          if (treeError) return new Response(JSON.stringify({ message: 'commit fail' }), { status: 500 });
+          const sha = url.pathname.slice('/repos/o/r/git/commits/'.length);
+          return new Response(JSON.stringify({ tree: { sha } }), { status: 200 });
+        }
+        if (url.pathname.startsWith('/repos/o/r/git/trees/')) {
+          if (treeError) return new Response(JSON.stringify({ message: 'tree fail' }), { status: 500 });
+          if (treeTruncated) return new Response(JSON.stringify({ truncated: true, tree: [] }), { status: 200 });
+          const sha = url.pathname.slice('/repos/o/r/git/trees/'.length);
+          return new Response(JSON.stringify({
+            truncated: false,
+            tree: [{ path: envPath, type: 'blob', mode: modes[sha] || '100644' }],
+          }), { status: 200 });
+        }
+        if (url.pathname === `/repos/o/r/contents/${envPath}`) {
+          const ref = url.searchParams.get('ref');
+          return new Response(ref === commonSha ? baseBytes : headBytes, { status: 200 });
+        }
+        return new Response(JSON.stringify({ message: `unexpected ${url.pathname}` }), { status: 404 });
+      },
+    });
+    const api = (path, { method = 'GET', ...options } = {}) => github.request(method, path, options);
+    return resolveLinkedIssue({
+      ...discovery,
+      api,
+      getPullFiles: async () => [file],
+    });
+  };
+
+  const allowed = await runCase();
+  assert.equal(allowed.close, true);
+  assert.deepEqual(allowed.exempt, [127]);
+
+  for (const [label, opts] of [
+    ['正向权限翻转 100644->100755', { headBytes: Buffer.from(baseEnv), modes: { [commonSha]: '100644', [headSha]: '100755' } }],
+    ['反向权限翻转 100755->100644', { headBytes: Buffer.from(baseEnv), modes: { [commonSha]: '100755', [headSha]: '100644' } }],
+    ['缺失 status', { file: { filename: envPath } }],
+    ['树截断', { treeTruncated: true }],
+    ['树读取失败', { treeError: true }],
+    ['head 起始 BOM', { headBytes: Buffer.concat([bom, Buffer.from(commentOnlyEnv)]) }],
+  ]) {
+    const blocked = await runCase(opts);
+    assert.equal(blocked.close, false, label);
+    assert.match(blocked.reason, /#127/, label);
+  }
 });

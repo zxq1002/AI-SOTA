@@ -135,9 +135,26 @@ function fixture() {
         if (scenario.compareFailed) throw new Error('模拟无法查询共同祖先');
         return { merge_base_commit: { sha: scenario.mergeBase } };
       }
+      if (url.pathname.startsWith(`/repos/${repo}/git/commits/`)) {
+        if (scenario.treeError) throw new Error('模拟无法读取提交');
+        const sha = url.pathname.slice(`/repos/${repo}/git/commits/`.length);
+        return { tree: { sha } };
+      }
+      if (url.pathname.startsWith(`/repos/${repo}/git/trees/`)) {
+        if (scenario.treeError) throw new Error('模拟无法读取树');
+        const sha = url.pathname.slice(`/repos/${repo}/git/trees/`.length);
+        if (scenario.treeTruncated) return { truncated: true, tree: [] };
+        const mode = typeof scenario.treeMode === 'function' ? scenario.treeMode(sha) : (scenario.treeMode || '100644');
+        return {
+          truncated: false,
+          tree: mode === null ? [] : [{ path: 'deploy/deploy.env.example', type: 'blob', mode }],
+        };
+      }
       if (url.pathname.startsWith(`/repos/${repo}/contents/`)) {
         assert.equal(options.accept, 'application/vnd.github.raw+json');
         const relPath = url.pathname.slice(`/repos/${repo}/contents/`.length);
+        if (relPath === 'deploy/deploy.env.example') assert.equal(options.rawText, true);
+        else assert.equal(options.rawText, undefined);
         const ref = url.searchParams.get('ref');
         const value = scenario.contents.has(`${ref}:${relPath}`)
           ? scenario.contents.get(`${ref}:${relPath}`)
@@ -1669,39 +1686,90 @@ test('分发器入口识别带空白与大小写的暂停变量，直接退出',
   assert.match(paused.stdout, /自动接力已暂停/);
 });
 
-test('isEnvCommentOnlyChange：仅接受白名单路径的纯注释文本差异，异常与非字符串响应 Fail-Closed', async () => {
+test('isEnvCommentOnlyChange：仅接受白名单路径且双端 100644 的纯注释 UTF-8 字节差异，BOM/非法字节/异常 Fail-Closed', async () => {
   const envPath = 'deploy/deploy.env.example';
   const baseEnv = '# old\nPORT=3000\n# TOKEN=\n';
   const commentOnlyEnv = '# new\n\nPORT=3000\n# TOKEN=\n';
-  const makeApi = (map) => ({
+  const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  const makeRealApi = ({
+    baseBytes = Buffer.from(baseEnv),
+    headBytes = Buffer.from(commentOnlyEnv),
+    modes = {},
+    truncated = false,
+    treeError = false,
+    contentsError = false,
+  } = {}) => new GitHubApi({
     repo,
-    async request(method, path, options) {
-      assert.equal(method, 'GET');
-      assert.equal(options.accept, 'application/vnd.github.raw+json');
-      const url = new URL(path, 'https://api.github.com');
-      const key = `${url.searchParams.get('ref')}:${url.pathname.slice(`/repos/${repo}/contents/`.length)}`;
-      if (!map.has(key)) throw new Error('模拟读取失败');
-      return map.get(key);
+    token: 'fixture',
+    async fetchImpl(urlString) {
+      const url = new URL(urlString);
+      if (url.pathname.startsWith(`/repos/${repo}/git/commits/`)) {
+        if (treeError) return new Response(JSON.stringify({ message: 'commit fail' }), { status: 500 });
+        const sha = url.pathname.slice(`/repos/${repo}/git/commits/`.length);
+        return new Response(JSON.stringify({ tree: { sha } }), { status: 200 });
+      }
+      if (url.pathname.startsWith(`/repos/${repo}/git/trees/`)) {
+        if (treeError) return new Response(JSON.stringify({ message: 'tree fail' }), { status: 500 });
+        const sha = url.pathname.slice(`/repos/${repo}/git/trees/`.length);
+        if (truncated) return new Response(JSON.stringify({ truncated: true, tree: [] }), { status: 200 });
+        const mode = modes[sha] || '100644';
+        return new Response(JSON.stringify({
+          truncated: false,
+          tree: [{ path: envPath, type: 'blob', mode }],
+        }), { status: 200 });
+      }
+      if (url.pathname.startsWith(`/repos/${repo}/contents/`)) {
+        if (contentsError) return new Response(JSON.stringify({ message: 'read fail' }), { status: 500 });
+        const ref = url.searchParams.get('ref');
+        return new Response(ref === baseSha ? baseBytes : headBytes, { status: 200 });
+      }
+      if (url.pathname === `/repos/${repo}/bom-json`) {
+        return new Response(Buffer.concat([bom, Buffer.from(JSON.stringify({ ok: true }))]), { status: 200 });
+      }
+      return new Response(JSON.stringify({ message: `unexpected ${url.pathname}` }), { status: 404 });
     },
   });
 
-  const okMap = new Map([[`${baseSha}:${envPath}`, baseEnv], [`${headSha}:${envPath}`, commentOnlyEnv]]);
-  assert.equal(await isEnvCommentOnlyChange(makeApi(okMap), envPath, baseSha, headSha), true);
+  // 正常纯注释 UTF-8 字节 + 双端 100644 -> true；普通 JSON 请求仍正常剥离 BOM 解析
+  const okApi = makeRealApi();
+  assert.equal(await isEnvCommentOnlyChange(okApi, envPath, baseSha, headSha), true);
+  assert.deepEqual(await okApi.request('GET', `/repos/${repo}/bom-json`), { ok: true });
 
-  const nonCommentMap = new Map([[`${baseSha}:${envPath}`, baseEnv], [`${headSha}:${envPath}`, '# new\nPORT=3001\n# TOKEN=\n']]);
-  assert.equal(await isEnvCommentOnlyChange(makeApi(nonCommentMap), envPath, baseSha, headSha), false);
+  // head 起始 BOM / 双端起始 BOM / 非法 UTF-8 / NUL 字节 -> false
+  for (const [label, opts] of [
+    ['head 起始 BOM', { headBytes: Buffer.concat([bom, Buffer.from(commentOnlyEnv)]) }],
+    ['双端起始 BOM', { baseBytes: Buffer.concat([bom, Buffer.from(baseEnv)]), headBytes: Buffer.concat([bom, Buffer.from(commentOnlyEnv)]) }],
+    ['非法 UTF-8 字节', { headBytes: Buffer.from([0x23, 0xff, 0x0a]) }],
+    ['含 NUL 字节', { headBytes: Buffer.from('# ok\0\nPORT=3000\n# TOKEN=\n') }],
+    ['非注释改动', { headBytes: Buffer.from('# new\nPORT=3001\n# TOKEN=\n') }],
+    ['正向权限翻转 100644->100755', { headBytes: Buffer.from(baseEnv), modes: { [baseSha]: '100644', [headSha]: '100755' } }],
+    ['反向权限翻转 100755->100644', { headBytes: Buffer.from(baseEnv), modes: { [baseSha]: '100755', [headSha]: '100644' } }],
+    ['树截断', { truncated: true }],
+    ['commit/tree 读取失败', { treeError: true }],
+    ['contents 读取失败', { contentsError: true }],
+  ]) {
+    assert.equal(await isEnvCommentOnlyChange(makeRealApi(opts), envPath, baseSha, headSha), false, label);
+  }
 
-  const jsonMap = new Map([[`${baseSha}:${envPath}`, { PORT: 3000 }], [`${headSha}:${envPath}`, { PORT: 3000 }]]);
-  assert.equal(await isEnvCommentOnlyChange(makeApi(jsonMap), envPath, baseSha, headSha), false);
+  // 非白名单路径 / 非法 SHA / 相同 SHA
+  assert.equal(await isEnvCommentOnlyChange(okApi, 'deploy/deploy.sh', baseSha, headSha), false);
+  assert.equal(await isEnvCommentOnlyChange(okApi, envPath, 'bad-sha', headSha), false);
+  assert.equal(await isEnvCommentOnlyChange(okApi, envPath, baseSha, 'bad-sha'), false);
+  assert.equal(await isEnvCommentOnlyChange(okApi, envPath, headSha, headSha), false);
 
-  assert.equal(await isEnvCommentOnlyChange(makeApi(okMap), 'deploy/deploy.sh', baseSha, headSha), false);
-  assert.equal(await isEnvCommentOnlyChange(makeApi(okMap), envPath, 'bad-sha', headSha), false);
-  assert.equal(await isEnvCommentOnlyChange(makeApi(okMap), envPath, baseSha, 'bad-sha'), false);
-  assert.equal(await isEnvCommentOnlyChange(makeApi(okMap), envPath, headSha, headSha), false);
-  assert.equal(await isEnvCommentOnlyChange(makeApi(new Map()), envPath, baseSha, headSha), false);
+  // 非字符串 JSON 响应（mock 适配器场景）同样 Fail-Closed
+  const jsonApi = {
+    repo,
+    async request(_method, path) {
+      if (path.includes('/git/commits/')) return { tree: { sha: baseSha } };
+      if (path.includes('/git/trees/')) return { truncated: false, tree: [{ path: envPath, type: 'blob', mode: '100644' }] };
+      return { PORT: 3000 };
+    },
+  };
+  assert.equal(await isEnvCommentOnlyChange(jsonApi, envPath, baseSha, headSha), false);
 });
 
-test('codeAutoMergeScope 与自动合并：deploy/deploy.env.example 仅就地纯注释且含实时 main 放行', async () => {
+test('codeAutoMergeScope 与自动合并：deploy/deploy.env.example 仅就地纯注释、双端 100644 且含实时 main 放行', async () => {
   const envPath = 'deploy/deploy.env.example';
   const baseEnv = '# 缓存配置\nPORT=3000\n# CLOUDFLARE_API_TOKEN=\n';
   const commentOnlyEnv = '# 缓存与分析配置\n\nPORT=3000\n# CLOUDFLARE_API_TOKEN=\n';
@@ -1728,9 +1796,25 @@ test('codeAutoMergeScope 与自动合并：deploy/deploy.env.example 仅就地�
   nonComment.contents.set(`${baseSha}:${envPath}`, baseEnv);
   nonComment.contents.set(`${headSha}:${envPath}`, activeChangeEnv);
   const nonCommentBlockers = await codeAutoMergeScope(nonComment.api, nonComment.pr, nonComment.files, nonComment.config, baseSha);
-  assert.match(nonCommentBlockers.join('\n'), /部署配置模板存在非注释改动或证据缺失/);
+  assert.match(nonCommentBlockers.join('\n'), /部署配置模板存在非注释改动、文件模式异常或证据缺失/);
   assert.equal((await nonComment.merge()).outcome, 'skipped');
   assert.equal(nonComment.merges.length, 0);
+
+  // 2b. 权限位双向变化（内容不变）、树截断或读取失败均拦截
+  for (const [label, patch] of [
+    ['100644->100755', (f) => { f.treeMode = (sha) => sha === headSha ? '100755' : '100644'; }],
+    ['100755->100644', (f) => { f.treeMode = (sha) => sha === baseSha ? '100755' : '100644'; }],
+    ['tree 截断', (f) => { f.treeTruncated = true; }],
+    ['tree 读取失败', (f) => { f.treeError = true; }],
+  ]) {
+    const f = codeFixture();
+    patch(f);
+    f.files = [{ filename: envPath, status: 'modified' }];
+    f.contents.set(`${baseSha}:${envPath}`, baseEnv);
+    f.contents.set(`${headSha}:${envPath}`, baseEnv);
+    const blockers = await codeAutoMergeScope(f.api, f.pr, f.files, f.config, baseSha);
+    assert.match(blockers.join('\n'), /部署配置模板存在非注释改动、文件模式异常或证据缺失/, label);
+  }
 
   // 3. 未包含当前 main 拦截
   const stale = codeFixture();
@@ -1796,7 +1880,7 @@ test('classifyPull：deploy/deploy.env.example 与免部署、业务代码、人
   const commonSha = 'e'.repeat(40);
   const rules = deployRules(testConfig());
 
-  const makeLightApi = ({ contents = new Map(), compareFailed = false } = {}) => {
+  const makeLightApi = ({ contents = new Map(), compareFailed = false, treeMode = '100644', treeTruncated = false, treeError = false } = {}) => {
     const requests = [];
     return {
       repo,
@@ -1808,9 +1892,26 @@ test('classifyPull：deploy/deploy.env.example 与免部署、业务代码、人
           if (compareFailed) throw new Error('模拟 compare 失败');
           return { merge_base_commit: { sha: commonSha } };
         }
+        if (url.pathname.startsWith(`/repos/${repo}/git/commits/`)) {
+          if (treeError) throw new Error('模拟 commit 失败');
+          const sha = url.pathname.slice(`/repos/${repo}/git/commits/`.length);
+          return { tree: { sha } };
+        }
+        if (url.pathname.startsWith(`/repos/${repo}/git/trees/`)) {
+          if (treeError) throw new Error('模拟 tree 失败');
+          const sha = url.pathname.slice(`/repos/${repo}/git/trees/`.length);
+          if (treeTruncated) return { truncated: true, tree: [] };
+          const mode = typeof treeMode === 'function' ? treeMode(sha) : treeMode;
+          return {
+            truncated: false,
+            tree: [{ path: envPath, type: 'blob', mode }],
+          };
+        }
         if (url.pathname.startsWith(`/repos/${repo}/contents/`)) {
           assert.equal(options.accept, 'application/vnd.github.raw+json');
           const relPath = url.pathname.slice(`/repos/${repo}/contents/`.length);
+          if (relPath === envPath) assert.equal(options.rawText, true);
+          else assert.equal(options.rawText, undefined);
           const key = `${url.searchParams.get('ref')}:${relPath}`;
           if (!contents.has(key)) throw new Error('模拟读取失败');
           return contents.get(key);
@@ -1822,11 +1923,20 @@ test('classifyPull：deploy/deploy.env.example 与免部署、业务代码、人
 
   const makePr = (files) => ({ ...pull('code'), changed_files: files.length });
   const envOk = new Map([[`${commonSha}:${envPath}`, baseEnv], [`${headSha}:${envPath}`, commentOnlyEnv]]);
+  const envSame = new Map([[`${commonSha}:${envPath}`, baseEnv], [`${headSha}:${envPath}`, baseEnv]]);
   const envBad = new Map([[`${commonSha}:${envPath}`, baseEnv], [`${headSha}:${envPath}`, activeChangeEnv]]);
 
   // docs/ + 纯注释 -> no-deploy
   let files = [{ filename: 'docs/guide.md', status: 'modified' }, { filename: envPath, status: 'modified' }];
   assert.equal(await classifyPull(makeLightApi({ contents: envOk }), makePr(files), files, rules), 'no-deploy');
+
+  // docs/ + 权限位双向变化（同内容）/ 缺失 status / 树截断 / 树读取失败 -> manual
+  assert.equal(await classifyPull(makeLightApi({ contents: envSame, treeMode: (sha) => sha === headSha ? '100755' : '100644' }), makePr(files), files, rules), 'manual');
+  assert.equal(await classifyPull(makeLightApi({ contents: envSame, treeMode: (sha) => sha === commonSha ? '100755' : '100644' }), makePr(files), files, rules), 'manual');
+  assert.equal(await classifyPull(makeLightApi({ contents: envOk, treeTruncated: true }), makePr(files), files, rules), 'manual');
+  assert.equal(await classifyPull(makeLightApi({ contents: envOk, treeError: true }), makePr(files), files, rules), 'manual');
+  const missingStatus = [{ filename: 'docs/guide.md', status: 'modified' }, { filename: envPath }];
+  assert.equal(await classifyPull(makeLightApi({ contents: envOk }), makePr(missingStatus), missingStatus, rules), 'manual');
 
   // docs/ + package.json(纯版本) + 纯注释 -> no-deploy
   const bothOk = new Map([

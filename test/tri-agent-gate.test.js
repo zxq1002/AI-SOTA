@@ -4629,10 +4629,13 @@ test('isEnvCommentOnlyText：仅放行注释行/空行与 CRLF 规范化，严�
     ['包含 U+2029 段分隔符', 'PORT=3000\n# ok\u2029EVIL=1\n# OPT_KEY=\nHOST=127.0.0.1\n'],
     ['NBSP 前导伪注释', 'PORT=3000\n\u00a0# fake\n# OPT_KEY=\nHOST=127.0.0.1\n'],
     ['BOM 前导伪注释', 'PORT=3000\n\ufeff# fake\n# OPT_KEY=\nHOST=127.0.0.1\n'],
+    ['文件起始 BOM', '\ufeff' + base],
+    ['文件起始 BOM 空行', '\ufeff\n' + base],
   ];
   for (const [label, after] of denied) {
     assert.equal(isEnvCommentOnlyText(base, after), false, label);
   }
+  assert.equal(isEnvCommentOnlyText('\ufeff' + base, '\ufeff' + base), false, '双端起始 BOM');
   assert.equal(isEnvCommentOnlyText(null, base), false);
   assert.equal(isEnvCommentOnlyText(base, undefined), false);
   assert.equal(isEnvCommentOnlyText({}, base), false);
@@ -4681,6 +4684,17 @@ test('checkLitePaths：deploy/deploy.env.example 纯注释就地修改放行，�
   ]) {
     reset();
     writeFileSync(join(work, ENV_COMMENT_ONLY_PATH), mutated);
+    git('add', ENV_COMMENT_ONLY_PATH);
+    assert.throws(() => checkLitePaths(work, 'main', readIndexChanges(work)), /高风险路径/);
+  }
+
+  // 2b. 暂存带起始 UTF-8 BOM 或非法 UTF-8 字节均拦截
+  for (const bytes of [
+    Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(initialEnv)]),
+    Buffer.from([0x23, 0xff, 0x0a]),
+  ]) {
+    reset();
+    writeFileSync(join(work, ENV_COMMENT_ONLY_PATH), bytes);
     git('add', ENV_COMMENT_ONLY_PATH);
     assert.throws(() => checkLitePaths(work, 'main', readIndexChanges(work)), /高风险路径/);
   }

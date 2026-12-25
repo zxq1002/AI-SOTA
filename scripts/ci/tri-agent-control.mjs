@@ -34,6 +34,7 @@ import {
   classifyReviewerFailure,
   compareReviewEpochs,
   computeReviewPauseState,
+  decodeStrictUtf8Bytes,
   extractJsonObject,
   findLatestArchiveState,
   findValidDesignConvergeComment,
@@ -540,8 +541,7 @@ function readGitUtf8Blob(cwd, spec) {
       stdio: ['ignore', 'pipe', 'pipe'],
       maxBuffer: 64 * 1024 * 1024,
     });
-    if (buf.includes(0)) return null;
-    return new TextDecoder('utf-8', { fatal: true }).decode(buf);
+    return decodeStrictUtf8Bytes(buf);
   } catch {
     return null;
   }
