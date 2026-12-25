@@ -521,7 +521,9 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
       ? CSP.split('; ').filter((directive) => !directive.startsWith('form-action ')).join('; ') : CSP);
     // 后台与接口响应一律不缓存（含令牌、审核原文等敏感内容）
     const privateArea = req.url.startsWith('/admin') || req.url.startsWith('/api/') || req.url.startsWith('/internal/') || isBriefingProtocolPath(req.url);
-    if (privateArea) reply.header('Cache-Control', 'no-store');
+    // 访问统计接口包括限流提前拒绝等所有响应分支都强制 no-store（路由处理函数可能尚未执行）
+    const viewsEndpoint = req.routeOptions?.url === '/r/:slug/views' || req.routeOptions?.url === '/briefings/:slug/views';
+    if (privateArea || viewsEndpoint) reply.header('Cache-Control', 'no-store');
     // 页面（HTML 与按 Accept 协商的 Markdown）默认每次重新验证；需要更严格的路由自行设置 private, no-store
     else if ((type.startsWith('text/html') || type.startsWith('text/markdown')) && !reply.getHeader('Cache-Control')) reply.header('Cache-Control', 'no-cache');
     // 按 Accept 协商的页面：缓存须区分 HTML 与 Markdown 两种表示（保留已写入的 Cookie）

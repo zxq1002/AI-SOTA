@@ -652,6 +652,60 @@ test('统计接口不受 ADMIN_ALLOWED_IPS 白名单影响且所有响应 no-sto
   assert.equal(briefingViews.json().available, true);
 });
 
+test('统计接口限流 429 分支强制 no-store 且不触发上游查询', async (t) => {
+  // publicThrottle 提前拒绝：路由处理函数未执行
+  const pub = await setup(t, { config: { publicRatePerMin: 1 } });
+  const pubReport = pub.seedReport('限流公开报告');
+  const pubReport2 = pub.seedReport('限流第二报告');
+  const pubBrief = pub.seedBriefing({ title: '限流公开资讯', brief_date: '2026-12-20' });
+  const pubBrief2 = pub.seedBriefing({ title: '限流第二资讯', brief_date: '2026-12-21' });
+  const pubReportEnc = encodeURIComponent(pubReport.slug);
+  const pubReport2Enc = encodeURIComponent(pubReport2.slug);
+  const pubBriefEnc = encodeURIComponent(pubBrief.slug);
+  const pubBrief2Enc = encodeURIComponent(pubBrief2.slug);
+
+  const reportIp = '198.51.100.11';
+  const firstReport = await pub.get(`/r/${pubReportEnc}/views`, { remoteAddress: reportIp });
+  assert.equal(firstReport.statusCode, 200, firstReport.body);
+  assert.equal(firstReport.headers['cache-control'], 'no-store');
+  assert.equal(pub.calls.length, 1);
+  const limitedReport = await pub.get(`/r/${pubReport2Enc}/views`, { remoteAddress: reportIp });
+  assert.equal(limitedReport.statusCode, 429, limitedReport.body);
+  assert.equal(limitedReport.headers['cache-control'], 'no-store', '公开限流 429 必须 no-store');
+  assert.equal(pub.calls.length, 1, '公开限流 429 不得查询 Cloudflare');
+
+  const briefIp = '198.51.100.12';
+  const firstBrief = await pub.get(`/briefings/${pubBriefEnc}/views`, { remoteAddress: briefIp });
+  assert.equal(firstBrief.statusCode, 200, firstBrief.body);
+  assert.equal(firstBrief.headers['cache-control'], 'no-store');
+  assert.equal(pub.calls.length, 2);
+  const limitedBrief = await pub.get(`/briefings/${pubBrief2Enc}/views`, { remoteAddress: briefIp });
+  assert.equal(limitedBrief.statusCode, 429, limitedBrief.body);
+  assert.equal(limitedBrief.headers['cache-control'], 'no-store', '公开限流 429 必须 no-store');
+  assert.equal(pub.calls.length, 2, '公开限流 429 不得查询 Cloudflare');
+
+  // 全站兜底限流提前拒绝：错误处理器生成 HTML 429 时也不能落入默认 no-cache 分支
+  const global = await setup(t, { config: { globalRatePerMin: 1 } });
+  const gReport = global.seedReport('全局限流报告');
+  const gBrief = global.seedBriefing({ title: '全局限流资讯', brief_date: '2026-12-20' });
+  const gReportEnc = encodeURIComponent(gReport.slug);
+  const gBriefEnc = encodeURIComponent(gBrief.slug);
+
+  const globalReportIp = '198.51.100.21';
+  assert.equal((await global.get('/healthz', { remoteAddress: globalReportIp })).statusCode, 200);
+  const globalLimitedReport = await global.get(`/r/${gReportEnc}/views`, { remoteAddress: globalReportIp });
+  assert.equal(globalLimitedReport.statusCode, 429, globalLimitedReport.body);
+  assert.equal(globalLimitedReport.headers['cache-control'], 'no-store', '全局限流 429 必须 no-store');
+  assert.equal(global.calls.length, 0, '全局限流 429 不得查询 Cloudflare');
+
+  const globalBriefIp = '198.51.100.22';
+  assert.equal((await global.get('/healthz', { remoteAddress: globalBriefIp })).statusCode, 200);
+  const globalLimitedBrief = await global.get(`/briefings/${gBriefEnc}/views`, { remoteAddress: globalBriefIp });
+  assert.equal(globalLimitedBrief.statusCode, 429, globalLimitedBrief.body);
+  assert.equal(globalLimitedBrief.headers['cache-control'], 'no-store', '全局限流 429 必须 no-store');
+  assert.equal(global.calls.length, 0, '全局限流 429 不得查询 Cloudflare');
+});
+
 test('失败降级：上游错误/超时/未配置/无效 PUBLIC_URL 时内容页缓存与 ETag 不变、隐藏且无异常文案、日志脱敏', async (t) => {
   let now = Date.parse('2026-12-25T10:00:00.000Z');
   const s = await setup(t, { clock: () => now, negativeTtlMs: 1000, timeoutMs: 25 });

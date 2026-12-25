@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import {
   CLOUDFLARE_ANALYTICS_TIMEOUT_MS,
   CLOUDFLARE_GRAPHQL_ENDPOINT,
@@ -268,6 +269,89 @@ test('超时兜底：上游请求挂起与响应体读取挂起均归类 timeout
   assert.equal(second.ok, false);
   assert.equal(second.status, 'timeout');
   assert.ok(!second.error.includes('cf-test-token'));
+});
+
+test('环境配置加载：纯斜杠 PUBLIC_URL 仍判定未配置且不查上游，真正空白配置省略 host', () => {
+  const configUrl = new URL('../src/config.js', import.meta.url).href;
+  const analyticsUrl = new URL('../src/lib/cloudflare-analytics.js', import.meta.url).href;
+  const script = `
+    import { config } from ${JSON.stringify(configUrl)};
+    import { analyticsConfigStatus, createCloudflareAnalytics } from ${JSON.stringify(analyticsUrl)};
+    const calls = [];
+    const client = createCloudflareAnalytics(config, async (_url, init) => {
+      const body = JSON.parse(String(init.body || '{}'));
+      calls.push({
+        hasHostVar: Boolean(body.variables && Object.hasOwn(body.variables, 'host')),
+        hasHostFilter: Boolean(body.query && body.query.includes('clientRequestHTTPHost')),
+      });
+      return {
+        ok: true,
+        status: 200,
+        async text() {
+          return JSON.stringify({ data: { viewer: { zones: [{ today: [{ count: 1 }], last30: [{ count: 2 }] }] } } });
+        },
+      };
+    });
+    const status = analyticsConfigStatus(config);
+    const result = await client.fetchPageViews('/r/demo', { nowMs: Date.parse('2026-12-25T10:00:00.000Z') });
+    process.stdout.write(JSON.stringify({
+      normalizedPublicUrl: config.publicUrl,
+      status,
+      result: { ok: result.ok, status: result.status, missing: result.missing, today: result.today, last30: result.last30 },
+      calls,
+    }));
+  `;
+  const load = (publicUrl) => {
+    const out = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+      encoding: 'utf8',
+      timeout: 10000,
+      env: {
+        ...process.env,
+        PUBLIC_URL: publicUrl,
+        CLOUDFLARE_ZONE_ID: 'zone_test_env',
+        CLOUDFLARE_API_TOKEN: 'cf-env-test-token',
+      },
+    });
+    assert.equal(out.status, 0, `子进程失败（PUBLIC_URL=${JSON.stringify(publicUrl)}）：${out.stderr || out.stdout}`);
+    return JSON.parse(out.stdout);
+  };
+
+  for (const publicUrl of ['/', '///', '///////']) {
+    const got = load(publicUrl);
+    assert.equal(got.normalizedPublicUrl, '', '其他模块仍沿用既有的去尾斜杠规范化结果');
+    assert.equal(got.status.configured, false, `纯斜杠 PUBLIC_URL=${publicUrl} 必须未就绪`);
+    assert.equal(got.status.hasPublicUrl, true, '非空原始 PUBLIC_URL 应视为已配置');
+    assert.equal(got.status.hasValidPublicUrl, false);
+    assert.equal(got.status.host, '');
+    assert.deepEqual(got.status.missing, ['PUBLIC_URL']);
+    assert.equal(got.result.ok, false);
+    assert.equal(got.result.status, 'unconfigured');
+    assert.deepEqual(got.result.missing, ['PUBLIC_URL']);
+    assert.equal(got.calls.length, 0, '纯斜杠 PUBLIC_URL 不得省略 host 过滤发起上游查询');
+  }
+
+  for (const publicUrl of ['', '   \t\n ']) {
+    const got = load(publicUrl);
+    assert.equal(got.status.configured, true, `空白 PUBLIC_URL=${JSON.stringify(publicUrl)} 仍可就绪`);
+    assert.equal(got.status.hasPublicUrl, false);
+    assert.equal(got.status.hasValidPublicUrl, false);
+    assert.equal(got.status.host, '');
+    assert.deepEqual(got.status.missing, []);
+    assert.equal(got.result.ok, true);
+    assert.equal(got.result.today, 1);
+    assert.equal(got.result.last30, 2);
+    assert.equal(got.calls.length, 1);
+    assert.equal(got.calls[0].hasHostVar, false, '空白配置省略 host 变量');
+    assert.equal(got.calls[0].hasHostFilter, false, '空白配置省略 clientRequestHTTPHost 过滤');
+  }
+
+  const valid = load('https://Reports.Example.Test:443/');
+  assert.equal(valid.status.configured, true);
+  assert.equal(valid.status.host, 'reports.example.test');
+  assert.equal(valid.result.ok, true);
+  assert.equal(valid.calls.length, 1);
+  assert.equal(valid.calls[0].hasHostVar, true);
+  assert.equal(valid.calls[0].hasHostFilter, true);
 });
 
 test('无效路径直接失败且不发起上游请求', async () => {

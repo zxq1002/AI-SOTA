@@ -12,10 +12,15 @@ const DAY_MS = 24 * 3600_000;
 function configValues(config) {
   const root = config && typeof config === 'object' ? config : {};
   const cf = root.cloudflare && typeof root.cloudflare === 'object' ? root.cloudflare : root;
+  // 生产配置会去掉 PUBLIC_URL 尾斜杠（例如仅 / 会变成空串），访问统计须优先校验原值以避免误判为未配置而省略 host 过滤
+  const rawPublicUrl = root.publicUrlRaw;
+  const publicUrl = typeof rawPublicUrl === 'string' && rawPublicUrl !== ''
+    ? rawPublicUrl
+    : (root.publicUrl ?? root.PUBLIC_URL ?? cf.publicUrl ?? '');
   return {
     zoneId: String(cf.zoneId ?? cf.CLOUDFLARE_ZONE_ID ?? '').trim(),
     apiToken: String(cf.apiToken ?? cf.CLOUDFLARE_API_TOKEN ?? '').trim(),
-    publicUrl: root.publicUrl ?? root.PUBLIC_URL ?? cf.publicUrl ?? '',
+    publicUrl,
   };
 }
 

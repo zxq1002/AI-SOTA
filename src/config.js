@@ -45,6 +45,8 @@ export const config = {
   siteHeadline: env.SITE_HEADLINE || '三家模型独立入席，给出一个可核查的结论',
   // 对外访问地址，用于 RSS、CLI 回显的链接；未配置时按请求头推断
   publicUrl: (env.PUBLIC_URL || '').replace(/\/+$/, ''),
+  // PUBLIC_URL 原值（保留尾斜杠）：仅访问统计用于区分“未配置”与“已配置但无效（如仅 /）”，其他模块继续使用规范化后的 publicUrl
+  publicUrlRaw: env.PUBLIC_URL || '',
   adminUser: env.ADMIN_USER || 'admin',
   adminPassword: env.ADMIN_PASSWORD || '',
   // 会话签名密钥；未配置时每次启动随机生成（重启后需重新登录）
