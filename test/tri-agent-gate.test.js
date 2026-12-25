@@ -26,6 +26,7 @@ import {
   validateChanges,
 } from '../scripts/ci/tri-agent-control.mjs';
 import {
+  ENV_COMMENT_ONLY_PATH,
   GATE_CONTEXT,
   GitHubApi,
   GitHubApiError,
@@ -37,6 +38,7 @@ import {
   formatAcceptedDescription,
   formatPendingDescription,
   hasDesignConvergeCandidate,
+  isEnvCommentOnlyText,
   isExpectedAcceptedStatus,
   isExpectedPendingStatus,
   isStatusVisibleBefore,
@@ -4604,6 +4606,156 @@ test('require_design_paths 字面契约与轻量发布拦截', (t) => {
   git('push', '-q', 'origin', 'main');
   git('fetch', '-q', 'origin');
   assert.throws(() => checkLitePaths(work, 'main', []), /require_design_paths/);
+});
+
+test('isEnvCommentOnlyText：仅放行注释行/空行与 CRLF 规范化，严格拦截有效行与控制字符绕过', () => {
+  const base = 'PORT=3000\n# old comment\n# OPT_KEY=\nHOST=127.0.0.1\n';
+  assert.equal(isEnvCommentOnlyText(base, 'PORT=3000\n\n# new comment\n  \t# indented\n# OPT_KEY=\nHOST=127.0.0.1\n'), true);
+  assert.equal(isEnvCommentOnlyText(base, base.replace(/\n/g, '\r\n')), true);
+  assert.equal(isEnvCommentOnlyText(base, '# header\n' + base), true);
+  assert.equal(isEnvCommentOnlyText('PORT=3000\n# comment\n', 'PORT=3000\n'), true);
+
+  const denied = [
+    ['修改键值', 'PORT=3001\n# old comment\n# OPT_KEY=\nHOST=127.0.0.1\n'],
+    ['新增有效行', base + 'EXTRA=1\n'],
+    ['删除有效行', '# old comment\n# OPT_KEY=\nHOST=127.0.0.1\n'],
+    ['重排有效行', 'HOST=127.0.0.1\n# old comment\n# OPT_KEY=\nPORT=3000\n'],
+    ['行尾追加注释', 'PORT=3000 # note\n# old comment\n# OPT_KEY=\nHOST=127.0.0.1\n'],
+    ['取消注释启用配置', 'PORT=3000\n# old comment\nOPT_KEY=\nHOST=127.0.0.1\n'],
+    ['注释掉有效项', '# PORT=3000\n# old comment\n# OPT_KEY=\nHOST=127.0.0.1\n'],
+    ['单独 CR 伪装注释', 'PORT=3000\n# ok\rEVIL=1\n# OPT_KEY=\nHOST=127.0.0.1\n'],
+    ['包含 NUL 字节', 'PORT=3000\n# ok\0\n# OPT_KEY=\nHOST=127.0.0.1\n'],
+    ['包含 U+2028 行分隔符', 'PORT=3000\n# ok\u2028EVIL=1\n# OPT_KEY=\nHOST=127.0.0.1\n'],
+    ['包含 U+2029 段分隔符', 'PORT=3000\n# ok\u2029EVIL=1\n# OPT_KEY=\nHOST=127.0.0.1\n'],
+    ['NBSP 前导伪注释', 'PORT=3000\n\u00a0# fake\n# OPT_KEY=\nHOST=127.0.0.1\n'],
+    ['BOM 前导伪注释', 'PORT=3000\n\ufeff# fake\n# OPT_KEY=\nHOST=127.0.0.1\n'],
+  ];
+  for (const [label, after] of denied) {
+    assert.equal(isEnvCommentOnlyText(base, after), false, label);
+  }
+  assert.equal(isEnvCommentOnlyText(null, base), false);
+  assert.equal(isEnvCommentOnlyText(base, undefined), false);
+  assert.equal(isEnvCommentOnlyText({}, base), false);
+  assert.equal(isEnvCommentOnlyText(base, 123), false);
+});
+
+test('checkLitePaths：deploy/deploy.env.example 纯注释就地修改放行，其余情形保持 Fail-Closed', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-lite-env-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const origin = join(dir, 'origin.git');
+  const work = join(dir, 'work');
+  const git = (...args) => execFileSync('git', args, { cwd: work, encoding: 'utf8', stdio: 'pipe' }).trim();
+  execFileSync('git', ['init', '--bare', '-q', origin]);
+  mkdirSync(work);
+  git('init', '-q', '-b', 'main');
+  git('config', 'user.name', 'T');
+  git('config', 'user.email', 't@t');
+  mkdirSync(join(work, '.github'), { recursive: true });
+  mkdirSync(join(work, 'deploy'), { recursive: true });
+  const initialEnv = '# 端口说明\nPORT=3000\n# CLOUDFLARE_API_TOKEN=\n';
+  writeFileSync(join(work, '.github/tri-agent.json'), JSON.stringify({ require_design_paths: ['.github/', 'deploy/'] }));
+  writeFileSync(join(work, ENV_COMMENT_ONLY_PATH), initialEnv);
+  writeFileSync(join(work, 'deploy/deploy.sh'), '#!/usr/bin/env bash\necho ok\n');
+  writeFileSync(join(work, 'deploy/deploy.env'), '# secret note\nSECRET=1\n');
+  git('add', '.');
+  git('commit', '-qm', 'init');
+  git('remote', 'add', 'origin', origin);
+  git('push', '-q', 'origin', 'main');
+  git('fetch', '-q', 'origin');
+
+  const reset = () => {
+    git('checkout', '-f', '-B', 'fix/issue-999-test', 'origin/main');
+    git('reset', '--hard', 'origin/main');
+  };
+
+  // 1. 仅改注释/空行（100644 就地修改）放行
+  reset();
+  writeFileSync(join(work, ENV_COMMENT_ONLY_PATH), '# 端口说明（更新）\n\nPORT=3000\n# 新增 Token 权限说明\n# CLOUDFLARE_API_TOKEN=\n');
+  git('add', ENV_COMMENT_ONLY_PATH);
+  assert.doesNotThrow(() => checkLitePaths(work, 'main', readIndexChanges(work)));
+
+  // 2. 改有效配置或取消注释启用 # KEY= 拦截
+  for (const mutated of [
+    '# 端口说明\nPORT=3001\n# CLOUDFLARE_API_TOKEN=\n',
+    '# 端口说明\nPORT=3000\nCLOUDFLARE_API_TOKEN=\n',
+  ]) {
+    reset();
+    writeFileSync(join(work, ENV_COMMENT_ONLY_PATH), mutated);
+    git('add', ENV_COMMENT_ONLY_PATH);
+    assert.throws(() => checkLitePaths(work, 'main', readIndexChanges(work)), /高风险路径/);
+  }
+
+  // 3. 仅改注释但权限位翻转为 100755 拦截
+  reset();
+  writeFileSync(join(work, ENV_COMMENT_ONLY_PATH), '# 权限测试\nPORT=3000\n# CLOUDFLARE_API_TOKEN=\n');
+  git('add', '--chmod=+x', ENV_COMMENT_ONLY_PATH);
+  assert.throws(() => checkLitePaths(work, 'main', readIndexChanges(work)), /高风险路径/);
+
+  // 4. 删除模板文件拦截
+  reset();
+  git('rm', '-q', ENV_COMMENT_ONLY_PATH);
+  assert.throws(() => checkLitePaths(work, 'main', readIndexChanges(work)), /高风险路径/);
+
+  // 5. 新增模板文件拦截
+  const addDir = mkdtempSync(join(tmpdir(), 'tri-lite-env-add-'));
+  t.after(() => rmSync(addDir, { recursive: true, force: true }));
+  const addOrigin = join(addDir, 'origin.git');
+  const addWork = join(addDir, 'work');
+  const addGit = (...args) => execFileSync('git', args, { cwd: addWork, encoding: 'utf8', stdio: 'pipe' }).trim();
+  execFileSync('git', ['init', '--bare', '-q', addOrigin]);
+  mkdirSync(addWork);
+  addGit('init', '-q', '-b', 'main');
+  addGit('config', 'user.name', 'T');
+  addGit('config', 'user.email', 't@t');
+  mkdirSync(join(addWork, '.github'), { recursive: true });
+  mkdirSync(join(addWork, 'deploy'), { recursive: true });
+  writeFileSync(join(addWork, '.github/tri-agent.json'), JSON.stringify({ require_design_paths: ['.github/', 'deploy/'] }));
+  writeFileSync(join(addWork, 'deploy/deploy.sh'), '#!/usr/bin/env bash\necho ok\n');
+  addGit('add', '.');
+  addGit('commit', '-qm', 'init');
+  addGit('remote', 'add', 'origin', addOrigin);
+  addGit('push', '-q', 'origin', 'main');
+  addGit('fetch', '-q', 'origin');
+  addGit('checkout', '-B', 'fix/issue-999-add', 'origin/main');
+  writeFileSync(join(addWork, ENV_COMMENT_ONLY_PATH), '# only comments\n');
+  addGit('add', ENV_COMMENT_ONLY_PATH);
+  assert.throws(() => checkLitePaths(addWork, 'main', readIndexChanges(addWork)), /高风险路径/);
+
+  // 6. deploy/deploy.sh 与 deploy/deploy.env 仅改注释仍拦截
+  for (const [target, content] of [
+    ['deploy/deploy.sh', '#!/usr/bin/env bash\n# note\necho ok\n'],
+    ['deploy/deploy.env', '# updated secret note\nSECRET=1\n'],
+  ]) {
+    reset();
+    writeFileSync(join(work, target), content);
+    git('add', target);
+    assert.throws(() => checkLitePaths(work, 'main', readIndexChanges(work)), /高风险路径/);
+  }
+
+  // 7. 多提交累计检查：前序提交改有效项、后序提交改注释仍拦截
+  reset();
+  writeFileSync(join(work, ENV_COMMENT_ONLY_PATH), '# 端口说明\nPORT=4000\n# CLOUDFLARE_API_TOKEN=\n');
+  git('add', ENV_COMMENT_ONLY_PATH);
+  git('commit', '-qm', 'change active value');
+  writeFileSync(join(work, ENV_COMMENT_ONLY_PATH), '# 端口说明（再改注释）\nPORT=4000\n# CLOUDFLARE_API_TOKEN=\n');
+  git('add', ENV_COMMENT_ONLY_PATH);
+  assert.throws(() => checkLitePaths(work, 'main', readIndexChanges(work)), /高风险路径/);
+
+  // 8. main 显式把 deploy/deploy.env.example 列入 require_design_paths 时即使仅改注释也拦截
+  reset();
+  git('checkout', 'main');
+  writeFileSync(
+    join(work, '.github/tri-agent.json'),
+    JSON.stringify({ require_design_paths: ['.github/', 'deploy/', ENV_COMMENT_ONLY_PATH] }),
+  );
+  git('add', '.github/tri-agent.json');
+  git('commit', '-qm', 'explicit rule');
+  git('push', '-q', 'origin', 'main');
+  git('fetch', '-q', 'origin');
+  git('checkout', '-B', 'fix/issue-999-explicit', 'origin/main');
+  writeFileSync(join(work, ENV_COMMENT_ONLY_PATH), '# 显式拦截测试\nPORT=3000\n# CLOUDFLARE_API_TOKEN=\n');
+  git('add', ENV_COMMENT_ONLY_PATH);
+  assert.throws(() => checkLitePaths(work, 'main', readIndexChanges(work)), /高风险路径/);
 });
 
 test('archive：suggestions 按独立预算完整条目截断且保留阻塞明细、结论与运行链接', (t) => {

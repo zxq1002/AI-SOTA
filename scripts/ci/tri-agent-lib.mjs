@@ -23,8 +23,28 @@ import { inflateRawSync } from 'node:zlib';
 export const AGENTS = ['codex', 'antigravity', 'opencode'];
 export const PHASES = ['design', 'code'];
 export const REQUIRE_DEPLOY_LABEL = 'tri-agent:require-deploy';
+export const ENV_COMMENT_ONLY_PATH = 'deploy/deploy.env.example';
 export const MANUAL_VERIFICATION_HEADING = '维护者预核验';
 const MANUAL_VERIFICATION_HEADING_RE = new RegExp(`^${MANUAL_VERIFICATION_HEADING}(?:$|[（(:：\\s])`);
+
+/**
+ * 判断 deploy/deploy.env.example 前后全文是否仅发生注释行（# 开头）或空行变化。
+ * 任一侧非字符串、含 NUL/行分隔控制字符/单独 CR，或去除空行与 ASCII 空白前导的 # 注释行后
+ * 非注释有效行序列不完全一致时均返回 false（Fail-Closed）。
+ */
+export function isEnvCommentOnlyText(before, after) {
+  if (typeof before !== 'string' || typeof after !== 'string') return false;
+  const activeLines = (text) => {
+    if (/[\0\u2028\u2029]/.test(text)) return null;
+    const lf = text.replace(/\r\n/g, '\n');
+    if (lf.includes('\r')) return null;
+    return lf.split('\n').filter((line) => !/^[ \t]*(?:#|$)/.test(line));
+  };
+  const left = activeLines(before);
+  const right = activeLines(after);
+  if (!left || !right || left.length !== right.length) return false;
+  return left.every((line, index) => line === right[index]);
+}
 
 function leadingIndentWidth(line) {
   let width = 0;

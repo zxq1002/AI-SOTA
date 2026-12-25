@@ -8,6 +8,7 @@ import test from 'node:test';
 import { load as loadYaml } from 'js-yaml';
 
 import { handleAutomation, mergeApprovedDesign, mergeApprovedPull, verifyDeployRange } from '../scripts/ci/tri-agent-auto.mjs';
+import { classifyPull, codeAutoMergeScope, deployRules, isEnvCommentOnlyChange } from '../scripts/ci/tri-agent-delivery.mjs';
 import { GitHubApi, GitHubApiError, renderManagedMarker } from '../scripts/ci/tri-agent-lib.mjs';
 
 import { checkRunnerQueue } from '../scripts/ci/tri-agent-runner-queue.mjs';
@@ -136,7 +137,11 @@ function fixture() {
       }
       if (url.pathname.startsWith(`/repos/${repo}/contents/`)) {
         assert.equal(options.accept, 'application/vnd.github.raw+json');
-        const value = scenario.contents.get(`${url.searchParams.get('ref')}:${url.pathname.split('/').at(-1)}`);
+        const relPath = url.pathname.slice(`/repos/${repo}/contents/`.length);
+        const ref = url.searchParams.get('ref');
+        const value = scenario.contents.has(`${ref}:${relPath}`)
+          ? scenario.contents.get(`${ref}:${relPath}`)
+          : scenario.contents.get(`${ref}:${url.pathname.split('/').at(-1)}`);
         if (value === undefined) throw new Error('模拟文件无法读取');
         return value;
       }
@@ -1662,4 +1667,205 @@ test('分发器入口识别带空白与大小写的暂停变量，直接退出',
   });
   assert.equal(paused.status, 0, paused.stderr);
   assert.match(paused.stdout, /自动接力已暂停/);
+});
+
+test('isEnvCommentOnlyChange：仅接受白名单路径的纯注释文本差异，异常与非字符串响应 Fail-Closed', async () => {
+  const envPath = 'deploy/deploy.env.example';
+  const baseEnv = '# old\nPORT=3000\n# TOKEN=\n';
+  const commentOnlyEnv = '# new\n\nPORT=3000\n# TOKEN=\n';
+  const makeApi = (map) => ({
+    repo,
+    async request(method, path, options) {
+      assert.equal(method, 'GET');
+      assert.equal(options.accept, 'application/vnd.github.raw+json');
+      const url = new URL(path, 'https://api.github.com');
+      const key = `${url.searchParams.get('ref')}:${url.pathname.slice(`/repos/${repo}/contents/`.length)}`;
+      if (!map.has(key)) throw new Error('模拟读取失败');
+      return map.get(key);
+    },
+  });
+
+  const okMap = new Map([[`${baseSha}:${envPath}`, baseEnv], [`${headSha}:${envPath}`, commentOnlyEnv]]);
+  assert.equal(await isEnvCommentOnlyChange(makeApi(okMap), envPath, baseSha, headSha), true);
+
+  const nonCommentMap = new Map([[`${baseSha}:${envPath}`, baseEnv], [`${headSha}:${envPath}`, '# new\nPORT=3001\n# TOKEN=\n']]);
+  assert.equal(await isEnvCommentOnlyChange(makeApi(nonCommentMap), envPath, baseSha, headSha), false);
+
+  const jsonMap = new Map([[`${baseSha}:${envPath}`, { PORT: 3000 }], [`${headSha}:${envPath}`, { PORT: 3000 }]]);
+  assert.equal(await isEnvCommentOnlyChange(makeApi(jsonMap), envPath, baseSha, headSha), false);
+
+  assert.equal(await isEnvCommentOnlyChange(makeApi(okMap), 'deploy/deploy.sh', baseSha, headSha), false);
+  assert.equal(await isEnvCommentOnlyChange(makeApi(okMap), envPath, 'bad-sha', headSha), false);
+  assert.equal(await isEnvCommentOnlyChange(makeApi(okMap), envPath, baseSha, 'bad-sha'), false);
+  assert.equal(await isEnvCommentOnlyChange(makeApi(okMap), envPath, headSha, headSha), false);
+  assert.equal(await isEnvCommentOnlyChange(makeApi(new Map()), envPath, baseSha, headSha), false);
+});
+
+test('codeAutoMergeScope 与自动合并：deploy/deploy.env.example 仅就地纯注释且含实时 main 放行', async () => {
+  const envPath = 'deploy/deploy.env.example';
+  const baseEnv = '# 缓存配置\nPORT=3000\n# CLOUDFLARE_API_TOKEN=\n';
+  const commentOnlyEnv = '# 缓存与分析配置\n\nPORT=3000\n# CLOUDFLARE_API_TOKEN=\n';
+  const activeChangeEnv = '# 缓存配置\nPORT=3000\nCLOUDFLARE_API_TOKEN=\n';
+
+  // 1. 与 src/ 和 package.json 正式三位版本递增同 PR，端到端允许自动合并
+  const ok = codeFixture();
+  ok.files = [
+    { filename: 'src/lib/report-length.js', status: 'modified' },
+    { filename: 'package.json', status: 'modified' },
+    { filename: envPath, status: 'modified' },
+  ];
+  ok.pr.changed_files = ok.files.length;
+  ok.contents.set(`${baseSha}:package.json`, { version: '1.82.2', scripts: {} });
+  ok.contents.set(`${headSha}:package.json`, { version: '1.82.3', scripts: {} });
+  ok.contents.set(`${baseSha}:${envPath}`, baseEnv);
+  ok.contents.set(`${headSha}:${envPath}`, commentOnlyEnv);
+  await ok.merge();
+  assert.deepEqual(ok.merges, [{ pr: prNumber, sha: headSha, issue: number }]);
+
+  // 2. 非注释改动拦截
+  const nonComment = codeFixture();
+  nonComment.files = [{ filename: envPath, status: 'modified' }];
+  nonComment.contents.set(`${baseSha}:${envPath}`, baseEnv);
+  nonComment.contents.set(`${headSha}:${envPath}`, activeChangeEnv);
+  const nonCommentBlockers = await codeAutoMergeScope(nonComment.api, nonComment.pr, nonComment.files, nonComment.config, baseSha);
+  assert.match(nonCommentBlockers.join('\n'), /部署配置模板存在非注释改动或证据缺失/);
+  assert.equal((await nonComment.merge()).outcome, 'skipped');
+  assert.equal(nonComment.merges.length, 0);
+
+  // 3. 未包含当前 main 拦截
+  const stale = codeFixture();
+  stale.files = [{ filename: envPath, status: 'modified' }];
+  stale.mergeBase = 'd'.repeat(40);
+  stale.contents.set(`${baseSha}:${envPath}`, baseEnv);
+  stale.contents.set(`${headSha}:${envPath}`, commentOnlyEnv);
+  const staleBlockers = await codeAutoMergeScope(stale.api, stale.pr, stale.files, stale.config, baseSha);
+  assert.match(staleBlockers.join('\n'), /未包含当前 main/);
+
+  // 4. added / removed / renamed（新旧路径任一侧）均拦截
+  for (const file of [
+    { filename: envPath, status: 'added' },
+    { filename: envPath, status: 'removed' },
+    { filename: envPath, status: 'renamed', previous_filename: 'docs/old.md' },
+    { filename: 'docs/new.md', status: 'renamed', previous_filename: envPath },
+  ]) {
+    const f = codeFixture();
+    f.files = [file];
+    f.contents.set(`${baseSha}:${envPath}`, baseEnv);
+    f.contents.set(`${headSha}:${envPath}`, commentOnlyEnv);
+    const blockers = await codeAutoMergeScope(f.api, f.pr, f.files, f.config, baseSha);
+    assert.match(blockers.join('\n'), /部署配置模板仅允许就地修改注释/, JSON.stringify(file));
+  }
+
+  // 5. 权限非 100644（nonNormalFiles 返回）拦截
+  const nonNormal = codeFixture();
+  nonNormal.files = [{ filename: envPath, status: 'modified' }];
+  nonNormal.invalidFile = true;
+  nonNormal.contents.set(`${baseSha}:${envPath}`, baseEnv);
+  nonNormal.contents.set(`${headSha}:${envPath}`, commentOnlyEnv);
+  const nonNormalBlockers = await codeAutoMergeScope(nonNormal.api, nonNormal.pr, nonNormal.files, nonNormal.config, baseSha);
+  assert.match(nonNormalBlockers.join('\n'), /非普通文件或文件类型无法核实/);
+
+  // 6. 显式列入 manual_paths 或 require_design_paths 拦截
+  for (const mutate of [
+    (cfg) => { cfg.automation.code_auto_merge.manual_paths = [...cfg.automation.code_auto_merge.manual_paths, envPath]; },
+    (cfg) => { cfg.require_design_paths = [...cfg.require_design_paths, envPath]; },
+  ]) {
+    const f = codeFixture();
+    mutate(f.config);
+    f.files = [{ filename: envPath, status: 'modified' }];
+    f.contents.set(`${baseSha}:${envPath}`, baseEnv);
+    f.contents.set(`${headSha}:${envPath}`, commentOnlyEnv);
+    const blockers = await codeAutoMergeScope(f.api, f.pr, f.files, f.config, baseSha);
+    assert.match(blockers.join('\n'), /代码 PR 命中人工合并红线/);
+  }
+
+  // 7. deploy/deploy.sh 仅改注释仍拦截
+  const scriptPr = codeFixture();
+  scriptPr.files = [{ filename: 'deploy/deploy.sh', status: 'modified' }];
+  scriptPr.contents.set(`${baseSha}:deploy/deploy.sh`, '#!/usr/bin/env bash\necho 1\n');
+  scriptPr.contents.set(`${headSha}:deploy/deploy.sh`, '#!/usr/bin/env bash\n# comment\necho 1\n');
+  const scriptBlockers = await codeAutoMergeScope(scriptPr.api, scriptPr.pr, scriptPr.files, scriptPr.config, baseSha);
+  assert.match(scriptBlockers.join('\n'), /代码 PR 命中人工合并红线/);
+});
+
+test('classifyPull：deploy/deploy.env.example 与免部署、业务代码、人工路径组合分流一致', async () => {
+  const envPath = 'deploy/deploy.env.example';
+  const baseEnv = '# 说明\nPORT=3000\n# TOKEN=\n';
+  const commentOnlyEnv = '# 新说明\n\nPORT=3000\n# TOKEN=\n';
+  const activeChangeEnv = '# 说明\nPORT=3001\n# TOKEN=\n';
+  const commonSha = 'e'.repeat(40);
+  const rules = deployRules(testConfig());
+
+  const makeLightApi = ({ contents = new Map(), compareFailed = false } = {}) => {
+    const requests = [];
+    return {
+      repo,
+      requests,
+      async request(method, path, options) {
+        requests.push({ method, path });
+        const url = new URL(path, 'https://api.github.com');
+        if (url.pathname.startsWith(`/repos/${repo}/compare/`)) {
+          if (compareFailed) throw new Error('模拟 compare 失败');
+          return { merge_base_commit: { sha: commonSha } };
+        }
+        if (url.pathname.startsWith(`/repos/${repo}/contents/`)) {
+          assert.equal(options.accept, 'application/vnd.github.raw+json');
+          const relPath = url.pathname.slice(`/repos/${repo}/contents/`.length);
+          const key = `${url.searchParams.get('ref')}:${relPath}`;
+          if (!contents.has(key)) throw new Error('模拟读取失败');
+          return contents.get(key);
+        }
+        throw new Error(`意外请求：${path}`);
+      },
+    };
+  };
+
+  const makePr = (files) => ({ ...pull('code'), changed_files: files.length });
+  const envOk = new Map([[`${commonSha}:${envPath}`, baseEnv], [`${headSha}:${envPath}`, commentOnlyEnv]]);
+  const envBad = new Map([[`${commonSha}:${envPath}`, baseEnv], [`${headSha}:${envPath}`, activeChangeEnv]]);
+
+  // docs/ + 纯注释 -> no-deploy
+  let files = [{ filename: 'docs/guide.md', status: 'modified' }, { filename: envPath, status: 'modified' }];
+  assert.equal(await classifyPull(makeLightApi({ contents: envOk }), makePr(files), files, rules), 'no-deploy');
+
+  // docs/ + package.json(纯版本) + 纯注释 -> no-deploy
+  const bothOk = new Map([
+    ...envOk,
+    [`${commonSha}:package.json`, { version: '1.82.2', name: 'ai-sota' }],
+    [`${headSha}:package.json`, { version: '1.82.3', name: 'ai-sota' }],
+  ]);
+  files = [
+    { filename: 'docs/guide.md', status: 'modified' },
+    { filename: 'package.json', status: 'modified' },
+    { filename: envPath, status: 'modified' },
+  ];
+  assert.equal(await classifyPull(makeLightApi({ contents: bothOk }), makePr(files), files, rules), 'no-deploy');
+
+  // src/app.js + 纯注释 -> deploy
+  files = [{ filename: 'src/app.js', status: 'modified' }, { filename: envPath, status: 'modified' }];
+  assert.equal(await classifyPull(makeLightApi({ contents: envOk }), makePr(files), files, rules), 'deploy');
+
+  // src/app.js + 非注释 / compare 失败 / 读取失败 -> manual
+  assert.equal(await classifyPull(makeLightApi({ contents: envBad }), makePr(files), files, rules), 'manual');
+  assert.equal(await classifyPull(makeLightApi({ contents: envOk, compareFailed: true }), makePr(files), files, rules), 'manual');
+  assert.equal(await classifyPull(makeLightApi({ contents: new Map() }), makePr(files), files, rules), 'manual');
+
+  // docs/ + 非注释 / 改名 / 删除 / 显式列入 rules.manual -> manual
+  files = [{ filename: 'docs/guide.md', status: 'modified' }, { filename: envPath, status: 'modified' }];
+  assert.equal(await classifyPull(makeLightApi({ contents: envBad }), makePr(files), files, rules), 'manual');
+  for (const envFile of [
+    { filename: envPath, status: 'renamed', previous_filename: 'docs/old.md' },
+    { filename: envPath, status: 'removed' },
+  ]) {
+    const combo = [{ filename: 'docs/guide.md', status: 'modified' }, envFile];
+    assert.equal(await classifyPull(makeLightApi({ contents: envOk }), makePr(combo), combo, rules), 'manual');
+  }
+  const explicitRules = { ...rules, manual: [...rules.manual, envPath] };
+  assert.equal(await classifyPull(makeLightApi({ contents: envOk }), makePr(files), files, explicitRules), 'manual');
+
+  // deploy/deploy.sh + 纯注释 -> manual 且不发起多余 compare/文件读取
+  const shApi = makeLightApi({ contents: envOk });
+  files = [{ filename: 'deploy/deploy.sh', status: 'modified' }, { filename: envPath, status: 'modified' }];
+  assert.equal(await classifyPull(shApi, makePr(files), files, rules), 'manual');
+  assert.deepEqual(shApi.requests, []);
 });
