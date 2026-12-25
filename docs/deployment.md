@@ -1,7 +1,7 @@
 # 部署与运维
 
-> 版本 v1.78.0 · 更新日期 2026-12-22 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
-> 文档修订日期：2026-12-22；上行为项目版本日期。
+> 版本 v1.83.0 · 更新日期 2026-12-25 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 文档修订日期：2026-12-25；上行为项目版本日期。
 
 在 ARM64 Linux 服务器上用 Docker Compose 部署站点，以及日常运维、证书、环境变量与 GitHub Actions 部署。讨论执行器的部署与启用见 [议题申请与讨论执行器](discussion-worker.md)。
 
@@ -329,6 +329,16 @@ curl -sI https://aisota.win/admin/login | grep -iE '^(http/|cache-control):'
 - **同一浏览器会话切换**：在同一浏览器窗口先匿名打开公开报告 `/r/<公开slug>` 与公开资讯 `/briefings/<公开slug>`（确认响应含 `Vary: Cookie`），随后立即登录管理员并在 300 秒内重访相同 URL，确认浏览器未复用匿名缓存、请求经 Cloudflare Bypass 直达源站并返回 `private, no-store` 与管理员入口。
 - **陈旧窗口与访问控制变化**：将测试报告/资讯下架、删除或隐藏历史版本后等待至少 300 秒再匿名 GET，期望返回 `404` + `private, no-store`；改为私密后等待至少 300 秒匿名 GET，期望返回 `200` 口令页 + `private, no-store` 且不含正文（不是 404，也不是缓存失效失败）。紧急禁图期间，含图当前/历史原文的 `raw.md` 与 `Accept: text/markdown` 应返回 `503` + `no-store`（私有/管理员响应保留 `private, no-store`）。
 
+### 内容页访问统计与 Cloudflare GraphQL
+
+公开报告内容页 `/r/:slug`（含经 `/s/:code` 302 跳转后的规范路径）与公开科技资讯内容页 `/briefings/:slug` 在页面加载后异步展示「今日访问」「近 30 天访问」两个数字；首页、分组页、资讯列表、搜索/分类/标签/筛选列表、历史版本、`/raw.md`、后台预览、草稿/未上架与私密报告均不渲染占位、不发起统计请求。目录页不展示访问次数。
+
+1. **凭据与最小权限**：复用现有 `CLOUDFLARE_ZONE_ID` 与 `CLOUDFLARE_API_TOKEN`，不新增环境变量；在 Cloudflare 控制台为现有 Token 补充只读 **Zone → Analytics → Read**（Purge 所需 `Zone → Cache Purge → Purge` 保留，禁止使用 Global API Key）。Token 仅在服务器环境变量 / 部署 Secret 中配置与轮换，不写入仓库、数据库、日志或审计，也不在后台展示或允许编辑。`PUBLIC_URL` 有效时查询附加 `clientRequestHTTPHost` 过滤避免同 Zone 多子域名串数；确实未配置 `PUBLIC_URL` 时省略主机过滤，已配置但无效（含路径、查询、片段、凭据或非法协议）时视为未就绪、不发起上游查询并静默隐藏。
+2. **查询与口径**：服务端经 Node 内置 `fetch` 单次 POST `https://api.cloudflare.com/client/v4/graphql`，用 `today`/`last30` 别名查询 `viewer.zones(filter: { zoneTag }).httpRequestsAdaptiveGroups`，全程变量绑定，过滤精确百分号编码 `clientRequestPath`、`requestSource: "eyeball"`、`clientRequestHTTPMethodName: "GET"`、可选 host 与 `limit`（默认 1000）。按北京时间（`Asia/Shanghai`，UTC+8）自然日划分：今日为本地当日 00:00 至查询时刻，近 30 天为本地 29 天前 00:00 至查询时刻，单次查询统一取一次当前时刻并转换为 ISO 8601 UTC；两窗口均严格小于 Cloudflare 31 天保留期与单次 30 天 `maxDuration`。数字为 `count` 汇总，来自 Cloudflare 边缘 HTTP 分析的自适应采样（ABR）估算值，不是精确独立访客；低流量路径可能返回空数组，成功空结果按 `0` 展示。若需精确长期累计需另建持久化方案，不在本期范围。
+3. **独立全局开关与缓存行为**：后台「设置 → Cloudflare 缓存刷新 → 访问统计」提供独立开关（`meta.cloudflare_views_enabled`，无记录时默认开启），与缓存刷新开关 `meta.cloudflare_purge_enabled` 完全独立、互不覆盖；保存沿用管理员会话、同源、CSRF、`rejectMultipart`（multipart 返回 415）、审计 `settings.cloudflare.views` 与 `flash` 提示并 303 到 `/admin/settings#cloudflare`。关闭后新渲染内容页不输出占位、不发起统计请求，统计接口 `GET /r/:slug/views`、`GET /briefings/:slug/views` 直接返回 `404` + `Cache-Control: no-store` 且不查 Cloudflare，因此浏览器或边缘缓存的旧 HTML（≤300 秒）也会立即保持隐藏且无异常文案；重新开启后接口与新渲染内容页立即恢复。统计接口不在 `/api/` 前缀下，不受 `ADMIN_ALLOWED_IPS` 限制并复用公开限流；所有响应均为 `Cache-Control: no-store`，即使在管理员登录态或携带私密解锁 Cookie 下，未上架/草稿/私密/不存在对象也统一返回 `404` + `no-store` 且不查上游。内容页 HTML 不等待查询，继续输出 `public, max-age=300, must-revalidate`、弱 `ETag` 与 `304`，不把动态数字拼入缓存 HTML；关闭统计开关不会触发全站缓存刷新。
+4. **超时与降级**：服务端查询 5 秒短超时，成功结果内存缓存 5 分钟（按规范路径与本地日期隔离）、失败/超时短负缓存 60 秒，并支持并发请求合并（in-flight dedup）与 500 条 FIFO 容量上限；失败日志经脱敏处理，不记录 Token、Zone ID、`Authorization` 或原始 `PUBLIC_URL`。上游超时、网络失败、HTTP 非 2xx、GraphQL `errors`、响应格式异常、凭据未配置或权限不足时，统计接口返回 `200 { "available": false }`（带 `Cache-Control: no-store`），前端 6 秒超时并静默保持占位隐藏，页面不展示任何错误/异常/重试文案；内容页正文、交互与缓存头不受影响。前端仅经同源 `/r|briefings/.../views` 路径请求，不引入第三方脚本，CSP `connect-src 'self'` 保持不变。
+5. **部署后核验**：打开公开报告（含经 `/s/:code` 跳转）与公开资讯内容页，确认「今日访问」「近 30 天访问」正常显示且其余功能正常；打开 `/`、`/g/:slug`、`/briefings`，确认无访问次数占位且浏览器网络面板无 `/views` 统计请求；用 `curl -sI https://站点/r/<公开slug>/views` 核对 `Cache-Control: no-store`，并用 `curl -sI https://站点/r/<公开slug>` 核对内容页仍为 `public, max-age=300, must-revalidate`、弱 `ETag` 与条件请求 `304`；在受控情况下（临时无效 Token 或模拟上游不可用）确认正文正常、访问次数隐藏且无错误文案，恢复后重新显示；在后台关闭「访问统计」开关，确认内容页隐藏访问次数且缓存刷新开关不受影响，重新开启后恢复。
+
 ## 5. 环境变量
 
 | 变量 | 默认值 | 说明 |
@@ -349,7 +359,7 @@ curl -sI https://aisota.win/admin/login | grep -iE '^(http/|cache-control):'
 | `SESSION_IDLE_HOURS` / `SESSION_MAX_DAYS` | 12 / 7 | 后台会话空闲超时与最长有效期 |
 | `TRUST_PROXY` | `loopback,uniquelocal` | 可信反向代理的地址或网段（逗号分隔，支持 `loopback`、`uniquelocal` 等名称）：只采信来自这些地址的 `X-Forwarded-*`。应用端口只在容器网络内可达，默认值即信任 Caddy。Fastify 5.12 起纯跳数不再信任任何代理，填 `true` 或数字时按默认网段处理；填 `false` 则不信任任何代理 |
 | `CF_WEB_ANALYTICS` | false | 放行 Cloudflare Web Analytics 自动注入的统计脚本（`static.cloudflareinsights.com`），用于观察各地区访问性能；统计数据回传本站 `/cdn-cgi/rum`。需域名经 Cloudflare 代理并在其控制台开启 Web Analytics。也可在 `deploy/deploy.env` 中设置，部署时同步 |
-| `CLOUDFLARE_ZONE_ID` / `CLOUDFLARE_API_TOKEN` | 空 | 主动清理 Cloudflare 边缘缓存的凭据（Purge by URL）：目标站点 Zone ID 与仅授予目标站点 `Zone → Cache Purge → Purge` 权限的 API Token（禁止 Global API Key；非空值不能包含换行或单引号）。两者与有效的 `PUBLIC_URL` 均就绪才调用 API；Token 仅从服务器环境变量读取，不入库、不回显、不出现在审计/日志，也不可在后台编辑；未配置时自动与手工刷新均明确提示“未配置”且不发起请求。可在 `deploy/deploy.env` 中设置并同步：未写保留服务器现有值，显式写成 `CLOUDFLARE_ZONE_ID=` / `CLOUDFLARE_API_TOKEN=` 清除，非空值以单引号按字面写入且不回显明文；后台「设置 → Cloudflare 缓存刷新」可随时关闭自动与手工刷新 |
+| `CLOUDFLARE_ZONE_ID` / `CLOUDFLARE_API_TOKEN` | 空 | 主动清理 Cloudflare 边缘缓存（Purge by URL）与公开内容页访问统计（Cloudflare GraphQL Analytics）共用的凭据：目标站点 Zone ID 与最小权限 API Token（禁止 Global API Key；非空值不能包含换行或单引号），缓存刷新需 `Zone → Cache Purge → Purge`，访问统计需只读 `Zone → Analytics → Read`。Token 仅从服务器环境变量读取，不入库、不回显、不出现在审计/日志，也不可在后台编辑；未配置时自动/手工刷新明确提示“未配置”，访问统计静默隐藏且不发起请求；`PUBLIC_URL` 有效时访问统计附加主机过滤，已配置但无效时视为未就绪不发查询。可在 `deploy/deploy.env` 中设置并同步：未写保留服务器现有值，显式写成 `CLOUDFLARE_ZONE_ID=` / `CLOUDFLARE_API_TOKEN=` 清除，非空值以单引号按字面写入且不回显明文；后台「设置 → Cloudflare 缓存刷新」可随时关闭自动与手工刷新，同一区块的「访问统计」开关（默认开启，`meta.cloudflare_views_enabled`）独立于缓存刷新开关 `cloudflare_purge_enabled`，互不影响 |
 | `PUBLIC_RATE_PER_MIN` / `SEARCH_RATE_PER_MIN` / `GLOBAL_RATE_PER_MIN` | 240 / 30 / 1200 | 公开页面、搜索与全站兜底每来源每分钟请求上限（全局限流覆盖后台、API、机器入口、健康检查与未匹配 404 路由） |
 | `AUDIT_RETENTION_DAYS` | 365 | 操作记录保留天数 |
 | `REQUEST_TIMEOUT_MS` | 120000 | 单个请求的超时时间 |
@@ -409,6 +419,7 @@ curl -sI https://aisota.win/admin/login | grep -iE '^(http/|cache-control):'
 
 ## 本文更新历史
 
+- 2026-12-25 · v1.83.0：新增报告与科技资讯公开内容页访问统计（Issue #316）部署说明：现有 Token 补充只读 `Zone → Analytics → Read`、Cloudflare GraphQL 查询口径与北京时间窗口、`meta.cloudflare_views_enabled` 独立开关（默认开启且与缓存刷新开关解耦）、统计接口 `no-store`/降级与部署后核验步骤；明确凭据仍只存服务器环境变量或部署 Secret。
 - 2026-12-22 · v1.78.0：新增 v31 数据库迁移（`reports.hot` 人工热点标记列，默认 0）的升级前备份与跨版本回滚说明；补充列表页 NEW/HOT 图片标识仅作用于列表页、不改变详情页缓存策略，热点标记不触发 Cloudflare 缓存刷新或订阅邮件。
 - 2026-12-22 · v1.77.0：新增 v30 数据库迁移（`topics.draft_discarded_at` 与保守历史回填）的跨版本回滚与存量回填推断边界说明。
 - 2026-12-21 · v1.74.1：相关 Python 测试以 `-B` 运行并增加不产生字节码缓存的回归校验，`.dockerignore` 排除 Python 字节码缓存，避免干净工作区校验误拦截构建。

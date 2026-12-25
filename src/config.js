@@ -83,7 +83,7 @@ export const config = {
     user: env.SMTP_USER || '',
     pass: env.SMTP_PASS || '',
   },
-  // Cloudflare 缓存主动清理（仅 Purge by URL）：仅从服务器环境变量读取，绝不入库或回显
+  // Cloudflare 缓存刷新与访问统计共用的只读凭据：仅从服务器环境变量读取，绝不入库或回显
   cloudflare: {
     zoneId: (env.CLOUDFLARE_ZONE_ID || '').trim(),
     apiToken: (env.CLOUDFLARE_API_TOKEN || '').trim(),

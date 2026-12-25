@@ -3,7 +3,7 @@ import { UserError } from '../services/store.js';
 import { safeEqual } from '../lib/auth.js';
 import { trustedSiteOrigin } from '../lib/site-url.js';
 import { BRIEFING_FILTER_LIMITS } from '../lib/briefing-filters.js';
-import { PRIVATE_NO_STORE, sendPublicCacheable } from '../lib/http-cache.js';
+import { NO_STORE, PRIVATE_NO_STORE, sendPublicCacheable } from '../lib/http-cache.js';
 import { rejectMultipart } from '../lib/request-guards.js';
 import * as view from '../views/briefings.js';
 import { messagePage } from '../views/public.js';
@@ -85,7 +85,10 @@ function filters(query = {}, admin = false) {
   }
   return f;
 }
-export function createBriefingRoutes({ briefings, config, ctx, sendHtml, cloudflareCache = null, actor, assetVer = () => '1', isAdmin = (req) => !!req.admin, topicsOpen = () => false, setFlash = () => {} }) {
+export function createBriefingRoutes({ briefings, config, ctx, sendHtml, cloudflareCache = null, cloudflareViews = null, actor, assetVer = () => '1', isAdmin = (req) => !!req.admin, topicsOpen = () => false, setFlash = () => {} }) {
+  const views = cloudflareViews && typeof cloudflareViews.isEnabled === 'function' && typeof cloudflareViews.getPageViews === 'function'
+    ? cloudflareViews
+    : null;
   const get = (id) => {
     const b = briefings.get(id);
     if (!b) throw new UserError('简报不存在', 404);
@@ -116,8 +119,29 @@ export function createBriefingRoutes({ briefings, config, ctx, sendHtml, cloudfl
       if (!b || b.status !== 'published' || !b.current_version) return notFound(req, reply);
       return sendPublicCacheable(reply, req, {
         contentType: 'text/html; charset=utf-8',
-        body: view.briefingPage({ briefing: b, topicsOpen: topicsOpen(), assetVer: assetVer(), isAdmin: isAdmin(req) }),
+        body: view.briefingPage({
+          briefing: b, topicsOpen: topicsOpen(), assetVer: assetVer(), isAdmin: isAdmin(req),
+          pageViewsEnabled: Boolean(views && views.isEnabled()),
+        }),
       });
+    });
+    app.get('/briefings/:slug/views', async (req, reply) => {
+      reply.header('Cache-Control', NO_STORE);
+      if (!views || !views.isEnabled()) return reply.code(404).send({ error: 'Not Found' });
+      const b = briefings.getBySlug(req.params.slug, { publicOnly: true });
+      if (!b || b.status !== 'published' || !b.current_version || b.current_version_id == null) {
+        return reply.code(404).send({ error: 'Not Found' });
+      }
+      try {
+        const canonicalPath = `/briefings/${encodeURIComponent(String(b.slug ?? ''))}`;
+        const result = await views.getPageViews(canonicalPath);
+        if (result && result.ok === true) {
+          return reply.code(200).send({ available: true, today: result.today, last30: result.last30 });
+        }
+      } catch {
+        req.log.warn({ code: 'CLOUDFLARE_VIEWS_ENDPOINT_FAILED', path: '/briefings/:slug/views' }, 'Cloudflare 访问统计接口异常');
+      }
+      return reply.code(200).send({ available: false });
     });
   }
   function registerAdmin(admin) {
