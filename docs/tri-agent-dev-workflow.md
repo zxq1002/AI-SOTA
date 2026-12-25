@@ -1,7 +1,7 @@
 # 三工具自动化研发工作流
 
-> 版本 v1.82.1 · 更新日期 2026-12-24 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
-> 文档修订日期：2026-12-24；上行为项目版本日期。
+> 版本 v1.82.3 · 更新日期 2026-12-25 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 文档修订日期：2026-12-25；上行为项目版本日期。
 
 面向个人维护场景，把 GitHub Issue 与 PR 串成「需求 → 方案 → 开发 → 验收 → 上线」五环节：每个阶段由 `{codex, antigravity, opencode}` 中的 **1 个工具产出**、**另外 2 个工具独立审核**同一 `head_sha`，双审通过后默认由维护者合并。符合条件的设计与白名单内的代码 PR 可按 Issue 授权自动合并。设计与取舍见 [三工具自动化研发工作流设计方案](tri-agent-dev-workflow-proposal.md)。
 
@@ -70,11 +70,11 @@ gh workflow run deploy.yml --ref main -f target_sha="$REVIEWED_SHA" -f issue_num
 
 | 分类 | 动作 |
 |---|---|
-| `manual` | 命中 `require_design_paths` 且不属于免部署清单，或免部署 Issue 带 `tri-agent:require-deploy`。仅留言提示人工部署，保持 Issue 打开。 |
-| `no-deploy` | 全部改动属于 `no_deploy_paths`，或仅变更受支持包清单的自身版本字段。首次扫描无其他打开的关联 PR、无尚未确认部署的已合并关联 Code PR 时，先记一次核验评论；评论后复查同一范围并最后重新读取 Issue 状态和覆盖标签。失败重投复用核验评论并重新核验。 |
+| `manual` | 命中 `require_design_paths` 且不属于免部署清单（`deploy/deploy.env.example` 未被显式列入 `require_design_paths` 且确认仅就地修改注释/空行时除外），或免部署 Issue 带 `tri-agent:require-deploy`。仅留言提示人工部署，保持 Issue 打开。 |
+| `no-deploy` | 全部改动属于 `no_deploy_paths`，或仅变更受支持包清单的自身版本字段，或 `deploy/deploy.env.example` 就地纯注释/空行变更。首次扫描无其他打开的关联 PR、无尚未确认部署的已合并关联 Code PR 时，先记一次核验评论；评论后复查同一范围并最后重新读取 Issue 状态和覆盖标签。失败重投复用核验评论并重新核验。 |
 | `deploy` | 包含其他运行时或未知路径，或者包清单内容无法核验。不触发自动部署，保留 Issue 并等待维护者手动触发 `deploy.yml`。 |
 
-改名需分别核对新旧路径，文件和 PR 都按 `manual` > `deploy` > `no-deploy` 取最高优先级。`no_deploy_paths` 仅接受精确文件和 `目录/**`，规则须落在明确的非运行时白名单内，其匹配优先于 `require_design_paths`。生产维护护栏 `scripts/ci/check-deploy-maintenance.mjs` 优先归为人工部署。生产使用的 `scripts/check-claude-hook.py` 和 `scripts/check-public-url.mjs` 仍需部署。版本特判以 PR 文件差异使用的两侧共同祖先与 PR head 比较，只有 `package.json` 或 `package-lock.json` 的项目自身版本字段变化才可免部署。依赖、启动脚本变化或无法确认共同祖先时需要部署。分类配置异常或文件清单不完整时停止接力。关联检查接受纳管标记、流水线分支以及正文 `Relates to #N` 或 `Relates to: #N`。打开 PR 限同仓分支，已合并 PR 按目标仓库和主干核对，包含来自 fork 的改动。
+改名需分别核对新旧路径，文件和 PR 都按 `manual` > `deploy` > `no-deploy` 取最高优先级。`no_deploy_paths` 仅接受精确文件和 `目录/**`，规则须落在明确的非运行时白名单内，其匹配优先于 `require_design_paths`。生产维护护栏 `scripts/ci/check-deploy-maintenance.mjs` 优先归为人工部署。生产使用的 `scripts/check-claude-hook.py` 和 `scripts/check-public-url.mjs` 仍需部署。版本特判以 PR 文件差异使用的两侧共同祖先与 PR head 比较，只有 `package.json` 或 `package-lock.json` 的项目自身版本字段变化才可免部署。依赖、启动脚本变化或无法确认共同祖先时需要部署。`deploy/deploy.env.example` 特判同样以共同祖先与 PR head 全文比较：仅当未被显式列入 `require_design_paths`、状态显式为 `modified`（无改名/增删/缺失状态）、两侧树条目均确认为 `100644` 普通文件、经原始字节严格 UTF-8 解码（`ignoreBOM: true`）且去除空行与 ASCII 空白前导的 `#` 注释行后有效行序列逐行一致时，才不升级为 `manual`（与免部署改动同 PR 判 `no-deploy`，与业务改动同 PR 判 `deploy`）；任一侧含起始 BOM、NUL、`\u2028`/`\u2029`、单独 `\r`、非法 UTF-8、权限位变化、有效行变化、树截断/读取失败或无法确认共同祖先时一律回退 `manual`。分类配置异常或文件清单不完整时停止接力。关联检查接受纳管标记、流水线分支以及正文 `Relates to #N` 或 `Relates to: #N`。打开 PR 限同仓分支，已合并 PR 按目标仓库和主干核对，包含来自 fork 的改动。
 
 设计与白名单内的代码自动合并及免部署关单已启用，两类自动合并仍须按 Issue 授权。生产发布继续通过手动触发 `deploy.yml` 完成。仅版本号变化还可归为免部署，因此生产 `/api/v1/ping` 显示上次部署的版本，直到下一次部署。
 
@@ -88,7 +88,7 @@ gh workflow run deploy.yml --ref main -f target_sha="$REVIEWED_SHA" -f issue_num
 
 启用 `code_auto_merge` 后，`allowed_approvers` 中的维护者可在 Issue 下用 `/tri-agent auto-merge-code` 授权，以 `/tri-agent hold-code` 暂停。显式接力复用设计合并的同 SHA 核验及有界等待。正常人工合并仍可用。新建代码授权留言会触发同样的检查。暂停留言无需另行派发，队列中的检查会在提交 squash 请求前回读最新授权。原授权被暂停或替换时，原留言派发的检查不再有效。GitHub 已受理的合并请求不能靠暂停留言撤回。
 
-自动合并先核对完整文件清单和改名前后两个路径。`require_design_paths` 与 `manual_paths` 均为硬红线，优先于 `allowed_paths`。包清单是唯一的内容特判，只允许正式三位版本递增，且 PR HEAD 必须包含实时 `main` 并高于该提交记录的版本。合并前再次读取 `main` 引用，发生变化或读取失败时跳过，重新核验后再合并。锁文件自身版本须与根包条目一致。依赖、脚本等其他字段变化、符号链接和原生 GitHub 自动关单关联均留给人工。代码自动合并开关开启后，代码 CI 在通过与失败时都请求复核，以便提示纳管 PR 的已知冲突，包括未授权自动合并的 PR。自动合并仍要求显式授权和双绿。冲突由维护者处理，新 SHA 重新走 CI 和双审，冲突不消耗自动修订次数。白名单包括文档、测试、内容、静态资源、明确列出的模块及 `src/routes/`、`src/services/`、`src/views/`、`public/js/`。另精确允许 `src/app.js`、`src/lib/http-cache.js`。双审须核对前者的全局认证、会话、CSRF、CSP 和限流，以及后者的公开与私有缓存隔离。四个目录内仅 `src/services/oauth-core.js` 保留精确人工例外，改名前后任一侧命中均不自动合并。OAuth 业务封装、资源授权路由、MCP 鉴权与后台令牌管理也在开放范围内。双审须核对这些入口的权限、授权范围与令牌校验，发布前维护者按实际差异复核并填写 `target_sha`。混入其他红线或未知路径也不自动合并。双审仍须阻塞实质缺陷和必要测试缺失。
+自动合并先核对完整文件清单和改名前后两个路径。`require_design_paths` 与 `manual_paths` 均为硬红线，优先于 `allowed_paths`。包清单与 `deploy/deploy.env.example` 为两类受控内容特判，均须使 PR HEAD 包含实时 `main` 并对比其内容：包清单只允许正式三位版本递增且高于 `main` 记录的版本（锁文件自身版本须与根包条目一致，依赖、脚本等其他字段变化留给人工）；`deploy/deploy.env.example` 仅在未被显式列入 `require_design_paths` 或 `manual_paths`、状态显式为 `modified`（无改名/增删）、实时 `main` 与 PR HEAD 两侧树条目均为 `100644` 普通文件、经原始字节严格 UTF-8 解码（`ignoreBOM: true`，拒绝起始 BOM）且全文仅注释行/空行变化时放行（与轻量通道发布和部署分流口径一致）。合并前再次读取 `main` 引用，发生变化或读取失败时跳过，重新核验后再合并。符号链接和原生 GitHub 自动关单关联均留给人工。代码自动合并开关开启后，代码 CI 在通过与失败时都请求复核，以便提示纳管 PR 的已知冲突，包括未授权自动合并的 PR。自动合并仍要求显式授权和双绿。冲突由维护者处理，新 SHA 重新走 CI 和双审，冲突不消耗自动修订次数。白名单包括文档、测试、内容、静态资源、明确列出的模块及 `src/routes/`、`src/services/`、`src/views/`、`public/js/`。另精确允许 `src/app.js`、`src/lib/http-cache.js`。双审须核对前者的全局认证、会话、CSRF、CSP 和限流，以及后者的公开与私有缓存隔离。四个目录内仅 `src/services/oauth-core.js` 保留精确人工例外，改名前后任一侧命中均不自动合并。OAuth 业务封装、资源授权路由、MCP 鉴权与后台令牌管理也在开放范围内。双审须核对这些入口的权限、授权范围与令牌校验，发布前维护者按实际差异复核并填写 `target_sha`。混入其他红线或未知路径也不自动合并。双审仍须阻塞实质缺陷和必要测试缺失。
 
 已授权的代码 PR 仅在当前提交的 CI 和合并门禁通过、当轮两份有效批准核实后，才汇总路径、改名、文件类型、包清单及自动关单关联限制，一次写入 PR 评论并附运行链接。同一提交重跑不重复留言，超长清单见运行日志。合并冲突沿用已有提示。等待双审和 CI 不单独留言，评论不能代替合并授权。
 
@@ -350,7 +350,7 @@ CI 按信任边界拆分为 `detect`（只读判定）→ `test`（无 Token/无
 - Codex 使用 `--sandbox read-only`（Reviewer）/ `workspace-write`（Builder）；Antigravity --print 回退路径 Builder 使用 `--sandbox --mode accept-edits` 且**不**启用 `--dangerously-skip-permissions`，Reviewer 使用 `--sandbox --mode plan`，并通过 `--settings` 仅授予 `git diff/status/log/show/rev-parse` 与 `rg` 只读命令，避免无头模式因命令权限无法交互确认而缺失回执；OpenCode Builder 使用 `build` + `--auto` 且彻底关闭 `shell`（仅保留内置文件工具并禁止 `external_directory`），Reviewer 使用 `plan` Agent 且不加 `--auto`；两者均通过 `OPENCODE_CONFIG_CONTENT` 禁止外部目录/联网，Reviewer 额外禁止编辑并只允许只读 git/rg shell；未接入本地自测入口时 Builder 不执行仓库测试/自检，相关命令统一交给隔离 CI；
 - Reviewer 运行后断言工作区 `git status --porcelain` 为空，否则拒绝其回执；
 - Builder 补丁禁止修改控制面与敏感路径：`.github/workflows/`、`.github/tri-agent.json`、`.github/prompts/`、`scripts/ci/`、`.tri-agent/`、`.tri-agent-artifacts/`、`deploy/deploy.env`、`deploy/site.local.json`、`.env*`、数据库与备份目录；拒绝符号链接；
-- Builder 可以提交带占位值的普通文件 `deploy/deploy.env.example`。实际配置 `deploy/deploy.env` 及其他同前缀路径继续受保护，模板仍须通过敏感信息扫描。
+- Builder 可以提交带占位值的普通文件 `deploy/deploy.env.example`。实际配置 `deploy/deploy.env` 及其他同前缀路径继续受保护，模板仍须通过敏感信息扫描；`deploy/` 维持 `require_design_paths` 目录级 Fail-Closed，仅对未被显式点名、显式 `modified`、前后两侧均为普通文件（`100644`）、经原始字节严格 UTF-8 解码（`ignoreBOM: true`，拒绝起始 BOM）且仅纯注释/空行修改的 `deploy/deploy.env.example` 在轻量通道发布、代码自动合并与部署分流三处保持一致豁免。
 - OpenCode 只允许 `opencode-go/` 前缀的 Go 订阅模型，防止按量回退；
 - `ci.yml` 按信任边界拆分 Job：`npm ci`/`npm test` 不暴露 GitHub Token；跨仓私钥只出现在不执行 PR 代码的 `cross-repo-checkout` Job；写 `ci` 状态的 `report-status` Job 不检出或执行 PR 代码；
 - Runner 用户不应持有生产 SSH 私钥或带写权限的长期 PAT。

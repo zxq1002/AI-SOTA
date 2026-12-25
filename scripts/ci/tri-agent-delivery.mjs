@@ -2,7 +2,15 @@
 import { isDeepStrictEqual } from 'node:util';
 
 import { isValidRequireDesignPaths } from './tri-agent-control.mjs';
-import { classifyManagement, parsePipelineBranch, REQUIRE_DEPLOY_LABEL, stripManagedMarker } from './tri-agent-lib.mjs';
+import {
+  classifyManagement,
+  ENV_COMMENT_ONLY_PATH,
+  findNonNormalFiles,
+  isEnvCommentOnlyText,
+  parsePipelineBranch,
+  REQUIRE_DEPLOY_LABEL,
+  stripManagedMarker,
+} from './tri-agent-lib.mjs';
 
 const SHA = /^[0-9a-f]{40}$/;
 const VERSION_FILES = ['package.json', 'package-lock.json'];
@@ -98,6 +106,28 @@ export async function isVersionOnlyChange(api, path, baseSha, headSha, { increas
   }
 }
 
+export async function isEnvCommentOnlyChange(api, path, baseSha, headSha) {
+  if (path !== ENV_COMMENT_ONLY_PATH || !SHA.test(baseSha || '') || !SHA.test(headSha || '') || baseSha === headSha) {
+    return false;
+  }
+  try {
+    const [baseNonNormal, headNonNormal] = await Promise.all([
+      findNonNormalFiles(api, [path], baseSha),
+      findNonNormalFiles(api, [path], headSha),
+    ]);
+    if (baseNonNormal.length || headNonNormal.length) return false;
+    const encoded = path.split('/').map(encodeURIComponent).join('/');
+    const read = (sha) => api.request('GET', `/repos/${api.repo}/contents/${encoded}?ref=${sha}`, {
+      accept: 'application/vnd.github.raw+json',
+      rawText: true,
+    });
+    const [base, head] = await Promise.all([read(baseSha), read(headSha)]);
+    return isEnvCommentOnlyText(base, head);
+  } catch {
+    return false;
+  }
+}
+
 async function resolveMergeBase(api, baseSha, headSha) {
   if (typeof baseSha !== 'string' || typeof headSha !== 'string'
       || !SHA.test(baseSha) || !SHA.test(headSha) || baseSha === headSha) return null;
@@ -133,13 +163,20 @@ export async function codeAutoMergeScope(api, pr, files, config, mainSha) {
   if (!completePullFiles(pr, files, { reportMissingRename: true })) throw new Error('无法取得完整代码 PR 文件清单');
   const mode = new Set(['added', 'modified', 'removed', 'renamed']);
   const versions = [];
+  const envCommentFiles = [];
   const blockers = [];
   // 文件名来自 PR，不能让换行或反引号改变评论与 Actions 日志的结构。
   const block = (reason, path) => blockers.push(`${reason} · \`${path.replace(/[\x00-\x1f\x7f`\u2028\u2029]/g, encodeURIComponent)}\``);
   for (const { filename, previous_filename: previous, status } of files) {
     if (!mode.has(status) || (Boolean(previous) !== (status === 'renamed'))) block('改动类型或改名信息异常', filename);
     for (const path of [filename, previous].filter(Boolean)) {
-      if (DEPLOY_GUARD_MANUAL_PATHS.has(path) || [...required, ...deny].some((rule) => matchesLiteral(path, rule))) {
+      if (path === ENV_COMMENT_ONLY_PATH
+          && !DEPLOY_GUARD_MANUAL_PATHS.has(path)
+          && !deny.includes(path)
+          && !required.includes(path)) {
+        if (status !== 'modified' || previous) block('部署配置模板仅允许就地修改注释', path);
+        else envCommentFiles.push(path);
+      } else if (DEPLOY_GUARD_MANUAL_PATHS.has(path) || [...required, ...deny].some((rule) => matchesLiteral(path, rule))) {
         block('代码 PR 命中人工合并红线', path);
       } else if (VERSION_FILES.includes(path)) {
         if (status !== 'modified' || previous) block('包清单只允许就地递增版本', path);
@@ -149,13 +186,19 @@ export async function codeAutoMergeScope(api, pr, files, config, mainSha) {
       }
     }
   }
-  if (versions.length) {
-    // PR 的 base.sha 可能是旧快照。版本调整须包含实际 main，再按其内容检查纯版本递增。
+  if (versions.length || envCommentFiles.length) {
+    // PR 的 base.sha 可能是旧快照。版本与部署模板特判须包含实际 main，再按其内容检查。
     const current = SHA.test(mainSha || '') && await resolveMergeBase(api, mainSha, pr.head?.sha) === mainSha;
     for (const path of versions) {
       if (!current) block('包含版本变更的 PR 未包含当前 main，请更新分支后重新核验', path);
       else if (!await isVersionOnlyChange(api, path, mainSha, pr.head.sha, { increase: true })) {
         block('包清单存在版本回退、非版本改动或证据缺失', path);
+      }
+    }
+    for (const path of envCommentFiles) {
+      if (!current) block('包含部署配置模板变更的 PR 未包含当前 main，请更新分支后重新核验', path);
+      else if (!await isEnvCommentOnlyChange(api, path, mainSha, pr.head.sha)) {
+        block('部署配置模板存在非注释改动、文件模式异常或证据缺失', path);
       }
     }
   }
@@ -170,22 +213,38 @@ export async function classifyPull(api, pr, files, rules) {
   if (!completePullFiles(pr, files)) throw new Error('无法取得完整 PR 文件清单，自动部署已停止');
   let classification = 'no-deploy';
   const versionFiles = [];
+  const envCommentFiles = [];
   for (const file of files) {
     const next = classifyFile(file, rules);
     if (next === 'deploy' && !file.previous_filename && (file.status === undefined || file.status === 'modified')
         && rules.versionOnly.includes(file.filename)) {
       versionFiles.push(file.filename);
+    } else if (next === 'manual' && !file.previous_filename && file.status === 'modified'
+        && file.filename === ENV_COMMENT_ONLY_PATH
+        && !DEPLOY_GUARD_MANUAL_PATHS.has(file.filename)
+        && !rules.manual.includes(file.filename)) {
+      envCommentFiles.push(file.filename);
     } else {
       classification = higherPriority(classification, next);
     }
   }
-  if (classification !== 'no-deploy') return classification;
-  if (!versionFiles.length) return classification;
+  if (classification === 'manual') return classification;
+  const needEnvCheck = envCommentFiles.length > 0;
+  const needVersionCheck = classification === 'no-deploy' && versionFiles.length > 0;
+  if (!needEnvCheck && !needVersionCheck) return classification;
   // PR 文件清单是三点差异。主干分叉后不能用主干当前文件代替共同祖先的文件。
   const mergeBase = await resolveMergeBase(api, pr.base?.sha, pr.head?.sha);
-  if (!mergeBase) return 'deploy';
-  for (const path of versionFiles) {
-    if (!await isVersionOnlyChange(api, path, mergeBase, pr.head.sha)) return 'deploy';
+  if (needEnvCheck) {
+    if (!mergeBase) return 'manual';
+    for (const path of envCommentFiles) {
+      if (!await isEnvCommentOnlyChange(api, path, mergeBase, pr.head.sha)) return 'manual';
+    }
+  }
+  if (needVersionCheck) {
+    if (!mergeBase) return 'deploy';
+    for (const path of versionFiles) {
+      if (!await isVersionOnlyChange(api, path, mergeBase, pr.head.sha)) return 'deploy';
+    }
   }
   return classification;
 }

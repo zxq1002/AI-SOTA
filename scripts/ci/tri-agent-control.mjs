@@ -20,6 +20,7 @@ import {
   ARCHIVE_STATE_SCHEMA,
   CI_CONTEXT,
   DEFAULT_PATCH_CONFIRM_GRACE_MS,
+  ENV_COMMENT_ONLY_PATH,
   GATE_CONTEXT,
   GitHubApi,
   PHASES,
@@ -33,12 +34,14 @@ import {
   classifyReviewerFailure,
   compareReviewEpochs,
   computeReviewPauseState,
+  decodeStrictUtf8Bytes,
   extractJsonObject,
   findLatestArchiveState,
   findValidDesignConvergeComment,
   formatReviewEpoch,
   hasDesignConvergeCandidate,
   isActionsBot,
+  isEnvCommentOnlyText,
   isExpectedAcceptedStatus,
   isStatusVisibleBefore,
   isExpectedPendingStatus,
@@ -531,6 +534,30 @@ export function isValidRequireDesignPaths(rules, { getPathType } = {}) {
   return true;
 }
 
+function readGitUtf8Blob(cwd, spec) {
+  try {
+    const buf = execFileSync('git', ['show', spec], {
+      cwd,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      maxBuffer: 64 * 1024 * 1024,
+    });
+    return decodeStrictUtf8Bytes(buf);
+  } catch {
+    return null;
+  }
+}
+
+function isLiteEnvCommentOnlyExempt(cwd, mergeBase, rules, cumulativeChanges, stagedChanges) {
+  if (rules.includes(ENV_COMMENT_ONLY_PATH)) return false;
+  const records = [...cumulativeChanges, ...(stagedChanges || [])].filter((item) => item?.path === ENV_COMMENT_ONLY_PATH);
+  if (!records.length || records.some((item) => item.status !== 'M' || item.oldMode !== '100644' || item.newMode !== '100644')) {
+    return false;
+  }
+  const before = readGitUtf8Blob(cwd, `${mergeBase}:${ENV_COMMENT_ONLY_PATH}`);
+  const after = readGitUtf8Blob(cwd, `:${ENV_COMMENT_ONLY_PATH}`);
+  return isEnvCommentOnlyText(before, after);
+}
+
 export function checkLitePaths(cwd, baseBranch, stagedChanges) {
   const baseRef = `origin/${baseBranch}`;
   // 发布已获取远端 main，规则不能从候选分支或补丁读取。
@@ -545,9 +572,15 @@ export function checkLitePaths(cwd, baseBranch, stagedChanges) {
     throw new Error('main 的 tri-agent.json 缺少有效或统一的 require_design_paths，已停止轻量通道发布');
   }
   const mergeBase = runGit(['merge-base', baseRef, 'HEAD'], { cwd });
-  const paths = new Set([...readIndexChanges(cwd, mergeBase), ...stagedChanges].map(({ path }) => path));
-  const blocked = [...paths].filter((path) => rules.some((rule) =>
-    path === rule || (rule.endsWith('/') && (path === rule.slice(0, -1) || path.startsWith(rule)))));
+  const cumulativeChanges = readIndexChanges(cwd, mergeBase);
+  const paths = new Set([...cumulativeChanges, ...stagedChanges].map(({ path }) => path));
+  const blocked = [...paths].filter((path) => {
+    const hit = rules.some((rule) =>
+      path === rule || (rule.endsWith('/') && (path === rule.slice(0, -1) || path.startsWith(rule))));
+    if (!hit) return false;
+    return !(path === ENV_COMMENT_ONLY_PATH
+      && isLiteEnvCommentOnlyExempt(cwd, mergeBase, rules, cumulativeChanges, stagedChanges));
+  });
   if (blocked.length) {
     throw new Error(`轻量通道命中高风险路径，已拒绝发布：${blocked.join('、')}。请先走标准 Design PR 流程；自动化禁止修改的控制面或敏感路径须由维护者处理。`);
   }

@@ -23,8 +23,55 @@ import { inflateRawSync } from 'node:zlib';
 export const AGENTS = ['codex', 'antigravity', 'opencode'];
 export const PHASES = ['design', 'code'];
 export const REQUIRE_DEPLOY_LABEL = 'tri-agent:require-deploy';
+export const ENV_COMMENT_ONLY_PATH = 'deploy/deploy.env.example';
 export const MANUAL_VERIFICATION_HEADING = '维护者预核验';
 const MANUAL_VERIFICATION_HEADING_RE = new RegExp(`^${MANUAL_VERIFICATION_HEADING}(?:$|[（(:：\\s])`);
+
+/**
+ * 按原始字节严格解码 UTF-8 并保留 BOM（ignoreBOM: true），拒绝 NUL 字节及非法序列。
+ */
+export function decodeStrictUtf8Bytes(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.includes(0)) return null;
+  try {
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 判断 deploy/deploy.env.example 前后全文是否仅发生注释行（# 开头）或空行变化。
+ * 任一侧非字符串、含起始 BOM/NUL/行分隔控制字符/单独 CR，或去除空行与 ASCII 空白前导的 # 注释行后
+ * 非注释有效行序列不完全一致时均返回 false（Fail-Closed）。
+ */
+export function isEnvCommentOnlyText(before, after) {
+  if (typeof before !== 'string' || typeof after !== 'string') return false;
+  const activeLines = (text) => {
+    if (/[\0\u2028\u2029]/.test(text) || text.startsWith('\uFEFF')) return null;
+    const lf = text.replace(/\r\n/g, '\n');
+    if (lf.includes('\r')) return null;
+    return lf.split('\n').filter((line) => !/^[ \t]*(?:#|$)/.test(line));
+  };
+  const left = activeLines(before);
+  const right = activeLines(after);
+  if (!left || !right || left.length !== right.length) return false;
+  return left.every((line, index) => line === right[index]);
+}
+
+/**
+ * 核实给定提交的树中哪些路径不是普通文件（type === 'blob' && mode === '100644'）。
+ * 仅依赖 api.repo 与 api.request，兼容 verify-deploy-issues.mjs 等轻量适配器。
+ */
+export async function findNonNormalFiles(api, paths, commitSha) {
+  if (!Array.isArray(paths) || !paths.length) return [];
+  if (!/^[0-9a-f]{40}$/.test(commitSha || '')) return paths;
+  const commit = await api.request('GET', `/repos/${api.repo}/git/commits/${commitSha}`);
+  if (!/^[0-9a-f]{40}$/.test(commit?.tree?.sha || '')) return paths;
+  const tree = await api.request('GET', `/repos/${api.repo}/git/trees/${commit.tree.sha}?recursive=1`);
+  if (tree?.truncated !== false || !Array.isArray(tree.tree)) return paths;
+  const normal = new Set(tree.tree.filter((entry) => entry.type === 'blob' && entry.mode === '100644').map((entry) => entry.path));
+  return paths.filter((path) => !normal.has(path));
+}
 
 function leadingIndentWidth(line) {
   let width = 0;
@@ -1319,7 +1366,7 @@ export class GitHubApi {
     };
   }
 
-  async request(method, path, { body, accept } = {}) {
+  async request(method, path, { body, accept, rawText = false } = {}) {
     const res = await this.fetchImpl(`${this.apiBase}${path}`, {
       method,
       headers: this.authHeaders({
@@ -1329,6 +1376,25 @@ export class GitHubApi {
       body: body === undefined ? undefined : JSON.stringify(body),
       redirect: 'follow',
     });
+    if (rawText) {
+      if (typeof res.arrayBuffer !== 'function') {
+        if (!res.ok) throw new GitHubApiError(res.status, `${method} ${path} 返回 HTTP ${res.status}`, null);
+        return null;
+      }
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      if (!res.ok) {
+        let data = null;
+        try {
+          const text = new TextDecoder('utf-8').decode(bytes);
+          data = text ? JSON.parse(text) : null;
+        } catch {
+          data = null;
+        }
+        const message = data?.message || `${method} ${path} 返回 HTTP ${res.status}`;
+        throw new GitHubApiError(res.status, message, data);
+      }
+      return decodeStrictUtf8Bytes(bytes);
+    }
     const text = await res.text();
     let data = null;
     try {
@@ -1427,12 +1493,7 @@ export class GitHubApi {
   }
 
   async nonNormalFiles(paths, commitSha) {
-    const commit = await this.request('GET', `/repos/${this.repo}/git/commits/${commitSha}`);
-    if (!/^[0-9a-f]{40}$/.test(commit?.tree?.sha || '')) return paths;
-    const tree = await this.request('GET', `/repos/${this.repo}/git/trees/${commit.tree.sha}?recursive=1`);
-    if (tree?.truncated !== false || !Array.isArray(tree.tree)) return paths;
-    const normal = new Set(tree.tree.filter((entry) => entry.type === 'blob' && entry.mode === '100644').map((entry) => entry.path));
-    return paths.filter((path) => !normal.has(path));
+    return findNonNormalFiles(this, paths, commitSha);
   }
 
   async hasClosingIssueLinks(number) {
