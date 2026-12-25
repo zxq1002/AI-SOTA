@@ -52,6 +52,7 @@ import { readNotifySettings } from './lib/admin-notify.js';
 import { createBriefingPendingNotifier } from './lib/briefing-notify.js';
 import { createReportMcpPendingNotifier } from './lib/report-mcp-notify.js';
 import { createCloudflareCache } from './services/cloudflare-cache.js';
+import { createCloudflareViews } from './services/cloudflare-views.js';
 import { rejectMultipart } from './lib/request-guards.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -201,7 +202,7 @@ export function markdownGap(content) {
 // mailer：测试时注入假的发信器；未传入时按 SMTP 配置创建（未配置则为 null，议题申请关闭）
 // assetVersion：测试时可注入固定值或取值函数；未传入时按静态资源内容计算（开发环境每次请求重算）
 // briefingClock：测试时可注入简报服务的固定时钟；未传入时使用系统时钟
-export function buildApp({ config: rawConfig, db, logger = false, mailer: mailerOverride, pusher: pusherOverride, assetVersion: assetVersionOverride, cloudflareFetch, cloudflarePurgeTimeoutMs, briefingClock }) {
+export function buildApp({ config: rawConfig, db, logger = false, mailer: mailerOverride, pusher: pusherOverride, assetVersion: assetVersionOverride, cloudflareFetch, cloudflarePurgeTimeoutMs, cloudflareAnalyticsFetch, cloudflareViewsOptions, briefingClock }) {
   const config = { ...SECURITY_DEFAULTS };
   for (const [k, v] of Object.entries(rawConfig)) if (v !== undefined && !(typeof v === 'number' && Number.isNaN(v))) config[k] = v;
   let cloudflareCache = null;
@@ -299,7 +300,17 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   cloudflareCache = createCloudflareCache({
     db, config, store, log: app.log, fetchImpl: cloudflareFetch, timeoutMs: cloudflarePurgeTimeoutMs,
   });
+  const viewOptions = cloudflareViewsOptions && typeof cloudflareViewsOptions === 'object' ? { ...cloudflareViewsOptions } : {};
+  const analyticsFetch = Object.hasOwn(viewOptions, 'fetchImpl')
+    ? viewOptions.fetchImpl
+    : (cloudflareAnalyticsFetch !== undefined ? cloudflareAnalyticsFetch : cloudflareFetch);
+  const cloudflareViews = createCloudflareViews({
+    ...viewOptions,
+    db, config, store, log: app.log,
+    fetchImpl: analyticsFetch,
+  });
   app.decorate('cloudflareCache', cloudflareCache);
+  app.decorate('cloudflareViews', cloudflareViews);
   app.decorate('store', store);
   app.decorate('topics', topics);
   app.decorate('subscriptions', subscriptions);
@@ -446,6 +457,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
       topicCount: topics.pendingCount(),
       briefingCount: briefings.pendingCount(),
       cloudflare: cloudflareCache.adminState(),
+      cloudflareViews: cloudflareViews.adminState(),
     };
   }
 
@@ -509,7 +521,9 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
       ? CSP.split('; ').filter((directive) => !directive.startsWith('form-action ')).join('; ') : CSP);
     // 后台与接口响应一律不缓存（含令牌、审核原文等敏感内容）
     const privateArea = req.url.startsWith('/admin') || req.url.startsWith('/api/') || req.url.startsWith('/internal/') || isBriefingProtocolPath(req.url);
-    if (privateArea) reply.header('Cache-Control', 'no-store');
+    // 访问统计接口包括限流提前拒绝等所有响应分支都强制 no-store（路由处理函数可能尚未执行）
+    const viewsEndpoint = req.routeOptions?.url === '/r/:slug/views' || req.routeOptions?.url === '/briefings/:slug/views';
+    if (privateArea || viewsEndpoint) reply.header('Cache-Control', 'no-store');
     // 页面（HTML 与按 Accept 协商的 Markdown）默认每次重新验证；需要更严格的路由自行设置 private, no-store
     else if ((type.startsWith('text/html') || type.startsWith('text/markdown')) && !reply.getHeader('Cache-Control')) reply.header('Cache-Control', 'no-cache');
     // 按 Accept 协商的页面：缓存须区分 HTML 与 Markdown 两种表示（保留已写入的 Cookie）
@@ -672,7 +686,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   // 报告版本或可见范围变化后调用：可见的新版本按规则为订阅者入队（失败由定时补查兜底）
   const reportChanged = (id) => subRoutes.onReportChanged(id);
 
-  const briefingRoutes = createBriefingRoutes({ briefings, config, ctx, sendHtml, cloudflareCache,
+  const briefingRoutes = createBriefingRoutes({ briefings, config, ctx, sendHtml, cloudflareCache, cloudflareViews,
     actor: (req) => req.admin.user, assetVer: () => assetVer, isAdmin: (req) => !!req.admin, topicsOpen: () => topicRoutes.submitOpen, setFlash });
   briefingRoutes.registerPublic(app);
   registerBriefingIngest(app, { briefings, oauth: briefingOAuth, config, log: app.log,
@@ -760,8 +774,29 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
         report: r.report, version, versions: store.publicVersions(r.report.id), isAdmin: !!req.admin,
         isHistory: false, canDownload: true, assetVer, ...groupContext(r.report, !!req.admin),
         hiddenSections: req.admin ? hiddenOf(version) : [], subscribe: subRoutes.boxState(req, r.report, false),
+        pageViewsEnabled: cloudflareViews.isEnabled(),
       }),
     });
+  });
+
+  // 公开内容页访问次数只读接口：不在 /api/ 前缀下，不走 ADMIN_ALLOWED_IPS 白名单，仅放行公开当前版本对象。
+  app.get('/r/:slug/views', async (req, reply) => {
+    reply.header('Cache-Control', NO_STORE);
+    if (!cloudflareViews.isEnabled()) return reply.code(404).send({ error: 'Not Found' });
+    const report = store.getReportBySlug(req.params.slug);
+    if (!report || report.current_version_id == null || report.status !== 'published' || report.visibility !== 'public') {
+      return reply.code(404).send({ error: 'Not Found' });
+    }
+    try {
+      const canonicalPath = `/r/${encodeURIComponent(String(report.slug ?? ''))}`;
+      const result = await cloudflareViews.getPageViews(canonicalPath);
+      if (result && result.ok === true) {
+        return reply.code(200).send({ available: true, today: result.today, last30: result.last30 });
+      }
+    } catch {
+      req.log.warn({ code: 'CLOUDFLARE_VIEWS_ENDPOINT_FAILED', path: '/r/:slug/views' }, 'Cloudflare 访问统计接口异常');
+    }
+    return reply.code(200).send({ available: false });
   });
 
   app.get('/r/:slug/v/:seq', async (req, reply) => {
@@ -1528,6 +1563,14 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
       const requested = typeof b.enabled === 'boolean' ? b.enabled : ['1', 'true', 'on'].includes(String(b.enabled ?? '').toLowerCase());
       const enabled = cloudflareCache.setEnabled(requested, actor(req));
       setFlash(reply, 'ok', enabled ? 'Cloudflare 缓存刷新已开启' : 'Cloudflare 缓存刷新已关闭');
+      return redirectBack(reply, '/admin/settings#cloudflare');
+    });
+
+    admin.post('/admin/settings/cloudflare/views', { bodyLimit: 16384, preHandler: rejectMultipart }, async (req, reply) => {
+      const b = req.body || {};
+      const requested = typeof b.enabled === 'boolean' ? b.enabled : ['1', 'true', 'on'].includes(String(b.enabled ?? '').toLowerCase());
+      const enabled = cloudflareViews.setEnabled(requested, actor(req));
+      setFlash(reply, 'ok', enabled ? 'Cloudflare 访问统计已开启' : 'Cloudflare 访问统计已关闭');
       return redirectBack(reply, '/admin/settings#cloudflare');
     });
 

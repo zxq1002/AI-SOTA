@@ -1,6 +1,7 @@
 // 科技资讯使用独立简报版本；普通读者只接收已发布脱敏数据。
 import { html, raw, esc, dateTime } from '../lib/html.js';
 import { layout } from './layout.js';
+import { pageViewsBlock } from './public.js';
 import { adminLayout, csrfField, confirmBtn } from './admin.js';
 import { mcpTopTabs, serviceTabs } from './mcp.js';
 import { extractItems, readItems, itemHref, itemSourceMatch, TOPIC_ITEM_ID_MAX, briefingFormat, itemCheckSummary, ITEM_FORMAT_CHOICES, LEGACY_FORMATS } from '../lib/briefing-items.js';
@@ -123,11 +124,12 @@ export function withTopicLinks(bodyHtml, items, slug, { format = '', interpretat
   }
   return out;
 }
-export function briefingPage({ briefing, topicsOpen = false, ...rest }) {
+export function briefingPage({ briefing, topicsOpen = false, pageViewsEnabled = false, ...rest }) {
   const v = current(briefing);
   const read = topicsOpen ? readItems(v, briefingFormat(briefing)) : null;
   const items = read?.items || null;
-  const body = html`<article class="wrap briefing-public briefing-article"><a class="briefing-back" href="/briefings">← 科技资讯</a><header class="briefing-heading"><div class="briefing-meta"><time datetime="${briefing.brief_date}">${briefing.brief_date}</time><span>${channelName(briefing)}</span><span>${feedName(briefing)}</span></div><h1>${titleOf(briefing)}</h1><div class="briefing-meta"><span>AI 生成</span>${methodBadge(briefing)}<span>版本 ${v.seq || 1}</span></div><p class="briefing-disclosure">内容由 AI 生成，敏感检查不代表新闻事实核验，请结合来源核实内容。</p><div class="briefing-timeline">${timestamp('生成时间（提交者提供）', v.generated_at)}${timestamp('当前版本接收时间', v.received_at)}${timestamp('最近上架时间', briefing.published_at)}</div>${v.summary ? html`<p class="briefing-lead">${v.summary}</p>` : ''}<div class="briefing-tags">${listValues(v.tags).map((t) => html`<a href="${briefingUrl('/briefings', { tag: t })}">${t}</a>`)}</div></header><div class="prose briefing-prose">${raw(items ? withTopicLinks(v.html, items, briefing.slug, { format: read.format, interpretation: true }) : (v.html || ''))}</div>${listValues(v.sources).length ? html`<section class="briefing-sources"><h2>新闻来源</h2><ul>${v.sources.map((s) => html`<li>${sourceLink(s)}</li>`)}</ul></section>` : ''}</article>`;
+  const showPageViews = Boolean(pageViewsEnabled) && briefing.status === 'published' && Boolean(briefing.current_version);
+  const body = html`<article class="wrap briefing-public briefing-article"><a class="briefing-back" href="/briefings">← 科技资讯</a><header class="briefing-heading"><div class="briefing-meta"><time datetime="${briefing.brief_date}">${briefing.brief_date}</time><span>${channelName(briefing)}</span><span>${feedName(briefing)}</span></div><h1>${titleOf(briefing)}</h1><div class="briefing-meta"><span>AI 生成</span>${methodBadge(briefing)}<span>版本 ${v.seq || 1}</span></div><p class="briefing-disclosure">内容由 AI 生成，敏感检查不代表新闻事实核验，请结合来源核实内容。</p><div class="briefing-timeline">${timestamp('生成时间（提交者提供）', v.generated_at)}${timestamp('当前版本接收时间', v.received_at)}${timestamp('最近上架时间', briefing.published_at)}</div>${v.summary ? html`<p class="briefing-lead">${v.summary}</p>` : ''}<div class="briefing-tags">${listValues(v.tags).map((t) => html`<a href="${briefingUrl('/briefings', { tag: t })}">${t}</a>`)}</div>${showPageViews ? pageViewsBlock(`/briefings/${encodeURIComponent(String(briefing.slug ?? ''))}/views`) : ''}</header><div class="prose briefing-prose">${raw(items ? withTopicLinks(v.html, items, briefing.slug, { format: read.format, interpretation: true }) : (v.html || ''))}</div>${listValues(v.sources).length ? html`<section class="briefing-sources"><h2>新闻来源</h2><ul>${v.sources.map((s) => html`<li>${sourceLink(s)}</li>`)}</ul></section>` : ''}</article>`;
   return layout({ title: titleOf(briefing), description: v.summary, path: `/briefings/${encodeURIComponent(briefing.slug)}`, ogType: 'article', progress: true, body, nav: 'briefings', ...rest });
 }
 

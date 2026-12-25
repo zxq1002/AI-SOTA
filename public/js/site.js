@@ -752,3 +752,54 @@
     update();
   });
 })();
+
+// 公开内容页访问次数：默认隐藏占位，加载后异步请求同源只读接口；任何失败静默保持隐藏
+(function () {
+  var nodes = document.querySelectorAll('[data-page-views]');
+  if (!nodes || !nodes.length) return;
+  if (typeof fetch !== 'function' || typeof Promise !== 'function') return;
+  var endpointRe = /^\/(?:r|briefings)\/[^/?#\\]+\/views$/;
+  var TIMEOUT_MS = 6000;
+  var isCount = function (v) {
+    return typeof v === 'number' && Number.isInteger(v) && v >= 0 && Number.isSafeInteger(v);
+  };
+  Array.prototype.forEach.call(nodes, function (el) {
+    var url = el.getAttribute('data-page-views') || '';
+    if (!endpointRe.test(url) || /[\u0000-\u0020\u007f]/.test(url)) return;
+    var controller = null;
+    try {
+      if (typeof AbortController === 'function') controller = new AbortController();
+    } catch (e) { controller = null; }
+    var settled = false;
+    var timer = null;
+    var timeout = new Promise(function (_, reject) {
+      timer = setTimeout(function () {
+        settled = true;
+        try { if (controller) controller.abort(); } catch (e) {}
+        reject(new Error('timeout'));
+      }, TIMEOUT_MS);
+    });
+    var opts = { credentials: 'same-origin', cache: 'no-store' };
+    if (controller) opts.signal = controller.signal;
+    var task = Promise.resolve().then(function () {
+      return fetch(url, opts);
+    }).then(function (res) {
+      if (!res || !res.ok) return null;
+      return res.json();
+    }).then(function (data) {
+      if (settled) return;
+      if (!data || typeof data !== 'object' || data.available !== true) return;
+      if (!isCount(data.today) || !isCount(data.last30)) return;
+      var todayEl = el.querySelector('[data-views-today]');
+      var last30El = el.querySelector('[data-views-last30]');
+      if (!todayEl || !last30El) return;
+      todayEl.textContent = data.today.toLocaleString('zh-CN');
+      last30El.textContent = data.last30.toLocaleString('zh-CN');
+      el.hidden = false;
+    });
+    task.catch(function () {});
+    Promise.race([task, timeout]).then(function () {}, function () {}).then(function () {
+      if (typeof clearTimeout === 'function') clearTimeout(timer);
+    });
+  });
+})();

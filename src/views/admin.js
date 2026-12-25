@@ -979,7 +979,8 @@ const AUDIT_LABEL = {
   'subscription.create': '新增订阅', 'subscription.delete': '读者退订', 'subscription.remove': '移除订阅者', 'settings.subscriptions': '修改订阅开关',
   'topic.approve': '通过议题', 'topic.reject': '拒绝议题', 'topic.cancel': '取消议题讨论', 'topic.requeue': '议题重新排队', 'topic.delete': '删除议题', 'topic.publish': '议题报告上架',
   'login.ok': '登录', 'login.fail.2fa': '验证码错误', 'logout': '退出登录', '2fa.enable': '启用两步验证', '2fa.disable': '停用两步验证', 'session.revoke': '退出会话', 'unlock.locked': '私密报告暂停解锁', 'login.fail': '登录失败', 'logout.all': '退出所有设备', 'password.change': '修改密码', 'password.change.fail': '修改密码失败', 'backup.create': '手动备份',
-  'settings.cloudflare': '修改 Cloudflare 缓存刷新开关', 'cloudflare.purge.auto': '自动刷新 Cloudflare 缓存', 'cloudflare.purge.manual': '手工刷新 Cloudflare 缓存',
+  'settings.cloudflare': '修改 Cloudflare 缓存刷新开关', 'settings.cloudflare.views': '修改 Cloudflare 访问统计开关',
+  'cloudflare.purge.auto': '自动刷新 Cloudflare 缓存', 'cloudflare.purge.manual': '手工刷新 Cloudflare 缓存',
 };
 
 const AUDIT_DETAIL_INLINE_MAX = 300;
@@ -1066,10 +1067,13 @@ const gb = (n) => `${(n / 1024 ** 3).toFixed(1)} GB`;
 
 const BACKUP_PAGE_SIZE = 10;
 
-export function settingsPage({ csrf, backup, notify, subscriptions = null, discussionModels = null, topics = null, info, security, adminUser = '', inlineImages = null, maxUploadMB = 0, backupPage = 1, cloudflare = null, ...rest }) {
+export function settingsPage({ csrf, backup, notify, subscriptions = null, discussionModels = null, topics = null, info, security, adminUser = '', inlineImages = null, maxUploadMB = 0, backupPage = 1, cloudflare = null, cloudflareViews = null, ...rest }) {
   const cloudflareState = cloudflare || { enabled: true, configured: false, missing: [] };
   const cfMissing = Array.isArray(cloudflareState.missing) ? cloudflareState.missing : [];
   const cfMissingText = cfMissing.map((name) => name === 'PUBLIC_URL' ? 'PUBLIC_URL（未配置或无效）' : name).join('、');
+  const viewsState = cloudflareViews || { enabled: true, configured: false, missing: [] };
+  const viewsMissing = Array.isArray(viewsState.missing) ? viewsState.missing : [];
+  const viewsMissingText = viewsMissing.map((name) => name === 'PUBLIC_URL' ? 'PUBLIC_URL（未配置或无效）' : name).join('、');
   // 备份按时间倒序，每页 10 份；页码越界时取最后一页。
   const backupPages = Math.max(1, Math.ceil(backup.files.length / BACKUP_PAGE_SIZE));
   const backupCurrent = Math.min(Math.max(1, Math.trunc(Number(backupPage)) || 1), backupPages);
@@ -1198,11 +1202,25 @@ export function settingsPage({ csrf, backup, notify, subscriptions = null, discu
         <button class="btn primary" type="submit">保存开关</button>
       </div>
     </form>
+    <h3 style="font-size:var(--fs-md);margin:18px 0 8px">访问统计</h3>
+    <p class="desc">在公开报告与科技资讯内容页只读展示「今日访问」和「近 30 天访问」（按北京时间自然日统计，数据来自 Cloudflare 边缘 HTTP 分析的自适应采样估算值）。此开关独立于上方缓存刷新开关；关闭后公开内容页不渲染访问次数且统计接口不查询 Cloudflare，已缓存的旧页面也会隐藏访问次数。</p>
+    <p>访问统计开关：<span class="badge ${viewsState.enabled ? 'ok' : 'warn'}">${viewsState.enabled ? '已开启' : '已关闭'}</span></p>
+    <form method="post" action="/admin/settings/cloudflare/views">
+      ${csrfField(csrf)}
+      <div class="form-actions">
+        <label class="check"><input type="checkbox" name="enabled" value="1" ${viewsState.enabled ? raw('checked') : ''}> 启用 Cloudflare 访问统计</label>
+        <button class="btn primary" type="submit">保存统计开关</button>
+      </div>
+    </form>
     <h3 style="font-size:var(--fs-md);margin:18px 0 8px">凭据状态</h3>
     <p>配置状态：<span class="badge ${cloudflareState.configured ? 'ok' : 'warn'}">${cloudflareState.configured ? '已配置' : '未配置'}</span></p>
     ${cloudflareState.configured
       ? html`<p class="hint">服务器环境变量已就绪。凭据仅在服务端读取，不会在后台展示或允许编辑。</p>`
-      : html`<p class="hint">请在服务器 <code class="inline">.env</code>（及部署配置）中补齐缺失项；API Token 仅授予目标站点 Zone → Cache Purge → Purge 权限（禁止使用 Global API Key），凭据仅在服务端读取，不会在后台展示或允许编辑。${cfMissingText ? html`当前缺失或无效：<code class="inline">${cfMissingText}</code>。` : ''}</p>`}
+      : html`<p class="hint">请在服务器 <code class="inline">.env</code>（及部署配置）中补齐缺失项；API Token 用于缓存刷新需授予目标站点 Zone → Cache Purge → Purge 权限，用于访问统计需补充只读 Zone → Analytics → Read 权限（禁止使用 Global API Key），凭据仅在服务端读取，不会在后台展示或允许编辑。${cfMissingText ? html`当前缺失或无效：<code class="inline">${cfMissingText}</code>。` : ''}</p>`}
+    <p>访问统计配置状态：<span class="badge ${viewsState.configured ? 'ok' : 'warn'}">${viewsState.configured ? '已配置' : '未配置'}</span></p>
+    ${viewsState.configured
+      ? html`<p class="hint">访问统计所需环境变量已就绪（API Token 需具备只读 Zone → Analytics → Read 权限）。凭据仅在服务端读取，不会在后台展示或允许编辑。</p>`
+      : html`<p class="hint">请补齐缺失项，并确认 API Token 已增加只读 Zone → Analytics → Read 权限；凭据仅在服务端读取，不会在后台展示或允许编辑。${viewsMissingText ? html`当前缺失或无效：<code class="inline">${viewsMissingText}</code>。` : ''}</p>`}
   </section>
 
   <section class="panel" id="backup">

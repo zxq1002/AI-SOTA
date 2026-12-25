@@ -360,9 +360,15 @@ export function shareCard(report) {
 </div>`;
 }
 
+// 公开内容页的访问次数占位：默认隐藏，静态文案与端点保证 HTML/ETag 确定性；由 site.js 异步拉取填充。
+export function pageViewsBlock(endpoint) {
+  return html`<div class="page-views" data-page-views="${endpoint}" hidden aria-live="polite"><span>今日访问 <b data-views-today></b></span><span>近 30 天访问 <b data-views-last30></b></span></div>`;
+}
+
 // subscribe：订阅表单状态，null 不显示；{ adminOnly } 显示（公开订阅未开放时只对管理员显示）
-export function reportPage({ report, version, versions, isAdmin, isHistory, canDownload, assetVer, group = null, members = [], primaryId = null, hiddenSections = [], subscribe = null }) {
+export function reportPage({ report, version, versions, isAdmin, isHistory, canDownload, assetVer, group = null, members = [], primaryId = null, hiddenSections = [], subscribe = null, pageViewsEnabled = false }) {
   const toc = JSON.parse(version.toc || '[]');
+  const showPageViews = Boolean(pageViewsEnabled) && report.status === 'published' && report.visibility === 'public' && !isHistory;
   // 中英对照块（en/zh 成对围栏）：阅读页提供对照/仅中文/仅英文切换，默认对照；切换由 site.js 记忆在本地
   const bi = /class="bi-pair"/.test(version.html || '');
   const base = `/r/${encodeURIComponent(report.slug)}`;
@@ -445,6 +451,7 @@ export function reportPage({ report, version, versions, isAdmin, isHistory, canD
           ${isAdmin && report.id ? html`<a class="btn" href="/admin/reports/${report.id}">在后台管理</a>` : ''}
         </div>` : ''}
       </div>
+      ${showPageViews ? pageViewsBlock(`${base}/views`) : ''}
       ${report.tags ? html`<div class="meta">${report.tags.split(',').map((t) => html`<a class="chip" href="/?tag=${encodeURIComponent(t)}#reports">${t}</a>`)}</div>` : ''}
       <details class="doc-dates">
         <summary>文档日期与站内更新时间</summary>
