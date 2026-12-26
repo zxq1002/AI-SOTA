@@ -4648,38 +4648,25 @@ class OfflinePolicyAndIsolation(unittest.TestCase):
             self.assertFalse(agent_sock.exists() if 'agent_sock' in locals() else False)
             self.assertFalse(bridge.paths)
 
-            # 调度器不在席位私有组时：即使 chown 失败，端点仍由 SO_PEERCRED 按目标 UID 限制并可校验
-            import types
-            real_getpwnam = worker.pwd.getpwnam
-            real_getgrouplist = os.getgrouplist
-
-            def fake_getpwnam(name):
-                if name in ("fake-host", "fake-seat"):
-                    return types.SimpleNamespace(pw_name=name, pw_uid=os.geteuid() + (111 if name == "fake-host" else 222),
-                                                 pw_gid=os.getegid(), pw_dir=str(home))
-                return real_getpwnam(name)
-
+            # 目标身份探针必须核对实际执行 UID；真实双 UID 端点隔离由 test/discuss-isolation.sh 集成回归验证。
             import types as _types
-            os.chmod(root, 0o755)
-            with patch.object(worker.pwd, "getpwnam", side_effect=fake_getpwnam), \
-                    patch.object(worker, "AGENT_USER", "fake-host"), \
-                    patch.object(worker, "SEAT_USER", "fake-seat"), \
-                    patch.object(worker.os, "getgrouplist",
-                                 side_effect=lambda name, gid: [gid] if name.startswith("fake-") else real_getgrouplist(name, gid)), \
-                    patch.object(worker.os, "chown", side_effect=PermissionError("denied")):
-                fake_bridge = worker.OfflineInferenceBridge(proxy, "fake-uid", wd)
-                fake_bridge.start()
-                try:
-                    self.assertEqual(fake_bridge.allowed_for("host"), {os.geteuid(), os.geteuid() + 111})
-                    self.assertEqual(fake_bridge.allowed_for("seat"), {os.geteuid(), os.geteuid() + 222})
-                    self.assertEqual(stat.S_IMODE(fake_bridge.socket_for("host").stat().st_mode), 0o666)
-                    status, _ = worker._unix_http_post(
-                        fake_bridge.socket_for("host"), "/v1/messages",
-                        {"Authorization": "Bearer " + host_token},
-                        json.dumps({"model": "host-model", "messages": []}).encode())
-                    self.assertEqual(status, 200)
-                finally:
-                    fake_bridge.stop()
+            fake_user = _types.SimpleNamespace(pw_name="fake-host", pw_uid=os.geteuid() + 111, pw_gid=os.getegid(),
+                                               pw_dir=str(home))
+            with patch.object(worker, "AGENT_USER", "fake-host"), \
+                    patch.object(worker, "_offline_role_user_entry", return_value=fake_user), \
+                    patch.object(worker, "_run_offline_target_command",
+                                 return_value=subprocess.CompletedProcess(
+                                     [], 0, json.dumps({"uid": fake_user.pw_uid, "status": 403}), "")):
+                self.assertEqual(worker._offline_uds_probe_status(
+                    "host", str(wd / "probe.sock"), "/v1/messages", host_token, "{}"), 403)
+            with patch.object(worker, "AGENT_USER", "fake-host"), \
+                    patch.object(worker, "_offline_role_user_entry", return_value=fake_user), \
+                    patch.object(worker, "_run_offline_target_command",
+                                 return_value=subprocess.CompletedProcess(
+                                     [], 0, json.dumps({"uid": os.geteuid(), "status": 403}), "")):
+                with self.assertRaisesRegex(RuntimeError, "目标身份"):
+                    worker._offline_uds_probe_status(
+                        "host", str(wd / "probe.sock"), "/v1/messages", host_token, "{}")
 
             # check_access 的 DAC 位掩码：属组被显式拒绝时不得因 other 位命中而放行
             self.assertFalse(worker.OfflineInferenceBridge._mode_allows(0o701, 0o100, 1000, 100, 2000, {100}))
@@ -4833,34 +4820,68 @@ class OfflinePolicyAndIsolation(unittest.TestCase):
         commit = "b" * 40
         version = "11.23.0"
         name = f"{version}-{commit[:12]}"
-        payload = "plugin-source\n"
-        digest = hashlib.sha256(payload.encode()).hexdigest()
+        manifest_rel = ".claude-plugin/plugin.json"
+        manifest_text = json.dumps({"name": "octo", "version": version})
+        common_rel, common_text = "scripts/lib/common.sh", "common-source\n"
+        plugin_rel, plugin_text = "scripts/lib/plugin.py", "plugin-source\n"
+        pinned = home / ".claude-octopus" / "pinned" / name
+        _write(pinned / manifest_rel, manifest_text)
+        _write(pinned / common_rel, common_text)
+        _write(pinned / plugin_rel, plugin_text)
+        _write(pinned / "scripts/run.sh", "#!/bin/sh\necho ok\n")
+        (pinned / "scripts/run.sh").chmod(0o755)
+        _write(pinned / "agents/extra.md", "companion-non-digest\n")
+        digests = {rel: hashlib.sha256((pinned / rel).read_bytes()).hexdigest()
+                   for rel in (manifest_rel, common_rel, plugin_rel)}
+        # 真实锁定脚本结构：提交映射到 (版本, 摘要组序号)，摘要来自 UPSTREAM_SHA256 与 UPSTREAM_SHA256_VARIANTS。
         _write(locked / "lib" / "council-env.sh", 'pin_config="$COUNCIL_ROOT/.claude/octopus-pin.json"\n')
         _write(locked / "lib" / "council-plugin.py",
-               "UPSTREAM_COMMITS = " + repr({commit: {"scripts/lib/plugin.py": digest}}) + "\n")
+               "UPSTREAM_COMMITS = " + repr({commit: (version, 1)}) + "\n"
+               "UPSTREAM_SHA256 = " + repr({manifest_rel: digests[manifest_rel], common_rel: digests[common_rel]}) + "\n"
+               "UPSTREAM_SHA256_VARIANTS = " + repr({1: {plugin_rel: digests[plugin_rel]}}) + "\n")
         for rel in ("lib/council-env.sh", "lib/council-plugin.py"):
             _write(home / "scripts" / rel, (locked / rel).read_text())
         pin_path = home / ".claude" / "octopus-pin.json"
         _write(pin_path, json.dumps({"plugin_version": version, "commit": commit}))
-        pinned = home / ".claude-octopus" / "pinned" / name / "scripts" / "lib"
-        _write(pinned / "plugin.py", payload)
+        _write(home / ".claude" / "octopus-providers.json",
+               json.dumps({"providers": {"claude": {"enabled": True}}}))
         with patch.dict(os.environ, {"HOME": str(home)}):
             self.assertTrue(worker.verify_locked_scripts(home / "scripts", locked))
             staged = worker.prepare_offline_octopus_plugin(
                 "octo-test", project_root=home, locked_root=locked, agent_home=home)
             self.assertEqual(staged["name"], name)
-            self.assertEqual((staged["source"] / "scripts/lib/plugin.py").read_text(), payload)
+            self.assertEqual((staged["source"] / plugin_rel).read_text(), plugin_text)
+            self.assertEqual((staged["source"] / manifest_rel).read_text(), manifest_text)
+            self.assertEqual((staged["source"] / "agents/extra.md").read_text(), "companion-non-digest\n")
+            self.assertEqual(stat.S_IMODE((staged["source"] / "scripts/run.sh").stat().st_mode), 0o555)
+            self.assertEqual(stat.S_IMODE((staged["source"] / plugin_rel).stat().st_mode), 0o444)
+            self.assertEqual(stat.S_IMODE(staged["providers"].stat().st_mode), 0o444)
             cmd = worker.bwrap_offline_command(
                 ["claude", "-p", "x"], wd, role="host", socket_path="/tmp/a.sock", octopus_plugin=staged)
             target = f"/tmp/home/.claude-octopus/pinned/{name}"
-            self.assertIn(target, cmd)
-            idx = cmd.index("--ro-bind", cmd.index("--tmpfs"))
-            self.assertEqual(cmd[idx + 1], str(staged["source"]))
-            self.assertEqual(cmd[idx + 2], target)
+            mount_pairs = [(cmd[i + 1], cmd[i + 2]) for i in range(len(cmd) - 2) if cmd[i] == "--ro-bind"]
+            self.assertIn((str(staged["source"]), target), mount_pairs)
+            config_target = "/tmp/home/.claude-octopus/config/providers.json"
+            self.assertIn((str(staged["providers"]), config_target), mount_pairs)
             # 与锁定入口 Path.home()/.claude-octopus/pinned/<名称>/scripts/lib/plugin.py 的查找路径一致
             self.assertTrue((staged["source"] / "scripts" / "lib" / "plugin.py").is_file())
             worker.cleanup_offline_bin("octo-test")
             self.assertFalse(staged["source"].exists())
+            self.assertFalse(staged["providers"].exists())
+            # 版本与 UPSTREAM_COMMITS 登记不一致
+            _write(pin_path, json.dumps({"plugin_version": "11.24.0", "commit": commit}))
+            with self.assertRaisesRegex(RuntimeError, "版本"):
+                worker.verify_locked_scripts(home / "scripts", locked)
+            _write(pin_path, json.dumps({"plugin_version": version, "commit": commit}))
+            # 摘要不符
+            _write(pinned / plugin_rel, plugin_text + "tampered")
+            with self.assertRaisesRegex(RuntimeError, "摘要.*不符"):
+                worker.verify_locked_scripts(home / "scripts", locked)
+            _write(pinned / plugin_rel, plugin_text)
+            # 缺少 check_source 必读的插件清单
+            (pinned / manifest_rel).unlink()
+            with self.assertRaisesRegex(RuntimeError, "plugin\\.json"):
+                worker.verify_locked_scripts(home / "scripts", locked)
             # 缺失副本
             shutil.rmtree(home / ".claude-octopus")
             with self.assertRaisesRegex(RuntimeError, "固定 Octopus 插件副本缺失"):
@@ -4871,14 +4892,9 @@ class OfflinePolicyAndIsolation(unittest.TestCase):
                 worker.verify_locked_scripts(home / "scripts", locked)
             # 未登记的提交
             _write(pin_path, json.dumps({"plugin_version": version, "commit": "c" * 40}))
-            _write(pinned / "plugin.py", payload)
             with self.assertRaisesRegex(RuntimeError, "未登记"):
                 worker.verify_locked_scripts(home / "scripts", locked)
-            # 摘要不符
-            _write(pin_path, json.dumps({"plugin_version": version, "commit": commit}))
-            _write(pinned / "plugin.py", payload + "tampered")
-            with self.assertRaisesRegex(RuntimeError, "摘要.*不符"):
-                worker.verify_locked_scripts(home / "scripts", locked)
+        worker.cleanup_offline_bin("octo-test")
 
     def test_offline_preflight_tmpdir_order_with_bwrap(self):
         root, home, state, wd, topic = _workspace_fixture(self, topic={
@@ -4969,6 +4985,125 @@ print('{{"type":"result","is_error":false,"result":"ok"}}')
         for key_dir in (worker.MODEL_CONFIG_DIR / "host-keys", worker.STATE_DIR / "host-keys"):
             self.assertEqual(list(key_dir.iterdir()) if key_dir.exists() else [], [])
         self.assertTrue(all(rec.get("revoked") for rec in w.proxy.tokens.values()))
+
+    def test_offline_cli_separate_file_permissions_and_seat_identity_verification(self):
+        import types
+        root, home, state, wd, topic = _workspace_fixture(self)
+        root_cli = root / "clis"
+        root_cli.mkdir()
+        host_cli = root_cli / "host-claude"
+        seat_cli = root_cli / "seat-claude"
+        for path in (host_cli, seat_cli):
+            _write(path, "#!/bin/sh\necho ok\n")
+            path.chmod(0o755)
+
+        # 只读系统 CLI（父目录链不可替换且末级文件非模型用户可写）无需额外摘要登记；
+        # 旧实现把普通文件传入 root_replaceable_by 会因末级不是目录误报。
+        fake_host = types.SimpleNamespace(pw_name="fake-host", pw_uid=os.geteuid() + 101, pw_gid=os.getegid(),
+                                          pw_dir=str(home))
+        fake_seat = None
+        real_getpwnam = worker.pwd.getpwnam
+        real_getgrouplist = os.getgrouplist
+
+        def fake_getpwnam(name):
+            if name == "fake-host":
+                return fake_host
+            if name == "fake-seat" and fake_seat is not None:
+                return fake_seat
+            return real_getpwnam(name)
+
+        def fake_grouplist(name, gid):
+            if name == "fake-host":
+                return [fake_host.pw_gid]
+            if name == "fake-seat":
+                return [fake_seat.pw_gid]
+            return real_getgrouplist(name, gid)
+
+        with patch.object(worker.pwd, "getpwnam", side_effect=fake_getpwnam), \
+                patch.object(worker.os, "getgrouplist", side_effect=fake_grouplist), \
+                patch.object(worker, "AGENT_USER", "fake-host"):
+            env = {"OFFLINE_CLI_DIGESTS_FILE": str(root / "missing-digests.json")}
+            self.assertEqual(worker._resolve_offline_cli(str(host_cli), env, role="host", command="claude"),
+                             host_cli.resolve())
+            # 可被模型用户改写的文件仍须受信任摘要登记
+            current_user = real_getpwnam(__import__("pwd").getpwuid(os.geteuid()).pw_name)
+            with patch.object(worker.pwd, "getpwnam", side_effect=lambda name: current_user if name == "fake-host" else real_getpwnam(name)), \
+                    patch.object(worker.os, "getgrouplist",
+                                 side_effect=lambda name, gid: [current_user.pw_gid] if name == "fake-host" else real_getgrouplist(name, gid)):
+                with self.assertRaisesRegex(RuntimeError, "可被模型用户改写"):
+                    worker._resolve_offline_cli(str(host_cli), env, role="host", command="claude")
+                manifest = root / "cli-digests.json"
+                _write(manifest, json.dumps({"files": {str(host_cli.resolve()):
+                                                       hashlib.sha256(host_cli.read_bytes()).hexdigest()}}))
+                self.assertEqual(worker._resolve_offline_cli(
+                    str(host_cli), {"OFFLINE_CLI_DIGESTS_FILE": str(manifest)}, role="host", command="claude"),
+                    host_cli.resolve())
+
+        # 席位家目录 0700：调度器不能遍历，改由目标身份（SEAT_USER）核验其独立 Claude。
+        seat_home = root / "seat-home"
+        (seat_home / ".local" / "bin").mkdir(parents=True)
+        seat_home.chmod(0o700)
+        seat_real_cli = seat_home / ".local" / "bin" / "claude"
+        _write(seat_real_cli, "#!/bin/sh\necho seat\n")
+        seat_real_cli.chmod(0o755)
+        fake_seat = types.SimpleNamespace(pw_name="fake-seat", pw_uid=os.geteuid(), pw_gid=os.getegid(),
+                                          pw_dir=str(seat_home))
+        probed = []
+
+        def fake_probe(role, path):
+            probed.append((role, str(path)))
+            return {"ok": True, "uid": fake_seat.pw_uid, "real": str(path), "sha256":
+                    hashlib.sha256(path.read_bytes()).hexdigest(), "mode": 0o755}
+
+        with patch.object(worker.pwd, "getpwnam", side_effect=fake_getpwnam), \
+                patch.object(worker.os, "getgrouplist", side_effect=fake_grouplist), \
+                patch.object(worker, "AGENT_USER", "fake-host"), \
+                patch.object(worker, "SEAT_USER", "fake-seat"), \
+                patch.object(worker, "_probe_cli_as_identity", side_effect=fake_probe):
+            seat_bin = worker.prepare_offline_bin("seat", "seat0700", claude_bin="claude")
+            self.assertIn(str(seat_real_cli), Path(seat_bin["claude"]).read_text())
+            self.assertNotIn(str(host_cli), Path(seat_bin["claude"]).read_text())
+            self.assertEqual(probed, [("seat", str(seat_real_cli))])
+            # 席位 CLI 缺符号链接/摘要不符时不得回退宿主二进制
+            seat_bin_again = worker.prepare_offline_bin("host", "host0700", claude_bin=str(host_cli))
+            self.assertIn(str(host_cli.resolve()), Path(seat_bin_again["claude"]).read_text())
+            self.assertNotIn(str(seat_real_cli), Path(seat_bin_again["claude"]).read_text())
+            worker.cleanup_offline_bin("seat0700")
+            worker.cleanup_offline_bin("host0700")
+            with patch.object(worker, "_probe_cli_as_identity", side_effect=RuntimeError("席位 CLI 核验失败")):
+                with self.assertRaisesRegex(RuntimeError, "席位 CLI 核验失败"):
+                    worker.prepare_offline_bin("seat", "seat-fail", claude_bin="claude")
+            worker.cleanup_offline_bin("seat-fail")
+
+        # 非 Council 阶段（即使配置含兼容席位）不准备席位包装器，避免 0700 席位家目录阻断普通离线阶段。
+        model_config = {"protocol": 2, "routes": [], "bindings": {
+            "host": {"runnerType": "claude", "modelId": "m", "routeId": "route-test", "routeRevision": "1"},
+            "seat": {"runnerType": "claude", "modelId": "m2", "routeId": "route-test", "routeRevision": "1"}},
+            "host": {"bindingRef": "host"},
+            "council": {"seats": [{"id": "verifier", "bindingRef": "seat"}]}, "finalReview": {}}
+        w = worker.Worker()
+        self.addCleanup(w.proxy.stop)
+        w.topic = {**topic, "offline": True}
+        w.model_config = model_config
+        w.generation, w.lease_token = 1, "lease"
+        roles = []
+        real_prepare = worker.prepare_offline_bin
+
+        def recording_prepare(role, run_id, **kwargs):
+            roles.append(role)
+            return real_prepare(role, run_id, **kwargs)
+
+        with patch.object(worker, "verify_offline_isolation", return_value={"verified": True, "offline": True}), \
+                patch.object(worker, "seat_isolation_available", return_value=True), \
+                patch.object(worker, "prepare_offline_bin", side_effect=recording_prepare), \
+                patch.object(worker, "build_prompt", side_effect=RuntimeError("stop-after-prepare")), \
+                patch.object(worker, "CLAUDE_BIN", str(host_cli)), \
+                patch.dict(os.environ, {"ALLOW_HTTP_TEST": "1", "ROUTE_SECRET_CRED_TEST": "secret",
+                                        "CLAUDE_ROUTES_JSON": json.dumps({"routes": []}),
+                                        "CODEX_BIN": str(host_cli)}):
+            with self.assertRaises(RuntimeError):
+                w.run_claude(wd, "draft", 1)
+        self.assertEqual(roles, ["host"])
 
     def test_offline_bin_wrappers_bwrap_command_scripts_and_isolation_fail_closed(self):
         root, home, state, wd, topic = _workspace_fixture(self)
@@ -5503,7 +5638,7 @@ class MaterialManifestValidation(unittest.TestCase):
         record = {"version": 1, "clauses": [row]}
         manifest2 = worker.freeze_stage_check_manifest(
             wd, "r4", topic, affected=worker.stages_from("r4"), will_clear=True, guidance={})
-        _write_valid_materials(wd, pending=())
+        _write_valid_materials(wd, pending=(), note="核对 E01")
         snap2 = worker.write_stage_check_snapshot(wd, "r4", topic, manifest2, locked_clauses=record)
         with patch.dict(os.environ, {"SOTA_STAGE_CHECK_FILE": str(snap2)}):
             problem = worker.council_context_problem(cmd, str(wd))
@@ -5518,7 +5653,7 @@ class MaterialManifestValidation(unittest.TestCase):
         root, home, state, wd, topic = _workspace_fixture(self, topic=topic)
         draft = "report/work.md"
         _write(wd / "sota/stages/rev3.json", json.dumps({"status": "done", "report_file": draft}))
-        _write_valid_materials(wd, pending=())
+        _write_valid_materials(wd, pending=(), note="禁止外部检索，仅限本地材料")
         manifest = worker.freeze_stage_check_manifest(
             wd, "r4", topic, affected=worker.stages_from("r4"), will_clear=True, guidance={})
         snap = worker.write_stage_check_snapshot(wd, "r4", topic, manifest, offline=True)
@@ -5648,6 +5783,183 @@ class MaterialManifestValidation(unittest.TestCase):
         with self.assertRaises(worker.StageCheckManifestError):
             w2.run_stage(wd, "r4")
         self.assertEqual(primary.read_text(), "{broken")
+
+    def test_manifest_recovery_binds_requeue_identity_preserves_items_and_updates_note(self):
+        wd, topic = self._setup_valid()
+        draft = "report/work.md"
+        _write(wd / "sota/stages/r4.json", json.dumps({
+            "stage": "r4", "status": "done", "report_file": draft,
+            "blocking": [{"seat": "verifier", "issue": "历史阻塞", "location": "sota/r4-body.md:1"}]}))
+        old_guidance = {"id": 10, "stage": "r4", "revise": True}
+        old_topic = {**topic, "resumeGuidance": old_guidance}
+        old_manifest = worker.freeze_stage_check_manifest(
+            wd, worker.RESUME_REVISION, old_topic, affected=worker.stages_from("r4"),
+            will_clear=False, guidance=old_guidance)
+        self.assertEqual(old_manifest["resumeId"], 10)
+        self.assertFalse(old_manifest["resumeNoteRequired"])
+        # 模拟中断前另有一项尚未闭环的冻结项（当前工作区无法重新推导），重排时必须保留。
+        preserved = {"id": "B-preserved-1", "kind": "strong", "seat": "skeptic", "seatLabel": "质疑席",
+                     "location": "sota/r4-body.md:2", "fingerprint": "preserved"}
+        old_manifest["pendingItems"].append(preserved)
+        worker._write_private_json(worker._stage_check_manifest_path(topic), old_manifest)
+        worker._write_private_json(worker._stage_check_manifest_backup_path(topic), old_manifest)
+        identity = hashlib.sha256(worker._topic_key(topic).encode()).hexdigest()
+        marker = worker.STATE_DIR / f"r4-resume-{identity}.json"
+        worker._write_private_json(marker, {"id": 10, "manifestVersion": 1, "manifestRequired": True})
+        new_guidance = {"id": 11, "stage": "r4", "revise": True, "note": "核对 E01"}
+        topic["resumeGuidance"] = new_guidance
+        _write(wd / "sota/stages/resume-r4.json", json.dumps({"stage": "resume-r4", "status": "done", "report_file": draft}))
+        w = worker.Worker()
+        self.addCleanup(w.proxy.stop)
+        w.topic, w.offline_policy = topic, None
+        w.final_council = None
+        w.stage_check_manifest = None
+        w.report = lambda *a, **k: None
+        started = []
+
+        def fake_stage(workdir, stage):
+            started.append(stage)
+            current = w.stage_check_manifest
+            self.assertEqual(current["resumeId"], 11)
+            self.assertTrue(current["resumeNoteRequired"])
+            ids = [i["id"] for i in current["pendingItems"]]
+            self.assertIn("B-verifier-1", ids)
+            self.assertIn("B-preserved-1", ids)
+            return {"status": "done"}
+
+        with patch.object(w, "run_stage", side_effect=fake_stage):
+            w.prepare_r4_resume(wd, dict(new_guidance))
+        self.assertEqual(started, [worker.RESUME_REVISION])
+        saved = json.loads(marker.read_text())
+        self.assertEqual(saved["id"], 11)
+        ids = [i["id"] for i in w.stage_check_manifest["pendingItems"]]
+        self.assertIn("B-preserved-1", ids)
+        _write_valid_materials(wd, pending=ids, note="核对 E01")
+        snap = worker.write_stage_check_snapshot(wd, worker.RESUME_REVISION, topic, w.stage_check_manifest)
+        self.assertTrue(json.loads(snap.read_text())["resumeNoteRequired"])
+        w.locked_clauses = None
+        w._resume_manifest_required = True
+        resume_result = json.loads((wd / "sota/stages/resume-r4.json").read_text())
+        w.check_resume_revision(wd, resume_result)
+        cmd = ("scripts/council-run.sh --collect --archive-dir runs/r4-1 --context-file sota/r4-body.md "
+               "--context-file sota/r4-evidence.md --context-file sota/r4-brief.md 复核任务")
+        with patch.dict(os.environ, {"SOTA_STAGE_CHECK_FILE": str(snap)}):
+            self.assertIsNone(worker.council_context_problem(cmd, str(wd)))
+        # 新指令要求续做说明：关口 A 通过后删除续做说明，关口 A/B 均须拒绝。
+        brief_lines = (wd / "sota/r4-brief.md").read_text().splitlines()
+        _write(wd / "sota/r4-brief.md", "\n".join(line for line in brief_lines if "续做说明执行情况" not in line)
+               + "\n")
+        with self.assertRaisesRegex(RuntimeError, "续做说明执行情况"):
+            w.check_resume_revision(wd, resume_result)
+        with patch.dict(os.environ, {"SOTA_STAGE_CHECK_FILE": str(snap)}):
+            problem = worker.council_context_problem(cmd, str(wd))
+            self.assertIn("续做说明执行情况", problem or "")
+        snap.unlink()
+
+    def test_resume_r4_adoption_ends_marker_for_non_substantive_rerun(self):
+        wd, topic = self._setup_valid()
+        draft = "report/work.md"
+        _write(wd / "sota/stages/r4.json", json.dumps({
+            "stage": "r4", "status": "done", "report_file": draft,
+            "blocking": [{"seat": "verifier", "issue": "历史阻塞", "location": "sota/r4-body.md:1"}]}))
+        guidance = {"id": 12, "stage": "r4", "revise": True}
+        topic["resumeGuidance"] = guidance
+        manifest = worker.freeze_stage_check_manifest(
+            wd, worker.RESUME_REVISION, topic, affected=worker.stages_from("r4"),
+            will_clear=False, guidance=guidance)
+        identity = hashlib.sha256(worker._topic_key(topic).encode()).hexdigest()
+        marker = worker.STATE_DIR / f"r4-resume-{identity}.json"
+        worker._write_private_json(marker, {"id": 12, "manifestVersion": 1, "manifestRequired": True})
+        w = worker.Worker()
+        self.addCleanup(w.proxy.stop)
+        w.topic, w.offline_policy = topic, None
+        w.model_config = None
+        w.final_council = None
+        w.invalid, w.quorum, w.trusted_verdicts = set(), {}, None
+        w.locked_clauses = None
+        w.stage_check_manifest = manifest
+        w._resume_manifest_required = True
+        w.report = lambda *a, **k: None
+        w.set_busy = lambda *a, **k: None
+        w.record_stage_usage = lambda *a, **k: None
+
+        def fake_run_claude(workdir, stage, attempt):
+            worker.safe_write(workdir, "sota", "stages", f"{stage}.json", data=json.dumps({
+                "stage": stage, "status": "done", "report_file": draft, "need_next_round": False}))
+            return 0, {"is_error": False}, ""
+
+        def fake_check_review(workdir, stage, result):
+            w.quorum = {**w.quorum, stage: True}
+            return result
+
+        with patch.object(w, "run_preflight"), patch.object(w, "run_claude", side_effect=fake_run_claude), \
+                patch.object(w, "check_review", side_effect=fake_check_review), \
+                patch.object(worker, "save_review_quorum", lambda *a, **k: None), \
+                patch.object(worker, "save_invalid_stages", lambda *a, **k: None):
+            w.run_stage(wd, "r4")
+        self.assertEqual(w.stage_check_manifest, None)
+        self.assertFalse(w._resume_manifest_required)
+        self.assertFalse(marker.exists(), "r4 正式采纳后必须结束 prepared 清单标记生命周期")
+        self.assertFalse(worker._stage_check_manifest_path(topic).exists())
+        # 续做 r4 采纳后因非实质交付失败再次重排，直接进入 r4 不得再要求读取已清除的清单。
+        topic["resumeGuidance"] = {"stage": "r4", "revise": False}
+        w._resume_manifest_required = False
+        w.stage_check_manifest = None
+        w2 = worker.Worker()
+        self.addCleanup(w2.proxy.stop)
+        w2.topic, w2.offline_policy = topic, None
+        w2.model_config = None
+        w2.final_council = None
+        w2.invalid, w2.quorum, w2.trusted_verdicts = set(), {}, None
+        w2.locked_clauses = None
+        w2.report = lambda *a, **k: None
+        w2.set_busy = lambda *a, **k: None
+        w2.record_stage_usage = lambda *a, **k: None
+        with patch.object(w2, "run_preflight"), patch.object(w2, "run_claude", side_effect=fake_run_claude), \
+                patch.object(w2, "check_review", side_effect=lambda workdir, stage, result: result), \
+                patch.object(worker, "save_review_quorum", lambda *a, **k: None), \
+                patch.object(worker, "save_invalid_stages", lambda *a, **k: None):
+            w2.run_stage(wd, "r4")
+        self.assertIsNone(w2.stage_check_manifest)
+        self.assertTrue(json.loads((wd / "sota/stages/r4.json").read_text())["status"] == "done")
+
+    def test_gate_b_subprocess_guard_without_discuss_home_relative_workdir(self):
+        wd, topic = self._setup_valid()
+        draft = "report/work.md"
+        _write(wd / "sota/stages/rev3.json", json.dumps({"status": "done", "report_file": draft}))
+        _write_valid_materials(wd, pending=())
+        manifest = worker.freeze_stage_check_manifest(
+            wd, "r4", topic, affected=worker.stages_from("r4"), will_clear=True)
+        snap = worker.write_stage_check_snapshot(wd, "r4", topic, manifest)
+        self.assertTrue(Path(json.loads(snap.read_text())["workdir"]).is_absolute())
+        env = {k: v for k, v in os.environ.items() if k not in ("DISCUSS_HOME", "WORKER_STATE_DIR")}
+        env["SOTA_STAGE_CHECK_FILE"] = str(snap)
+        env["PYTHONPATH"] = ""
+        worker_path = Path(worker.__file__).resolve()
+        # 宿主在讨论子目录执行且未继承 DISCUSS_HOME：hook 必须按快照绝对工作目录放行。
+        payload = {"tool_name": "Bash", "cwd": str(wd), "tool_input": {
+            "command": "scripts/council-run.sh --collect --archive-dir runs/r4-1 "
+                       "--context-file sota/r4-body.md --context-file sota/r4-evidence.md "
+                       "--context-file sota/r4-brief.md 复核任务", "timeout": 60000}}
+        proc = subprocess.run([sys.executable, "-B", "-s", str(worker_path), "--guard-bash"],
+                              input=json.dumps(payload), capture_output=True, text=True, env=env, cwd=str(wd), timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = json.loads(proc.stdout)["hookSpecificOutput"]
+        self.assertNotEqual(out.get("permissionDecision"), "deny", out.get("permissionDecisionReason"))
+        self.assertIn("updatedInput", out)
+        # 从项目根目录 cd 进入讨论目录下发（相对路径按 cwd/cd 解析）同样通过。
+        rel_wd = str(wd.relative_to(worker.HOME)) if str(wd).startswith(str(worker.HOME)) else str(wd)
+        payload2 = {"tool_name": "Bash", "cwd": str(worker.HOME), "tool_input": {
+            "command": f"cd {shlex.quote(str(wd))} && scripts/council-run.sh --collect --archive-dir runs/r4-2 "
+                       f"--context-file sota/r4-body.md --context-file sota/r4-evidence.md "
+                       f"--context-file sota/r4-brief.md 复核任务", "timeout": 60000}}
+        proc2 = subprocess.run([sys.executable, "-B", "-s", str(worker_path), "--guard-bash"],
+                               input=json.dumps(payload2), capture_output=True, text=True, env=env,
+                               cwd=str(worker.HOME), timeout=30)
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        out2 = json.loads(proc2.stdout)["hookSpecificOutput"]
+        self.assertNotEqual(out2.get("permissionDecision"), "deny", out2.get("permissionDecisionReason"))
+        snap.unlink()
 
     def test_claude_injects_stage_check_snapshot_and_offline_prompt_audit(self):
         wd, topic = self._setup_valid()

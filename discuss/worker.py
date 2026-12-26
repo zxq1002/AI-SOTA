@@ -1160,11 +1160,31 @@ def council_context_problem(command, cwd, *, stage_check=None):
         if inferred_stage is not None and inferred_stage != stage:
             return format_material_problems([
                 f"Council 命令轮次 {inferred_stage} 与宿主冻结清单轮次 {stage} 不一致，拒绝放行"])
-        mwork = Path(manifest["workdir"])
+        raw_mwork = manifest["workdir"]
+        mwork = Path(raw_mwork)
         if not mwork.is_absolute():
-            mwork = Path(os.path.abspath(str(Path(HOME) / mwork)))
+            bases = []
+            project_root = manifest.get("projectRoot")
+            if isinstance(project_root, str) and os.path.isabs(project_root):
+                bases.append(Path(project_root))
+            if isinstance(HOME, Path) and HOME.is_absolute():
+                bases.append(Path(HOME))
+            bases.append(cwd_path)
+            resolved = None
+            # 端口 hook 子进程可能未继承 DISCUSS_HOME；按快照 projectRoot、cwd 及其祖先解析遗留下来的相对路径。
+            for base in bases:
+                for ancestor in [base, *list(base.parents)[:6]]:
+                    candidate = Path(os.path.abspath(str(ancestor / mwork)))
+                    if candidate.is_dir():
+                        resolved = candidate
+                        break
+                if resolved is not None:
+                    break
+            mwork = resolved if resolved is not None else Path(os.path.abspath(str((bases[0] if bases else cwd_path) / mwork)))
+        else:
+            mwork = Path(os.path.abspath(str(mwork)))
         if not mwork.is_dir():
-            return format_material_problems([f"宿主冻结清单工作目录不存在：{manifest['workdir']}"])
+            return format_material_problems([f"宿主冻结清单工作目录不存在：{raw_mwork}"])
         wd = mwork
         relative_context = []
         wd_abs = Path(os.path.abspath(str(wd)))
@@ -2175,6 +2195,58 @@ def root_replaceable_by(path, uid, gids, allow_missing=False):
         sticky = bool(pst.st_mode & stat.S_ISVTX)
         if can_write(pst) and (not sticky or pst.st_uid == uid or cst.st_uid == uid):
             return f"{parent} 可被模型用户写入，{child} 可被替换"
+    return None
+
+
+def path_chain_replaceable_by(path, uid, gids, allow_missing=False):
+    """检查路径（可为普通文件）的父目录链能否被指定用户替换；与末级普通文件权限分开判定。
+    末级允许普通文件或目录，但任何一级目录都不能由模型用户写入并替换下级。"""
+    path = Path(path)
+    if not path.is_absolute():
+        return f"{path} 不是绝对路径"
+    def can_write(st):
+        if st.st_uid == uid:
+            return True
+        if st.st_gid in gids:
+            return bool(st.st_mode & stat.S_IWGRP and st.st_mode & stat.S_IXGRP)
+        return bool(st.st_mode & stat.S_IWOTH and st.st_mode & stat.S_IXOTH)
+    parts = path.parts
+    for i in range(1, len(parts)):
+        parent, child = Path(*parts[:i]), Path(*parts[:i + 1])
+        last = i == len(parts) - 1
+        try:
+            pst, cst = os.lstat(parent), os.lstat(child)
+        except FileNotFoundError:
+            return None if allow_missing else f"{child} 不存在"
+        if stat.S_ISLNK(cst.st_mode):
+            return f"{child} 是符号链接"
+        if last:
+            if not (stat.S_ISREG(cst.st_mode) or stat.S_ISDIR(cst.st_mode)):
+                return f"{child} 不是普通文件或目录"
+        elif not stat.S_ISDIR(cst.st_mode):
+            return f"{child} 不是目录"
+        sticky = bool(pst.st_mode & stat.S_ISVTX)
+        if can_write(pst) and (not sticky or pst.st_uid == uid or cst.st_uid == uid):
+            return f"{parent} 可被模型用户写入，{child} 可被替换"
+    return None
+
+
+def file_writable_by(path, uid, gids):
+    """检查末级普通文件能否被指定用户改写；返回问题说明，安全时返回 None。"""
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        return f"{path} 无法访问：{exc}"
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return f"{path} 是符号链接或不是普通文件"
+    if st.st_nlink != 1:
+        return f"{path} 存在多重硬链接"
+    if st.st_uid == uid:
+        return f"{path} 归模型用户所有，可被改写"
+    if st.st_gid in gids and st.st_mode & stat.S_IWGRP:
+        return f"{path} 可被模型用户属组改写"
+    if st.st_mode & stat.S_IWOTH:
+        return f"{path} 可被其他用户改写"
     return None
 
 
@@ -3264,11 +3336,121 @@ def _ensure_model_config_traversable():
             raise RuntimeError(f"受控模型配置目录无法开放遍历位：{exc}（Fail-Closed）") from None
 
 
-def _resolve_offline_cli(value, env=None, role=None):
+_TARGET_CLI_PROBE = r'''
+import hashlib, json, os, stat, sys
+path, expected_uid = sys.argv[1], int(sys.argv[2])
+out = {"ok": False, "uid": os.getuid()}
+try:
+    if os.getuid() != expected_uid:
+        raise RuntimeError("uid-mismatch")
+    p = os.path.normpath(path)
+    st = os.lstat(p)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise RuntimeError("not-regular")
+    if os.path.realpath(p) != p:
+        raise RuntimeError("path-redirect")
+    if not os.access(p, os.X_OK):
+        raise RuntimeError("not-executable")
+    digest = hashlib.sha256()
+    with open(p, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    out.update(ok=True, real=p, sha256=digest.hexdigest(), mode=st.st_mode & 0o777)
+except Exception as exc:
+    out["error"] = str(exc)
+print(json.dumps(out, ensure_ascii=False))
+'''
+
+
+def _probe_cli_as_identity(role, path):
+    """在目标执行身份下核验独立 CLI（地址家目录 0700 时调度器不能以自身 UID 遍历）。"""
+    user = _offline_role_user_entry(role)
+    expected = user.pw_uid if user is not None else os.geteuid()
+    if user is not None and user.pw_uid != os.geteuid():
+        python = "/usr/bin/python3" if Path("/usr/bin/python3").is_file() else sys.executable
+        try:
+            result = run_agent([python, "-B", "-I", "-c", _TARGET_CLI_PROBE, str(path), str(expected)],
+                               timeout=15, cwd="/", user=user.pw_name, env=child_env())
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(f"目标身份 {user.pw_name} 无法校验 CLI：{exc}（Fail-Closed）") from None
+    else:
+        try:
+            result = subprocess.run([sys.executable, "-B", "-I", "-c", _TARGET_CLI_PROBE, str(path), str(expected)],
+                                    capture_output=True, text=True, timeout=15, env=child_env())
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(f"无法校验 CLI：{exc}（Fail-Closed）") from None
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()[-200:]
+        raise RuntimeError(f"目标身份 CLI 核验失败：{detail or f'exit {result.returncode}'}（Fail-Closed）")
+    try:
+        lines = [line for line in (result.stdout or "").splitlines() if line.strip()]
+        data = json.loads(lines[-1]) if lines else None
+    except (ValueError, UnicodeError):
+        data = None
+    if not isinstance(data, dict) or data.get("ok") is not True or data.get("uid") != expected:
+        detail = (data or {}).get("error") if isinstance(data, dict) else "输出无效"
+        raise RuntimeError(f"目标身份 CLI 核验未通过：{path}（{detail or '身份或文件校验失败'}，Fail-Closed）")
+    return data
+
+
+def _offline_cli_digest_manifest(env):
+    manifest_env = env.get("OFFLINE_CLI_DIGESTS_FILE", "/etc/ai-sota-discuss-cli-digests.json")
+    manifest_path = Path(manifest_env)
+    try:
+        st = manifest_path.lstat()
+    except OSError:
+        return None, None
+    if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o022:
+        return None, None
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        files = data.get("files") if isinstance(data, dict) and isinstance(data.get("files"), dict) else data
+        if not isinstance(files, dict):
+            raise ValueError("格式错误")
+        return {str(k): v for k, v in files.items() if isinstance(k, str) and isinstance(v, str)}, None
+    except (OSError, ValueError, UnicodeError) as exc:
+        return None, f"CLI 受信任摘要清单无法读取或格式错误：{exc}"
+
+
+def _resolve_offline_seat_cli(env):
+    """以 SEAT_USER 身份核验部署安装的独立席位 Claude（不能由宿主用户修改/替换）。"""
+    seat = _offline_role_user_entry("seat")
+    if seat is None:
+        raise RuntimeError("离线隔离缺少独立席位用户，无法校验席位 CLI（Fail-Closed）")
+    seat_home = Path(seat.pw_dir)
+    try:
+        st = seat_home.lstat()
+    except OSError as exc:
+        raise RuntimeError(f"独立席位家目录无法访问：{seat_home}（{exc}，Fail-Closed）") from None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != seat.pw_uid:
+        raise RuntimeError(f"独立席位家目录不安全：{seat_home}（Fail-Closed）")
+    if AGENT_USER:
+        agent = pwd.getpwnam(AGENT_USER)
+        groups = set(os.getgrouplist(AGENT_USER, agent.pw_gid))
+        problem = path_chain_replaceable_by(seat_home, agent.pw_uid, groups)
+        if problem:
+            raise RuntimeError(f"独立席位安装目录可被宿主模型用户替换：{problem}（Fail-Closed）")
+    candidate = seat_home / ".local" / "bin" / "claude"
+    info = _probe_cli_as_identity("seat", candidate)
+    real = Path(info["real"])
+    manifest, manifest_problem = _offline_cli_digest_manifest(env)
+    if manifest_problem:
+        raise RuntimeError(manifest_problem + "（Fail-Closed）")
+    if manifest is not None:
+        expected = manifest.get(str(candidate)) or manifest.get(str(real))
+        if isinstance(expected, str):
+            if not re.fullmatch(r"[0-9a-fA-F]{64}", expected.strip()) or info.get("sha256") != expected.strip().lower():
+                raise RuntimeError(f"席位 CLI 摘要与受信任清单不一致：{candidate}（Fail-Closed）")
+    return real
+
+
+def _resolve_offline_cli(value, env=None, role=None, *, command=None):
     env = os.environ if env is None else env
     if not value:
         raise RuntimeError("离线隔离缺少需要校验的 CLI 命令（Fail-Closed）")
     raw = str(value)
+    if role == "seat" and SEAT_USER and (command == "claude" or Path(raw).name == "claude"):
+        return _resolve_offline_seat_cli(env)
     p = Path(raw)
     if p.is_absolute():
         candidate = p
@@ -3293,43 +3475,34 @@ def _resolve_offline_cli(value, env=None, role=None):
         raise RuntimeError(f"离线隔离找不到真实 CLI：{raw}（Fail-Closed）") from None
     if not real.is_file() or not os.access(real, os.X_OK):
         raise RuntimeError(f"离线隔离的真实 CLI 不可执行：{real}（Fail-Closed）")
-    manifest_problem = None
-    manifest_listed = False
+    manifest, manifest_problem = _offline_cli_digest_manifest(env)
+    if manifest_problem:
+        raise RuntimeError(manifest_problem + "（Fail-Closed）")
     manifest_ok = False
+    if manifest is not None:
+        expected = manifest.get(str(real)) or manifest.get(str(candidate))
+        if isinstance(expected, str):
+            if not re.fullmatch(r"[0-9a-fA-F]{64}", expected.strip()):
+                raise RuntimeError(f"CLI 受信任摘要格式无效：{real}（Fail-Closed）")
+            digest = hashlib.sha256()
+            with open(real, "rb") as fh:
+                for chunk in iter(lambda: fh.read(65536), b""):
+                    digest.update(chunk)
+            manifest_ok = digest.hexdigest() == expected.strip().lower()
+            if not manifest_ok:
+                raise RuntimeError(f"CLI 摘要与受信任清单不一致：{real}（Fail-Closed）")
     if AGENT_USER:
         agent = pwd.getpwnam(AGENT_USER)
         groups = set(os.getgrouplist(AGENT_USER, agent.pw_gid))
-        problem = root_replaceable_by(real, agent.pw_uid, groups)
-        manifest_env = env.get("OFFLINE_CLI_DIGESTS_FILE", "/etc/ai-sota-discuss-cli-digests.json")
-        manifest_path = Path(manifest_env)
-        manifest_exists = False
-        try:
-            st = manifest_path.lstat()
-            manifest_exists = stat.S_ISREG(st.st_mode) and not st.st_mode & 0o022
-        except OSError:
-            manifest_exists = False
-        if manifest_exists:
-            try:
-                data = json.loads(manifest_path.read_text(encoding="utf-8"))
-                files = data.get("files") if isinstance(data, dict) and isinstance(data.get("files"), dict) else data
-                if not isinstance(files, dict):
-                    raise ValueError("格式错误")
-                expected = files.get(str(real)) or files.get(os.path.realpath(str(real)))
-                if isinstance(expected, str):
-                    manifest_listed = True
-                    digest = hashlib.sha256()
-                    with open(real, "rb") as fh:
-                        for chunk in iter(lambda: fh.read(65536), b""):
-                            digest.update(chunk)
-                    manifest_ok = bool(re.fullmatch(r"[0-9a-fA-F]{64}", expected)) and digest.hexdigest() == expected.lower()
-                    if not manifest_ok:
-                        manifest_problem = f"CLI 摘要与受信任清单不一致：{real}"
-            except (OSError, ValueError, UnicodeError) as exc:
-                manifest_problem = f"CLI 受信任摘要清单无法读取或格式错误：{exc}"
-        if manifest_problem:
-            raise RuntimeError(manifest_problem + "（Fail-Closed）")
-        if problem and not manifest_ok:
-            raise RuntimeError(f"真实 CLI 可被模型用户改写且未登记受信任摘要：{real}（{problem}，Fail-Closed）")
+        problems = []
+        chain = path_chain_replaceable_by(real, agent.pw_uid, groups)
+        if chain:
+            problems.append(chain)
+        writable = file_writable_by(real, agent.pw_uid, groups)
+        if writable:
+            problems.append(writable)
+        if problems and not manifest_ok:
+            raise RuntimeError(f"真实 CLI 可被模型用户改写且未登记受信任摘要：{real}（{'；'.join(problems)}，Fail-Closed）")
     return real
 
 
@@ -3483,12 +3656,14 @@ def prepare_offline_bin(role, run_id, *, claude_bin=None, codex_bin=None, openco
     wrapper = lambda path, content: _write_wrapper(path, content, gid=target_gid, group_ok=group_ok)
     wrappers = {}
     if role == "host":
-        real_claude = _resolve_offline_cli(claude_bin or env.get("CLAUDE_BIN") or CLAUDE_BIN, env, role="host")
+        real_claude = _resolve_offline_cli(claude_bin or env.get("CLAUDE_BIN") or CLAUDE_BIN, env,
+                                           role="host", command="claude")
         wrappers["claude"] = wrapper(
             root / "claude",
             _CLAUDE_WRAPPER_TEMPLATE.replace("__CLI__", repr(str(real_claude))).replace("__SEAT__", "False"))
     elif role == "seat":
-        real_claude = _resolve_offline_cli(claude_bin or env.get("CLAUDE_BIN") or CLAUDE_BIN, env, role="seat")
+        real_claude = _resolve_offline_cli(claude_bin or env.get("CLAUDE_BIN") or CLAUDE_BIN, env,
+                                           role="seat", command="claude")
         wrappers["claude"] = wrapper(
             root / "claude",
             _CLAUDE_WRAPPER_TEMPLATE.replace("__CLI__", repr(str(real_claude))).replace("__SEAT__", "True"))
@@ -3803,9 +3978,14 @@ def bwrap_offline_command(cmd, wd, role="host", *, socket_path=None, loopback_po
         source = Path(str(octopus_plugin.get("source") or ""))
         if not re.fullmatch(r"[0-9A-Za-z._-]{1,120}", name) or not source.is_dir() or source.is_symlink():
             raise ValueError("离线固定插件绑定缺少有效名称或已核验副本")
+        providers = Path(str(octopus_plugin.get("providers") or ""))
+        if not str(octopus_plugin.get("providers") or "") or not providers.is_file() or providers.is_symlink():
+            raise ValueError("离线固定插件绑定缺少已核验的全局 providers.json")
         base = "/tmp/home/.claude-octopus"
         target = f"{base}/pinned/{name}"
         args += ["--dir", base, "--dir", f"{base}/pinned", "--dir", target,
+                 "--dir", f"{base}/config",
+                 "--ro-bind", str(providers), f"{base}/config/providers.json",
                  "--ro-bind", str(source), target]
     if role == "host":
         args += ["--bind", str(wd), str(wd)]
@@ -4031,92 +4211,116 @@ def _octopus_pin_data(project_root):
     return {"version": version, "commit": commit, "name": f"{version}-{commit[:12]}", "path": pin}
 
 
-def _extract_digest_pairs(value, target):
-    pairs = {}
+_OCTOPUS_HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
 
-    def walk(node, depth=0):
-        if depth > 12:
+
+def _octopus_safe_rel(path):
+    if not isinstance(path, str):
+        return None
+    raw = path.strip().replace("\\", "/")
+    if not raw or raw.startswith("/"):
+        return None
+    norm = posixpath.normpath(raw)
+    if norm in ("", ".", "..") or norm.startswith("../") or norm.startswith("/"):
+        return None
+    parts = Path(norm).parts
+    if not parts or any(p in ("", ".", "..") for p in parts):
+        return None
+    return norm
+
+
+def _octopus_clean_digest_map(node):
+    if not isinstance(node, dict) or not node:
+        return None
+    out = {}
+    for key, item in node.items():
+        rel = _octopus_safe_rel(key)
+        if not rel or re.fullmatch(r"-?\d+", rel):
+            return None
+        if isinstance(item, str) and _OCTOPUS_HEX64.fullmatch(item.strip()):
+            out[rel] = item.strip().lower()
+        elif isinstance(item, dict) and (
+                "/" in rel or "." in rel):
+            digest = next((item[k].strip().lower() for k in ("sha256", "digest", "hash", "checksum")
+                           if isinstance(item.get(k), str) and _OCTOPUS_HEX64.fullmatch(item[k].strip())), None)
+            if digest is None:
+                return None
+            out[rel] = digest
+        else:
+            return None
+    return out
+
+
+def _parse_octopus_digest_spec(value):
+    """解析 UPSTREAM_SHA256/UPSTREAM_SHA256_VARIANTS 的多种登记形态（含真实锁定脚本版本）。"""
+    result = {"defaults": [], "indexed": {}, "path_variants": {}}
+
+    def add_default(mapping):
+        if mapping and mapping not in result["defaults"]:
+            result["defaults"].append(mapping)
+
+    def add_indexed(index, mapping):
+        if mapping and mapping not in result["indexed"].setdefault(str(index), []):
+            result["indexed"][str(index)].append(mapping)
+
+    def walk(node, index=None, depth=0):
+        if node is None or depth > 12:
+            return
+        clean = _octopus_clean_digest_map(node)
+        if clean is not None:
+            if index is None:
+                add_default(clean)
+            else:
+                add_indexed(index, clean)
             return
         if isinstance(node, dict):
-            # 直接映射：相对路径 -> sha256 或 {sha256: ...}
+            wrapper = False
             for key, item in node.items():
-                if not isinstance(key, str):
+                if isinstance(key, str) and key.strip().lower() in (
+                        "files", "hashes", "digests", "checksums", "upstream", "sha256", "sha256_variants", "variants"):
+                    walk(item, index, depth + 1)
+                    wrapper = True
+            for key, item in node.items():
+                if isinstance(key, int) or (isinstance(key, str) and re.fullmatch(r"-?\d+", key.strip())):
+                    idx = str(int(key)) if isinstance(key, int) or key.strip().lstrip("-").isdigit() else str(key)
+                    if isinstance(item, list) and all(isinstance(entry, dict) for entry in item):
+                        for entry in item:
+                            walk(entry, idx, depth + 1)
+                    else:
+                        walk(item, idx, depth + 1)
+                    wrapper = True
+            for key, item in node.items():
+                rel = _octopus_safe_rel(key) if isinstance(key, str) else None
+                if not rel:
                     continue
-                key_low = key.strip().lower()
-                if isinstance(item, str) and re.fullmatch(r"[0-9a-fA-F]{64}", item.strip()) and (
-                        "/" in key or "." in key):
-                    rel = posixpath.normpath(key.replace("\\", "/")).lstrip("./")
-                    if rel and not rel.startswith("../") and not key.startswith("/"):
-                        pairs[rel] = item.strip().lower()
-                elif isinstance(item, dict) and ("/" in key or "." in key):
-                    for dk in ("sha256", "digest", "hash", "checksum"):
-                        dv = item.get(dk)
-                        if isinstance(dv, str) and re.fullmatch(r"[0-9a-fA-F]{64}", dv.strip()):
-                            rel = posixpath.normpath(key.replace("\\", "/")).lstrip("./")
-                            if rel and not rel.startswith("../") and not key.startswith("/"):
-                                pairs[rel] = dv.strip().lower()
-                            break
-                elif isinstance(item, dict) and key_low in ("files", "hashes", "digests", "checksums", "upstream", "sha256"):
-                    walk(item, depth + 1)
-                elif isinstance(item, list) and key_low in ("files", "hashes", "digests", "checksums", "upstream"):
-                    walk(item, depth + 1)
+                variants = None
+                if isinstance(item, list) and item and all(
+                        isinstance(entry, str) and _OCTOPUS_HEX64.fullmatch(entry.strip()) for entry in item):
+                    variants = {str(i): entry.strip().lower() for i, entry in enumerate(item)}
+                elif isinstance(item, dict) and item and all(
+                        re.fullmatch(r"-?\d+", str(k).strip()) and isinstance(v, str) and _OCTOPUS_HEX64.fullmatch(v.strip())
+                        for k, v in item.items()):
+                    variants = {str(int(str(k).strip())): v.strip().lower() for k, v in item.items()}
+                if variants:
+                    result["path_variants"].setdefault(rel, {}).update(variants)
+                    wrapper = True
+            if not wrapper:
+                for item in node.values():
+                    if isinstance(item, (dict, list)):
+                        walk(item, index, depth + 1)
         elif isinstance(node, list):
-            for item in node:
-                if isinstance(item, dict):
-                    path = item.get("path") or item.get("file") or item.get("name")
-                    digest = item.get("sha256") or item.get("digest") or item.get("hash") or item.get("checksum")
-                    if (isinstance(path, str) and isinstance(digest, str)
-                            and re.fullmatch(r"[0-9a-fA-F]{64}", digest.strip())
-                            and ("/" in path or "." in path)):
-                        rel = posixpath.normpath(str(path).replace("\\", "/")).lstrip("./")
-                        if rel and not rel.startswith("../") and not str(path).startswith("/"):
-                            pairs[rel] = digest.strip().lower()
-                    walk(item, depth + 1)
+            if node and all(isinstance(entry, dict) for entry in node):
+                for i, entry in enumerate(node):
+                    walk(entry, index if index is not None else str(i), depth + 1)
+            else:
+                for entry in node:
+                    walk(entry, index, depth + 1)
 
-    def commit_matches(node):
-        if not isinstance(node, dict):
-            return False
-        for key in ("commit", "sha", "upstream_commit", "ref", "tag"):
-            val = node.get(key)
-            if isinstance(val, str) and target.lower() in val.strip().lower():
-                return True
-        return False
-
-    if isinstance(value, dict):
-        # 结构 A：{commit: {...}} 或 {commit: {"files": {...}}}
-        for key, item in value.items():
-            if isinstance(key, str) and target.lower() in key.strip().lower():
-                walk(item)
-        if not pairs:
-            # 结构 B：{"commit": commit, "files": {...}}
-            def find_commit(node, depth=0):
-                if depth > 8:
-                    return
-                if isinstance(node, dict):
-                    if commit_matches(node):
-                        walk(node)
-                    for item in node.values():
-                        if isinstance(item, (dict, list)):
-                            find_commit(item, depth + 1)
-                elif isinstance(node, list):
-                    for item in node:
-                        find_commit(item, depth + 1)
-            find_commit(value)
-        if not pairs:
-            # 结构 C：登记表按文件记录且单提交；只在确有目标提交登记时接受
-            text = json.dumps(value, ensure_ascii=False)
-            if target.lower() in text.lower():
-                walk(value)
-    elif isinstance(value, list):
-        for item in value:
-            if commit_matches(item):
-                walk(item)
-                if pairs:
-                    break
-    return pairs
+    walk(value)
+    return result
 
 
-def _parse_upstream_commits(locked_root, commit):
+def _octopus_registry_values(locked_root):
     plugin = _locked_script_path(locked_root, "lib", "council-plugin.py")
     if plugin is None:
         raise RuntimeError("锁定脚本缺少 lib/council-plugin.py，无法核对固定插件 UPSTREAM_COMMITS 登记")
@@ -4125,32 +4329,293 @@ def _parse_upstream_commits(locked_root, commit):
         tree = ast.parse(source)
     except (OSError, UnicodeError, SyntaxError) as exc:
         raise RuntimeError(f"锁定插件 UPSTREAM_COMMITS 无法解析：{exc}") from None
-    registry = None
+    wanted = {"UPSTREAM_COMMITS", "UPSTREAM_SHA256", "UPSTREAM_SHA256_VARIANTS"}
+    values = {}
     for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "UPSTREAM_COMMITS" for t in node.targets):
-            target = node.value
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "UPSTREAM_COMMITS":
-            target = node.value
-        else:
-            continue
-        try:
-            registry = ast.literal_eval(target)
-        except (ValueError, TypeError):
-            registry = None
-            break
+        names = []
+        value_node = None
+        if isinstance(node, ast.Assign):
+            names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            value_node = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names = [node.target.id]
+            value_node = node.value
+        for name in names:
+            if name not in wanted:
+                continue
+            try:
+                values[name] = ast.literal_eval(value_node) if value_node is not None else None
+            except (ValueError, TypeError, SyntaxError):
+                values[name] = None
+    return values
+
+
+def _octopus_match_commit(registry, commit):
+    commit = str(commit or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        return None, None
+    if isinstance(registry, dict):
+        for key, value in registry.items():
+            key_s = str(key).strip().lower()
+            if key_s == commit or (len(key_s) >= 12 and key_s in commit):
+                return value, key_s
+    elif isinstance(registry, list):
+        for item in registry:
+            if not isinstance(item, dict):
+                continue
+            for field in ("commit", "sha", "upstream_commit", "ref", "tag"):
+                val = item.get(field)
+                if isinstance(val, str) and val.strip().lower() == commit:
+                    return item, commit
+    return None, None
+
+
+def _exercise_octopus_digest_sets(value, index=None):
+    parsed = _parse_octopus_digest_spec(value)
+    maps = []
+    if index is not None:
+        keys = [str(index)]
+        if isinstance(index, int) or (isinstance(index, str) and re.fullmatch(r"-?\d+", index.strip())):
+            keys = [str(int(index))]
+        for key in keys:
+            maps.extend(parsed["indexed"].get(key, []))
+    if not maps:
+        maps.extend(parsed["defaults"])
+    # path_variants: select the digest group index per path
+    if parsed["path_variants"]:
+        idx_key = str(index) if index is not None else "0"
+        override = {}
+        for rel, variants in parsed["path_variants"].items():
+            if idx_key in variants:
+                override[rel] = variants[idx_key]
+            elif len(variants) == 1:
+                override[rel] = next(iter(variants.values()))
+        if override:
+            if maps:
+                maps = [{**m, **override} for m in maps]
+            else:
+                maps = [override]
+    return maps
+
+
+def _parse_upstream_commits(locked_root, commit):
+    values = _octopus_registry_values(locked_root)
+    registry = values.get("UPSTREAM_COMMITS")
     if registry is None:
         raise RuntimeError("锁定插件未登记可核验的 UPSTREAM_COMMITS 表（Fail-Closed）")
-    pairs = _extract_digest_pairs(registry, commit)
-    if not pairs:
+    entry, matched_key = _octopus_match_commit(registry, commit)
+    if entry is None:
         raise RuntimeError(f"octopus-pin.json 指向未登记或缺少文件摘要的 UPSTREAM_COMMITS：{commit[:12]}")
-    for rel in pairs:
-        if not rel or rel.startswith("/") or ".." in Path(rel).parts:
-            raise RuntimeError(f"UPSTREAM_COMMITS 含不安全路径：{rel}")
-    return pairs
+    version = None
+    index = None
+    direct_entry_map = _octopus_clean_digest_map(entry)
+    if direct_entry_map is not None:
+        sets = [direct_entry_map]
+    elif isinstance(entry, dict):
+        version = entry.get("version") or entry.get("plugin_version")
+        index = entry.get("digest_group", entry.get("group", entry.get("variant")))
+        sets = _exercise_octopus_digest_sets(entry, index)
+        if not sets:
+            sets = _exercise_octopus_digest_sets(entry.get("files") or entry.get("digests"), index)
+    elif isinstance(entry, (tuple, list)) and entry:
+        version = str(entry[0]) if entry[0] is not None else None
+        if len(entry) > 1:
+            index = entry[1]
+        sets = []
+    elif isinstance(entry, str):
+        version = entry or None
+        sets = []
+    else:
+        sets = []
+    base_maps = _exercise_octopus_digest_sets(values.get("UPSTREAM_SHA256"), index)
+    variant_maps = _exercise_octopus_digest_sets(values.get("UPSTREAM_SHA256_VARIANTS"), index)
+    if index is not None and not variant_maps:
+        # 某些登记使用版本号作为变体键
+        variant_maps = _exercise_octopus_digest_sets(values.get("UPSTREAM_SHA256_VARIANTS"), version)
+    combined = []
+    if base_maps and variant_maps:
+        for base in base_maps:
+            for variant in variant_maps:
+                combined.append({**base, **variant})
+    elif variant_maps:
+        combined.extend(variant_maps)
+    elif base_maps:
+        combined.extend(base_maps)
+    if not sets:
+        sets = combined
+    elif variant_maps or base_maps:
+        # 直接登记与摘要表并存时也核对摘要表
+        sets = sets or combined
+    if not sets:
+        raise RuntimeError(f"octopus-pin.json 指向未登记或缺少文件摘要的 UPSTREAM_COMMITS：{commit[:12]}")
+    # 去重并校验路径/摘要格式
+    unique = []
+    for digest_map in sets:
+        clean = {}
+        for rel, digest in digest_map.items():
+            safe = _octopus_safe_rel(rel)
+            if not safe or not isinstance(digest, str) or not _OCTOPUS_HEX64.fullmatch(digest.strip()):
+                raise RuntimeError(f"UPSTREAM_COMMITS 含不安全路径或无效摘要：{rel}")
+            clean[safe] = digest.strip().lower()
+        if clean and clean not in unique:
+            unique.append(clean)
+    if not unique:
+        raise RuntimeError(f"octopus-pin.json 指向未登记或缺少文件摘要的 UPSTREAM_COMMITS：{commit[:12]}")
+    return {"version": str(version).strip() if version else None, "commit": commit, "sets": unique}
+
+
+def _octopus_agent_home(agent_home=None):
+    if agent_home is not None:
+        return Path(agent_home)
+    if AGENT_USER:
+        try:
+            return Path(pwd.getpwnam(AGENT_USER).pw_dir)
+        except KeyError:
+            raise RuntimeError(f"宿主模型用户不存在：{AGENT_USER}（Fail-Closed）") from None
+    return Path(os.environ.get("HOME") or str(Path.home()))
+
+
+def _scan_octopus_tree(root):
+    """逐级 O_NOFOLLOW 读取固定插件完整目录树；拒符号链接、非常规文件与超限。"""
+    files = {}
+    total = [0]
+
+    def rec(dfd, prefix):
+        try:
+            with os.scandir(dfd) as it:
+                entries = sorted(list(it), key=lambda e: e.name)
+        except OSError as exc:
+            raise RuntimeError(f"固定 Octopus 插件副本无法读取：{'/'.join(prefix) or root}（{exc}）") from None
+        for entry in entries:
+            name = entry.name
+            if name in ("", ".", "..") or "/" in name or "\0" in name:
+                raise RuntimeError(f"固定 Octopus 插件副本包含非法文件名：{name!r}")
+            rel = "/".join([*prefix, name])
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError as exc:
+                raise RuntimeError(f"固定 Octopus 插件文件无法访问：{rel}（{exc}）") from None
+            if stat.S_ISLNK(st.st_mode):
+                raise RuntimeError(f"固定 Octopus 插件副本含符号链接：{rel}")
+            if stat.S_ISDIR(st.st_mode):
+                try:
+                    nfd = os.open(name, _DIR_FLAGS, dir_fd=dfd)
+                except OSError as exc:
+                    raise RuntimeError(f"固定 Octopus 插件目录无法读取：{rel}（{exc}）") from None
+                try:
+                    rec(nfd, [*prefix, name])
+                finally:
+                    os.close(nfd)
+            elif stat.S_ISREG(st.st_mode):
+                if st.st_nlink != 1:
+                    raise RuntimeError(f"固定 Octopus 插件文件存在多重硬链接：{rel}")
+                if st.st_size > 16 * 1024 * 1024:
+                    raise RuntimeError(f"固定 Octopus 插件文件超过大小上限：{rel}")
+                total[0] += st.st_size
+                if total[0] > 64 * 1024 * 1024 or len(files) >= 4000:
+                    raise RuntimeError("固定 Octopus 插件副本超过大小或文件数上限")
+                try:
+                    ffd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
+                except OSError as exc:
+                    raise RuntimeError(f"固定 Octopus 插件文件无法读取：{rel}（{exc}）") from None
+                with os.fdopen(ffd, "rb") as fh:
+                    data = fh.read(16 * 1024 * 1024 + 1)
+                if len(data) > 16 * 1024 * 1024:
+                    raise RuntimeError(f"固定 Octopus 插件文件超过大小上限：{rel}")
+                files[rel] = {"data": data, "executable": bool(st.st_mode & 0o111)}
+            else:
+                raise RuntimeError(f"固定 Octopus 插件副本含非常规文件：{rel}")
+
+    try:
+        root_fd = _walk_nofollow(Path(root))
+    except OSError as exc:
+        raise RuntimeError(f"固定 Octopus 插件副本缺失或路径不安全：{root}（{exc}）") from None
+    try:
+        rec(root_fd, [])
+    finally:
+        os.close(root_fd)
+    return files
+
+
+def _verify_octopus_tree(files, sets, pin):
+    matched = None
+    first_problem = None
+    for digest_map in sets:
+        problem = None
+        for rel, expected in sorted(digest_map.items()):
+            entry = files.get(rel)
+            if entry is None:
+                problem = f"固定 Octopus 插件文件缺失：{rel}"
+            elif hashlib.sha256(entry["data"]).hexdigest() != expected:
+                problem = f"固定 Octopus 插件摘要与 UPSTREAM_COMMITS 不符：{rel}"
+            if problem:
+                break
+        if problem is None:
+            matched = digest_map
+            break
+        first_problem = first_problem or problem
+    if matched is None:
+        raise RuntimeError(first_problem or "固定 Octopus 插件摘要与 UPSTREAM_COMMITS 不符")
+    manifest = files.get(".claude-plugin/plugin.json")
+    if manifest is None:
+        raise RuntimeError("固定 Octopus 插件副本缺少 .claude-plugin/plugin.json")
+    try:
+        metadata = json.loads(manifest["data"].decode("utf-8"))
+    except (ValueError, UnicodeError):
+        raise RuntimeError("固定 Octopus 插件清单 .claude-plugin/plugin.json 无法解析") from None
+    if not isinstance(metadata, dict):
+        raise RuntimeError("固定 Octopus 插件清单不是 JSON 对象")
+    manifest_version = metadata.get("version") or metadata.get("plugin_version")
+    if not isinstance(manifest_version, str) or not manifest_version.strip():
+        raise RuntimeError("固定 Octopus 插件清单缺少版本")
+    if manifest_version.strip() != pin["version"]:
+        raise RuntimeError(
+            f"固定 Octopus 插件清单版本 {manifest_version.strip()!r} 与 pin {pin['version']!r} 不一致")
+    return matched
+
+
+def _offline_providers_config(project_root, agent_home):
+    """读取并核验离线沙箱所需插件全局配置：优先宿主全局配置，缺失/不可读时回退讨论项目副本。"""
+    candidates = [
+        Path(agent_home) / ".claude-octopus" / "config" / "providers.json",
+        Path(project_root) / ".claude" / "octopus-providers.json",
+    ]
+    problems = []
+    for candidate in candidates:
+        try:
+            st = candidate.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            problems.append(f"{candidate}（{exc}）")
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"插件全局配置不是普通文件：{candidate}（Fail-Closed）")
+        if st.st_size > 1024 * 1024:
+            raise RuntimeError(f"插件全局配置超过大小上限：{candidate}（Fail-Closed）")
+        try:
+            fd = os.open(str(candidate), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            with os.fdopen(fd, "rb") as fh:
+                data = fh.read(1024 * 1024 + 1)
+        except OSError as exc:
+            problems.append(f"{candidate}（{exc}）")
+            continue
+        if len(data) > 1024 * 1024:
+            raise RuntimeError(f"插件全局配置超过大小上限：{candidate}（Fail-Closed）")
+        try:
+            value = json.loads(data.decode("utf-8"))
+        except (ValueError, UnicodeError) as exc:
+            raise RuntimeError(f"插件全局配置不是有效 JSON：{candidate}（{exc}）") from None
+        if not isinstance(value, dict) or not value:
+            raise RuntimeError(f"插件全局配置格式无效：{candidate}（Fail-Closed）")
+        return {"data": data, "source": str(candidate)}
+    raise RuntimeError(
+        "离线沙箱缺少已核验的插件全局配置 providers.json（离线预检/入口将无法启动，Fail-Closed）："
+        + ("；".join(problems) if problems else "全局配置与项目副本均不存在"))
 
 
 def offline_octopus_plugin_info(project_root=None, locked_root=None, agent_home=None):
-    """复用锁定脚本契约核对固定 Octopus 副本；未启用固定副本的历史锁定返回 None。"""
+    """复用锁定脚本契约核对固定 Octopus 完整副本；未启用固定副本的历史锁定返回 None。"""
     project_root = Path(project_root) if project_root is not None else Path(HOME)
     locked_root = Path(locked_root) if locked_root is not None else Path(REVIEW_SCRIPTS_DIR)
     env_file = _locked_script_path(locked_root, "lib", "council-env.sh")
@@ -4166,104 +4631,58 @@ def offline_octopus_plugin_info(project_root=None, locked_root=None, agent_home=
         if pinned_contract:
             raise RuntimeError("锁定脚本要求固定插件副本，但讨论目录缺少 .claude/octopus-pin.json")
         return None
-    if not pinned_contract and env_file is not None:
-        # 旧锁定脚本不读取固定配置；不额外要求副本，但配置存在时仍按登记表核对。
-        pass
-    pairs = _parse_upstream_commits(locked_root, pin["commit"])
-    if agent_home is None:
-        user = _offline_role_user("host")
-        if user is not None:
-            agent_home = Path(user.pw_dir)
-        else:
-            agent_home = Path(os.environ.get("HOME") or str(Path.home()))
-    pinned_dir = Path(agent_home) / ".claude-octopus" / "pinned" / pin["name"]
-    try:
-        root_fd = _walk_nofollow(pinned_dir)
-    except OSError as exc:
-        raise RuntimeError(f"固定 Octopus 插件副本缺失或路径不安全：{pinned_dir}（{exc}）") from None
-    try:
-        for rel, expected in sorted(pairs.items()):
-            parts = Path(rel).parts
-            if not parts or any(p in ("", ".", "..") for p in parts):
-                raise RuntimeError(f"固定插件文件路径无效：{rel}")
-            dfd = os.dup(root_fd)
-            try:
-                for directory in parts[:-1]:
-                    nfd = os.open(directory, _DIR_FLAGS, dir_fd=dfd)
-                    os.close(dfd)
-                    dfd = nfd
-                fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
-                with os.fdopen(fd, "rb") as fh:
-                    st = os.fstat(fh.fileno())
-                    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-                        raise RuntimeError(f"固定插件文件不是普通文件：{rel}")
-                    data = fh.read(16 * 1024 * 1024 + 1)
-                if len(data) > 16 * 1024 * 1024:
-                    raise RuntimeError(f"固定插件文件超过大小上限：{rel}")
-                digest = hashlib.sha256(data).hexdigest()
-                if digest != expected:
-                    raise RuntimeError(f"固定 Octopus 插件摘要与 UPSTREAM_COMMITS 不符：{rel}")
-            except OSError as exc:
-                raise RuntimeError(f"固定 Octopus 插件文件缺失或不可读：{rel}（{exc}）") from None
-            finally:
-                try:
-                    os.close(dfd)
-                except OSError:
-                    pass
-    finally:
-        os.close(root_fd)
-    return {**pin, "files": sorted(pairs), "source": pinned_dir, "digests": pairs}
+    agent_home = _octopus_agent_home(agent_home)
+    contract = _parse_upstream_commits(locked_root, pin["commit"])
+    if contract.get("version") and contract["version"] != pin["version"]:
+        raise RuntimeError(
+            f"octopus-pin.json 版本 {pin['version']!r} 与 UPSTREAM_COMMITS 登记版本 {contract['version']!r} 不一致")
+    pinned_dir = agent_home / ".claude-octopus" / "pinned" / pin["name"]
+    files = _scan_octopus_tree(pinned_dir)
+    matched = _verify_octopus_tree(files, contract["sets"], pin)
+    return {**pin, "files": sorted(files), "source": pinned_dir, "digests": matched}
 
 
 def prepare_offline_octopus_plugin(run_id, project_root=None, locked_root=None, agent_home=None):
-    """将已核验的最小固定插件文件复制为调度器只读副本，供 bwrap 只读挂入隔离 HOME。"""
+    """将已核验的固定插件完整目录与全局配置复制为调度器只读副本，供 bwrap 只读挂入隔离 HOME。"""
+    project_root = Path(project_root) if project_root is not None else Path(HOME)
     info = offline_octopus_plugin_info(project_root=project_root, locked_root=locked_root, agent_home=agent_home)
     if info is None:
         return None
+    agent_home = _octopus_agent_home(agent_home)
+    providers = _offline_providers_config(project_root, agent_home)
     root = _offline_private_root("offline-bin", f"{run_id}-octopus")
     if root.exists() or root.is_symlink():
         shutil.rmtree(root, ignore_errors=True)
     root.mkdir(parents=True, mode=0o755)
-    source = Path(info["source"])
-    root_fd = _walk_nofollow(source)
     try:
-        for rel in info["files"]:
-            parts = Path(rel).parts
-            target = root.joinpath(*parts)
+        plugin_root = root / "plugin"
+        plugin_root.mkdir(mode=0o755)
+        files = _scan_octopus_tree(Path(info["source"]))
+        _verify_octopus_tree(files, [info["digests"]], info)
+        for rel, entry in sorted(files.items()):
+            target = plugin_root.joinpath(*Path(rel).parts)
             target.parent.mkdir(parents=True, exist_ok=True)
-            cur = os.dup(root_fd)
-            src_fd = None
-            try:
-                for directory in parts[:-1]:
-                    nfd = os.open(directory, _DIR_FLAGS, dir_fd=cur)
-                    os.close(cur)
-                    cur = nfd
-                src_fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=cur)
-            except OSError as exc:
-                raise RuntimeError(f"固定 Octopus 插件文件无法复制：{rel}（{exc}）") from None
-            finally:
-                os.close(cur)
-            try:
-                with os.fdopen(src_fd, "rb") as fh:
-                    src_fd = None
-                    data = fh.read(16 * 1024 * 1024 + 1)
-            finally:
-                if src_fd is not None:
-                    os.close(src_fd)
-            if hashlib.sha256(data).hexdigest() != info["digests"][rel]:
-                raise RuntimeError(f"固定 Octopus 插件复制摘要不符：{rel}")
-            fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o444)
+            fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o444)
             with os.fdopen(fd, "wb") as out:
-                out.write(data)
-                os.fchmod(out.fileno(), 0o444)
-    finally:
-        os.close(root_fd)
-    for dirpath, _dirnames, _files in os.walk(root, topdown=False):
-        try:
-            os.chmod(dirpath, 0o755)
-        except OSError:
-            pass
-    return {"name": info["name"], "source": root, "version": info["version"], "commit": info["commit"]}
+                out.write(entry["data"])
+                out.flush()
+                os.fchmod(out.fileno(), 0o555 if entry["executable"] else 0o444)
+        providers_path = root / "providers.json"
+        fd = os.open(str(providers_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o444)
+        with os.fdopen(fd, "wb") as out:
+            out.write(providers["data"])
+            out.flush()
+            os.fchmod(out.fileno(), 0o444)
+        for dirpath, _dirnames, _files in os.walk(root, topdown=False):
+            try:
+                os.chmod(dirpath, 0o755)
+            except OSError:
+                pass
+    except Exception:
+        shutil.rmtree(root, ignore_errors=True)
+        raise
+    return {"name": info["name"], "source": plugin_root, "providers": providers_path,
+            "version": info["version"], "commit": info["commit"]}
 
 
 def verify_locked_scripts(scripts_dir=None, locked_dir=None):
@@ -4342,8 +4761,8 @@ def verify_locked_scripts(scripts_dir=None, locked_dir=None):
     project_root = Path(wd_scripts).parent
     info = offline_octopus_plugin_info(project_root=project_root, locked_root=locked)
     if info is not None:
-        # 配置存在但锁定脚本未声明固定副本时仍核对登记表与副本；声明固定副本则缺失/不符一律阻断。
-        pass
+        # 离线沙箱 HOME 切换为 /tmp/home 后仍须提供已核验的全局插件配置，否则预检/入口必然失败。
+        _offline_providers_config(project_root, _octopus_agent_home())
     return True
 
 
@@ -4421,8 +4840,11 @@ def _unix_http_post(sock_path, path, headers, body):
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.settimeout(10)
     try:
-        sock.connect(str(sock_path))
-        sock.sendall(raw)
+        try:
+            sock.connect(str(sock_path))
+            sock.sendall(raw)
+        except OSError:
+            return 0, b""
         chunks = []
         try:
             while True:
@@ -4442,6 +4864,141 @@ def _unix_http_post(sock_path, path, headers, body):
     if len(parts) >= 2 and parts[1].isdigit():
         status = int(parts[1])
     return status, payload
+
+
+_OFFLINE_UDS_PROBE = r'''
+import json, os, socket, sys
+sock_path, req_path, token, body, expected = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
+out = {"uid": os.getuid(), "status": 0}
+if os.getuid() != expected:
+    out["error"] = "uid-mismatch"
+    print(json.dumps(out, ensure_ascii=False))
+    sys.exit(0)
+try:
+    body_bytes = body.encode("utf-8")
+    raw = (f"POST {req_path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+           f"Content-Type: application/json\r\nContent-Length: {len(body_bytes)}\r\n"
+           f"Authorization: Bearer {token}\r\n\r\n").encode("utf-8") + body_bytes
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(5)
+    try:
+        sock.connect(sock_path)
+        sock.sendall(raw)
+        chunks = []
+        while True:
+            data = sock.recv(65536)
+            if not data:
+                break
+            chunks.append(data)
+    finally:
+        sock.close()
+    head = b"".join(chunks).partition(b"\r\n\r\n")[0]
+    first = head.split(b"\r\n", 1)[0].decode("latin1", "replace")
+    parts = first.split()
+    if len(parts) >= 2 and parts[1].isdigit():
+        out["status"] = int(parts[1])
+except OSError as exc:
+    out["error"] = str(exc)
+print(json.dumps(out, ensure_ascii=False))
+'''
+
+_OFFLINE_IDENTITY_EXEC = r'''
+import os, sys
+expected = int(sys.argv[1])
+if os.getuid() != expected:
+    sys.stderr.write(f"offline probe identity mismatch: {os.getuid()} != {expected}\n")
+    sys.exit(126)
+os.execvp(sys.argv[2], sys.argv[2:])
+'''
+
+_OFFLINE_BWRAP_EGRESS_PROBE = r'''
+import os, socket, sys
+port = int(sys.argv[1])
+try:
+    sock = socket.create_connection(("127.0.0.1", port), timeout=2)
+    sock.close()
+except OSError:
+    sys.exit(0)
+sys.stderr.write("offline sandbox allowed outbound connection to host listener\n")
+sys.exit(5)
+'''
+
+_OFFLINE_BWRAP_READONLY_PROBE = r'''
+import os, sys
+target = sys.argv[1]
+if os.path.exists(target):
+    sys.stderr.write("readonly probe target already exists\n")
+    sys.exit(4)
+try:
+    with open(target, "w", encoding="utf-8") as fh:
+        fh.write("x")
+except OSError:
+    sys.exit(0)
+try:
+    os.unlink(target)
+except OSError:
+    pass
+sys.stderr.write("offline final review workdir is writable\n")
+sys.exit(5)
+'''
+
+
+def _offline_target_name(role):
+    if role == "seat":
+        return SEAT_USER or None
+    return AGENT_USER or None
+
+
+def _offline_target_uid(role):
+    name = _offline_target_name(role)
+    if name:
+        return _offline_role_user_entry(role).pw_uid
+    return os.geteuid()
+
+
+def _run_offline_target_command(cmd, role, timeout, env=None):
+    """以目标执行身份运行探针命令；本地无 UID 隔离测试时以当前身份运行并显式核验 UID。"""
+    user = _offline_target_name(role)
+    if user:
+        try:
+            return run_agent(cmd, timeout=timeout, cwd="/", user=user,
+                             env=env if env is not None else child_env())
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(f"无法以目标身份 {user} 运行离线探针：{exc}（Fail-Closed）") from None
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                              env=env if env is not None else child_env())
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"离线探针无法执行：{exc}（Fail-Closed）") from None
+
+
+def _offline_uds_probe_status(role_for_identity, socket_path, req_path, token, body):
+    expected_uid = _offline_target_uid(role_for_identity)
+    python = "/usr/bin/python3" if Path("/usr/bin/python3").is_file() else sys.executable
+    cmd = [python, "-B", "-I", "-c", _OFFLINE_UDS_PROBE, str(socket_path), req_path, token, body, str(expected_uid)]
+    result = _run_offline_target_command(cmd, role_for_identity, 15)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()[-200:]
+        raise RuntimeError(f"离线 UDS 目标身份探针失败：{detail or f'exit {result.returncode}'}（Fail-Closed）")
+    try:
+        lines = [line for line in (result.stdout or "").splitlines() if line.strip()]
+        data = json.loads(lines[-1]) if lines else None
+    except (ValueError, UnicodeError):
+        data = None
+    if not isinstance(data, dict) or data.get("uid") != expected_uid:
+        detail = (data or {}).get("error") if isinstance(data, dict) else "输出无效"
+        raise RuntimeError(f"离线 UDS 探针未在目标身份运行：{role_for_identity}（{detail or 'UID 不匹配'}，Fail-Closed）")
+    status = data.get("status")
+    return status if type(status) is int else 0
+
+
+def _bwrap_extra_probe_enabled(bwrap_bin):
+    """仅对真实 ELF bwrap 执行内核沙箱探针；参数级单测的脚本替身不冒充真实隔离。"""
+    try:
+        with open(bwrap_bin, "rb") as fh:
+            return fh.read(4) == b"\x7fELF"
+    except OSError:
+        return False
 
 
 def verify_offline_isolation(topic, wd, *, role="host", model_config=None, proxy=None,
@@ -4499,17 +5056,50 @@ def verify_offline_isolation(topic, wd, *, role="host", model_config=None, proxy
     bwrap_bin = os.environ.get("OFFLINE_BWRAP_BIN") or "/usr/bin/bwrap"
     if not os.path.isfile(bwrap_bin) or not os.access(bwrap_bin, os.X_OK):
         raise RuntimeError(f"离线隔离要求可用的 bwrap（--unshare-user --unshare-net），未找到或不可执行：{bwrap_bin}（Fail-Closed）")
+    real_bwrap = _bwrap_extra_probe_enabled(bwrap_bin)
     if bwrap_probe:
         probe_cmd = [bwrap_bin, "--unshare-user", "--unshare-net", "--die-with-parent",
                      "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
                      "--", sys.executable, "-B", "-I", str(Path(__file__).resolve()), "--offline-bridge", "--probe"]
-        try:
-            probe = subprocess.run(probe_cmd, capture_output=True, text=True, timeout=20, env=child_env())
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise RuntimeError(f"离线隔离探针无法执行：{exc}（Fail-Closed）") from None
+        probe_role = "host" if role in ("host", "final_review") else role
+        expected_uid = _offline_target_uid(probe_role)
+        wrapped_probe = [sys.executable, "-B", "-I", "-c", _OFFLINE_IDENTITY_EXEC, str(expected_uid), *probe_cmd]
+        probe = _run_offline_target_command(wrapped_probe, probe_role, 20)
         if probe.returncode != 0:
             raise RuntimeError("离线隔离探针失败：bwrap --unshare-user --unshare-net 或 loopback 不可用："
                                + ((probe.stderr or probe.stdout or "").strip()[-200:] or f"exit {probe.returncode}") + "（Fail-Closed）")
+        if real_bwrap:
+            # 受控本地监听器验证：即使 hook/包装器全部失效，内核 netns 仍阻断宿主回环连接；终审 <wd> 真实只读。
+            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                listener.bind(("127.0.0.1", 0))
+                listener.listen(1)
+                host_port = listener.getsockname()[1]
+                egress_cmd = bwrap_offline_command(
+                    [sys.executable, "-B", "-I", "-c", _OFFLINE_BWRAP_EGRESS_PROBE, str(host_port)],
+                    wd, role=role, bridge=False, env=child_env())
+                egress_wrapped = [sys.executable, "-B", "-I", "-c", _OFFLINE_IDENTITY_EXEC,
+                                  str(expected_uid), *egress_cmd]
+                egress = _run_offline_target_command(egress_wrapped, probe_role, 20)
+                if egress.returncode != 0:
+                    raise RuntimeError("离线隔离探针失败：内核 netns 未阻断外连："
+                                       + ((egress.stderr or egress.stdout or "").strip()[-200:]
+                                          or f"exit {egress.returncode}") + "（Fail-Closed）")
+                if role == "final_review":
+                    target = Path(wd) / f".offline-readonly-probe-{secrets.token_hex(4)}"
+                    ro_cmd = bwrap_offline_command(
+                        [sys.executable, "-B", "-I", "-c", _OFFLINE_BWRAP_READONLY_PROBE, str(target)],
+                        wd, role="final_review", bridge=False, env=child_env())
+                    ro_wrapped = [sys.executable, "-B", "-I", "-c", _OFFLINE_IDENTITY_EXEC,
+                                  str(expected_uid), *ro_cmd]
+                    ro = _run_offline_target_command(ro_wrapped, probe_role, 20)
+                    if ro.returncode != 0 or target.exists():
+                        raise RuntimeError("离线隔离探针失败：终审 <wd> 在真实 bwrap 中不是只读："
+                                           + ((ro.stderr or ro.stdout or "").strip()[-200:]
+                                              or f"exit {ro.returncode}") + "（Fail-Closed）")
+            finally:
+                listener.close()
     probe_id = run_id or ("verify-" + secrets.token_hex(6))
     try:
         if role == "final_review":
@@ -4517,6 +5107,9 @@ def verify_offline_isolation(topic, wd, *, role="host", model_config=None, proxy
                                 env=os.environ)
         elif role == "host":
             prepare_offline_bin("host", probe_id, claude_bin=CLAUDE_BIN, env=os.environ)
+            if compatible_council_seats(model_config):
+                # 仅以目标执行身份探测独立席位 CLI 可用性，不在此处生成席位包装器（仅 Council 阶段需要）。
+                _resolve_offline_seat_cli(os.environ)
         else:
             prepare_offline_bin("seat", probe_id, claude_bin=CLAUDE_BIN, env=os.environ)
     except RuntimeError as exc:
@@ -4525,34 +5118,61 @@ def verify_offline_isolation(topic, wd, *, role="host", model_config=None, proxy
         cleanup_offline_bin(probe_id)
     if proxy is not None:
         bridge = OfflineInferenceBridge(proxy, f"probe-{probe_id}", wd)
-        token = None
+        tokens = []
         try:
             bridge.start()
-            for check_role in ("host", "seat") if role == "host" else (role,):
-                bridge.check_access("seat" if check_role == "seat" else "host")
-            path = "/v1/responses" if role == "final_review" else "/v1/messages"
-            policy_name = "final_review" if role == "final_review" else ("seat" if role == "seat" else "host")
-            probe_route = {"id": "offline-codex", "endpoint": os.environ.get("OFFLINE_CODEX_UPSTREAM_URL", "")} if role == "final_review" else {}
-            token = proxy.issue_token((topic or {}).get("publicId"), 0, "offline-probe", "probe", 0, 0, "probe",
-                                      "probe-model", probe_route, ttl=60, call_id=None, offline=True, tool_policy=policy_name)
-            if path == "/v1/responses":
-                body = json.dumps({"model": "probe-model", "input": "probe",
-                                   "tools": [{"type": "web_search"}]})
-            else:
-                body = json.dumps({"model": "probe-model", "messages": [{"role": "user", "content": "probe"}],
-                                   "tools": [{"name": "web_search", "input_schema": {"type": "object"}}]})
-            sock_path = bridge.socket_for("seat" if role == "seat" else "agent")
-            status, _ = _unix_http_post(sock_path, path, {"Authorization": "Bearer " + token}, body)
-            if status != 403:
-                raise RuntimeError(f"离线推理代理过滤探针未拒绝 web_search（HTTP {status}），Fail-Closed 停止")
+            role_sockets = {"host": "agent", "seat": "seat", "final_review": "agent"}
+
+            def issue_probe(policy_name):
+                path = "/v1/responses" if policy_name == "final_review" else "/v1/messages"
+                probe_route = {"id": "offline-codex", "endpoint": os.environ.get("OFFLINE_CODEX_UPSTREAM_URL", "")} if policy_name == "final_review" else {}
+                tok = proxy.issue_token((topic or {}).get("publicId"), 0, "offline-probe", "probe", 0, 0, "probe",
+                                        "probe-model", probe_route, ttl=60, call_id=None, offline=True,
+                                        tool_policy=policy_name)
+                tokens.append(tok)
+                if path == "/v1/responses":
+                    body = json.dumps({"model": "probe-model", "input": "probe",
+                                       "tools": [{"type": "web_search"}]})
+                else:
+                    body = json.dumps({"model": "probe-model", "messages": [{"role": "user", "content": "probe"}],
+                                       "tools": [{"name": "web_search", "input_schema": {"type": "object"}}]})
+                return tok, path, body
+
+            requested = [("final_review" if role == "final_review" else ("seat" if role == "seat" else "host"))]
+            if role == "host":
+                requested.append("seat")
+            for policy_name in requested:
+                identity_role = "seat" if policy_name == "seat" else "host"
+                sock_path = bridge.socket_for(role_sockets[policy_name])
+                bridge.check_access(identity_role)
+                tok, path, body = issue_probe(policy_name)
+                status = _offline_uds_probe_status(identity_role, sock_path, path, tok, body)
+                if status != 403:
+                    raise RuntimeError(
+                        f"离线推理代理目标身份过滤探针未拒绝 web_search（role={policy_name}，HTTP {status}），Fail-Closed 停止")
+            if role == "host" and SEAT_USER and AGENT_USER:
+                seat_user = _offline_role_user_entry("seat")
+                agent_user = _offline_role_user_entry("host")
+                if seat_user is not None and agent_user is not None and seat_user.pw_uid != agent_user.pw_uid:
+                    tok, path, body = issue_probe("host")
+                    denied_host = _offline_uds_probe_status(
+                        "host", bridge.socket_for("seat"), path, tok, body)
+                    if denied_host != 0:
+                        raise RuntimeError(
+                            f"离线推理桥未拒绝宿主身份连接席位端点（HTTP {denied_host}），Fail-Closed 停止")
+                    denied_seat = _offline_uds_probe_status(
+                        "seat", bridge.socket_for("agent"), path, tok, body)
+                    if denied_seat != 0:
+                        raise RuntimeError(
+                            f"离线推理桥未拒绝席位身份连接宿主端点（HTTP {denied_seat}），Fail-Closed 停止")
         except RuntimeError:
             raise
         except Exception as exc:  # noqa: BLE001
             raise RuntimeError(f"离线 UDS/代理探针失败：{exc}（Fail-Closed）") from None
         finally:
-            if token:
+            for tok in tokens:
                 try:
-                    proxy.revoke_token(token)
+                    proxy.revoke_token(tok)
                 except Exception:
                     pass
             bridge.stop()
@@ -4621,7 +5241,64 @@ def _secure_private_json(path, label, missing_ok=True):
     return value
 
 
-def _validate_stage_check_manifest(data):
+def _manifest_workdir_abs(workdir, wd=None, project_root=None):
+    if not isinstance(workdir, str) or not workdir.strip():
+        return None
+    path = Path(workdir)
+    if path.is_absolute():
+        return Path(os.path.normpath(str(path)))
+    candidates = []
+    if isinstance(project_root, str) and project_root and os.path.isabs(project_root):
+        candidates.append(Path(project_root) / path)
+    if isinstance(HOME, Path) and HOME.is_absolute():
+        candidates.append(Path(HOME) / path)
+    if wd is not None:
+        candidates.append(Path(wd) / path)
+    for candidate in candidates:
+        if candidate.is_dir():
+            return Path(os.path.normpath(str(candidate)))
+    return Path(os.path.normpath(str(candidates[0]))) if candidates else None
+
+
+def _manifest_identity_problem(data, topic=None, wd=None, *, stage=None, mode=None, guidance=None):
+    if not isinstance(data, dict):
+        return "冻结待核清单损坏或字段无效"
+    if data.get("version") != STAGE_CHECK_MANIFEST_VERSION:
+        return f"冻结待核清单版本不受支持：{data.get('version')!r}（需 {STAGE_CHECK_MANIFEST_VERSION}）"
+    if topic is not None and isinstance(topic, dict) and topic.get("publicId"):
+        try:
+            expected_topic = _topic_key(topic)
+        except KeyError:
+            expected_topic = str(topic.get("publicId") or "")
+        if data.get("topic") != expected_topic:
+            return f"冻结待核清单议题 {data.get('topic')!r} 与当前议题不一致"
+    if stage is not None and data.get("stage") != stage:
+        return f"冻结待核清单轮次 {data.get('stage')!r} 与当前轮次 {stage} 不一致"
+    if mode is not None and data.get("mode") != mode:
+        return f"冻结待核清单模式 {data.get('mode')!r} 与当前模式 {mode} 不一致"
+    if wd is not None:
+        mwork = data.get("workdir")
+        if not isinstance(mwork, str) or not mwork.strip():
+            return "冻结待核清单缺少有效工作目录"
+        resolved = _manifest_workdir_abs(mwork, wd, data.get("projectRoot"))
+        if resolved is not None and os.path.normpath(str(resolved)) != os.path.normpath(os.path.abspath(str(wd))):
+            return f"冻结待核清单工作目录 {mwork!r} 与当前工作目录 {wd} 不一致"
+    if isinstance(guidance, dict):
+        expected_final = guidance.get("finalReview")
+        expected_final = expected_final if type(expected_final) is int and expected_final > 0 else None
+        stored_final = data.get("finalReview")
+        stored_final = stored_final if type(stored_final) is int and stored_final > 0 else None
+        if stored_final != expected_final:
+            return f"冻结待核清单终审序号 {stored_final!r} 与当前重排 {expected_final!r} 不一致"
+        if data.get("mode") == "r4_resume":
+            expected_id = guidance.get("id")
+            stored_id = data.get("resumeId")
+            if (None if expected_id is None else str(expected_id)) != (None if stored_id is None else str(stored_id)):
+                return f"冻结待核清单重排身份 {stored_id!r} 与当前重排 {expected_id!r} 不一致"
+    return None
+
+
+def _validate_stage_check_manifest(data, *, topic=None, wd=None, stage=None, mode=None, guidance=None):
     if data is None:
         return None
     if not isinstance(data, dict) or not isinstance(data.get("pendingItems"), list):
@@ -4630,10 +5307,14 @@ def _validate_stage_check_manifest(data):
         if (not isinstance(item, dict) or not isinstance(item.get("id"), str)
                 or not item["id"].strip()):
             raise StageCheckManifestError("冻结待核清单条目缺少有效 ID")
+    if topic is not None:
+        problem = _manifest_identity_problem(data, topic, wd, stage=stage, mode=mode, guidance=guidance)
+        if problem:
+            raise StageCheckManifestError(problem)
     return data
 
 
-def load_stage_check_manifest(topic, wd=None, *, recover=False):
+def load_stage_check_manifest(topic, wd=None, *, recover=False, stage=None, mode=None, guidance=None):
     if not isinstance(topic, dict) or not topic.get("publicId"):
         return None
     primary = _stage_check_manifest_path(topic)
@@ -4646,7 +5327,7 @@ def load_stage_check_manifest(topic, wd=None, *, recover=False):
         primary_error = str(exc)
     if data is not None:
         try:
-            return _validate_stage_check_manifest(data)
+            return _validate_stage_check_manifest(data, topic=topic, wd=wd, stage=stage, mode=mode, guidance=guidance)
         except StageCheckManifestError as exc:
             primary_error = str(exc)
     else:
@@ -4662,7 +5343,7 @@ def load_stage_check_manifest(topic, wd=None, *, recover=False):
         backup_error = str(exc)
     if backup_data is not None:
         try:
-            valid = _validate_stage_check_manifest(backup_data)
+            valid = _validate_stage_check_manifest(backup_data, topic=topic, wd=wd, stage=stage, mode=mode, guidance=guidance)
         except StageCheckManifestError as exc:
             backup_error = str(exc)
         else:
@@ -4789,10 +5470,13 @@ def write_stage_check_snapshot(wd, stage, topic=None, manifest=None, *, mode=Non
                                         "rejectedByFinalReview") if item.get(k) is not None}
         pending.append(row)
     guidance = (topic or {}).get("resumeGuidance") if isinstance((topic or {}).get("resumeGuidance"), dict) else {}
-    note_required = manifest.get("resumeNoteRequired")
-    if note_required is None:
+    if topic is not None:
         note = guidance.get("note")
         note_required = review_stage == "r4" and isinstance(note, str) and bool(note.strip())
+    else:
+        note_required = manifest.get("resumeNoteRequired")
+        if note_required is None:
+            note_required = False
     if offline is None:
         try:
             offline = bool(resolve_offline_policy(topic or {}, wd).offline)
@@ -4801,12 +5485,19 @@ def write_stage_check_snapshot(wd, stage, topic=None, manifest=None, *, mode=Non
     clauses = None
     if isinstance(locked_clauses, dict) and isinstance(locked_clauses.get("clauses"), list):
         clauses = {"version": locked_clauses.get("version"), "clauses": locked_clauses.get("clauses")}
+    snapshot_mode = mode or manifest.get("mode") or ("r4_resume" if is_r4_resume_review(topic) else "full_review")
+    guidance_final = guidance.get("finalReview") if type(guidance.get("finalReview")) is int and guidance.get("finalReview") > 0 else None
+    snapshot_final = final_review if final_review is not None else (guidance_final if guidance_final is not None else manifest.get("finalReview"))
+    workdir_abs = Path(os.path.abspath(str(wd)))
+    project_root = os.path.abspath(str(HOME)) if isinstance(HOME, Path) and HOME.is_absolute() else None
     snapshot = {
         "version": STAGE_CHECK_MANIFEST_VERSION,
         "stage": manifest.get("stage") or review_stage,
-        "mode": mode or manifest.get("mode") or ("r4_resume" if is_r4_resume_review(topic) else "full_review"),
-        "finalReview": final_review if final_review is not None else manifest.get("finalReview"),
-        "workdir": manifest.get("workdir"),
+        "mode": snapshot_mode,
+        "finalReview": snapshot_final,
+        "resumeId": guidance.get("id") if snapshot_mode == "r4_resume" else manifest.get("resumeId"),
+        "workdir": str(workdir_abs),
+        "projectRoot": project_root,
         "reportFile": manifest.get("reportFile"),
         "reportVersion": manifest.get("reportVersion"),
         "resumeNoteRequired": bool(note_required),
@@ -4892,7 +5583,7 @@ def _load_objections_items(wd, topic):
 
 
 def freeze_stage_check_manifest(wd, stage, topic, *, affected=None, will_clear=True,
-                                guidance=None, manifest_required=True):
+                                guidance=None, manifest_required=True, preserve_pending=None):
     """在清理 r4.json/本轮普通异议前冻结逐项待核项，固化 B-<seat>-<n>/O-<shortId>/FR-<seq>。"""
     wd = Path(wd)
     topic = topic if isinstance(topic, dict) else {}
@@ -5011,6 +5702,25 @@ def freeze_stage_check_manifest(wd, stage, topic, *, affected=None, will_clear=T
     else:
         final_review = None
 
+    if preserve_pending:
+        preserved = []
+        seen = {p["id"] for p in pending if isinstance(p, dict) and isinstance(p.get("id"), str)}
+        for item in preserve_pending:
+            if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"].strip():
+                continue
+            ident = item["id"]
+            if ident in seen:
+                continue
+            row = {k: item.get(k) for k in (
+                "id", "kind", "seat", "seatLabel", "location", "fingerprint", "shortId",
+                "objectionId", "finalReview", "rejectedByFinalReview") if item.get(k) is not None}
+            if not row.get("kind"):
+                row["kind"] = "strong"
+            preserved.append(row)
+            seen.add(ident)
+        # 保持历史冻结项在前、新发现项在后，避免重排时丢失尚未闭环的待核项。
+        pending = preserved + pending
+
     draft_key = DRAFT_STAGE_FOR_REVIEW.get(review_stage, "rev3")
     draft_result = load_result(wd, draft_key) or {}
     report_file = draft_result.get("report_file") if isinstance(draft_result.get("report_file"), str) else None
@@ -5038,8 +5748,10 @@ def freeze_stage_check_manifest(wd, stage, topic, *, affected=None, will_clear=T
         "frozenAt": now_iso(),
         "affected": sorted(affected_set),
         "finalReview": final_review,
+        "resumeId": guidance.get("id") if mode == "r4_resume" else None,
         "previousStage": prev_stage,
         "workdir": workdir_rel,
+        "projectRoot": os.path.abspath(str(HOME)) if isinstance(HOME, Path) and HOME.is_absolute() else None,
         "reportFile": report_file,
         "reportVersion": report_version,
         "resumeNoteRequired": resume_note_required,
@@ -5316,12 +6028,17 @@ def validate_council_materials(wd, stage, *, context_files=None, command_text=""
             if not isinstance(mwork, str) or not mwork.strip():
                 add("冻结待核清单缺少有效工作目录")
             else:
-                try:
-                    actual_rel = os.path.relpath(str(wd_abs), os.path.abspath(str(HOME)))
-                except (OSError, ValueError):
-                    actual_rel = str(wd_abs)
-                if os.path.normpath(mwork) not in (os.path.normpath(actual_rel), os.path.normpath(str(wd_abs))):
-                    add(f"冻结待核清单工作目录 {mwork!r} 与本次校验目录 {actual_rel!r} 不一致")
+                actual_abs = Path(os.path.abspath(str(wd_abs)))
+                resolved = _manifest_workdir_abs(mwork, actual_abs, manifest.get("projectRoot"))
+                workdir_ok = resolved is not None and os.path.normpath(str(resolved)) == os.path.normpath(str(actual_abs))
+                if not workdir_ok and not Path(mwork).is_absolute():
+                    rel_actual = os.path.relpath(str(actual_abs), os.path.abspath(str(HOME))) if isinstance(HOME, Path) and HOME.is_absolute() else ""
+                    norm_actual = os.path.normpath(str(actual_abs))
+                    norm_mwork = os.path.normpath(mwork)
+                    workdir_ok = (norm_mwork == norm_actual or norm_mwork == os.path.normpath(rel_actual)
+                                  or norm_actual.endswith(os.sep + norm_mwork))
+                if not workdir_ok:
+                    add(f"冻结待核清单工作目录 {mwork!r} 与本次校验目录 {str(actual_abs)!r} 不一致")
             mreport = manifest.get("reportFile")
             if not isinstance(mreport, str) or not mreport.strip():
                 add("冻结待核清单缺少有效工作稿身份 reportFile")
@@ -13626,6 +14343,7 @@ class Worker:
                     except OSError:
                         pass
 
+            preflight_run_id = None
             try:
                 failure = ""
                 try:
@@ -13651,6 +14369,7 @@ class Worker:
                     # TMPDIR 须作为 /usr/bin/env 的赋值参数；先插入再包裹 bwrap，避免 bwrap 首参遇到非选项。
                     if manual and manual.get("tmpdir"):
                         launch.insert(1, f"TMPDIR={manual['tmpdir']}")
+                    preflight_run_id = None
                     if offline_preflight:
                         extra_writable = []
                         if manual:
@@ -13658,7 +14377,10 @@ class Worker:
                                 extra_writable.append(manual["tmpdir"])
                             if manual.get("task_root"):
                                 extra_writable.append(manual["task_root"])
-                        launch = bwrap_offline_command(launch, wd, role="host", extra_writable=extra_writable, bridge=False)
+                        preflight_run_id = f"preflight-{stage}-{secrets.token_hex(5)}"
+                        preflight_plugin = prepare_offline_octopus_plugin(preflight_run_id)
+                        launch = bwrap_offline_command(launch, wd, role="host", extra_writable=extra_writable,
+                                                       bridge=False, octopus_plugin=preflight_plugin)
                     if manual and "opencode" in manual.get("providers", ()):
                         assignments = ["SOTA_PREFLIGHT_MANUAL=1", *preflight_control_assignments()]
                         if manual.get("opencode_wrapper"):
@@ -13676,11 +14398,15 @@ class Worker:
                         # 非敏感控制变量单独列入白名单。
                         launch = interpretation_agent_command(
                             launch, preflight_control_assignments(), standalone_opencode=True)
-                    r = run_agent(launch, timeout=timeout_sec, cwd=str(HOME), env=child,
-                                  cancelled=(manual.get("cancelled") if manual else None),
-                                  cleanup_timeout=cleanup_timeout,
-                                  deadline=(manual.get("deadline") if manual and manual.get("deadline")
-                                            else attempt_deadline))
+                    try:
+                        r = run_agent(launch, timeout=timeout_sec, cwd=str(HOME), env=child,
+                                      cancelled=(manual.get("cancelled") if manual else None),
+                                      cleanup_timeout=cleanup_timeout,
+                                      deadline=(manual.get("deadline") if manual and manual.get("deadline")
+                                                else attempt_deadline))
+                    finally:
+                        if preflight_run_id:
+                            cleanup_offline_bin(preflight_run_id)
                     if manual and manual.get("cancelled") and manual["cancelled"]():
                         raise Cancelled()
                     out, code = r.stdout + r.stderr, r.returncode
@@ -13853,6 +14579,8 @@ class Worker:
                                 stage=stage, progress=self.progress(wd, current=stage, waiting=waiting))
                 self.sleep_until(until)
             finally:
+                if preflight_run_id:
+                    cleanup_offline_bin(preflight_run_id)
                 if not round_passed and round_ds_written:
                     try:
                         safe_unlink(wd, "sota", round_ds_file.name)
@@ -14040,12 +14768,14 @@ class Worker:
             if offline:
                 offline_run_id = f"{stage}-{attempt}-{secrets.token_hex(5)}"
                 host_bin = prepare_offline_bin("host", offline_run_id, claude_bin=CLAUDE_BIN)
-                seat_bin = prepare_offline_bin("seat", offline_run_id, claude_bin=CLAUDE_BIN,
-                                               codex_bin=os.environ.get("CODEX_BIN"))
+                seat_bin = None
+                if stage in ("r1", "r2", "r3", "r4") and compat_seats:
+                    seat_bin = prepare_offline_bin("seat", offline_run_id, claude_bin=CLAUDE_BIN,
+                                                   codex_bin=os.environ.get("CODEX_BIN"))
                 octopus_plugin = prepare_offline_octopus_plugin(offline_run_id)
                 offline_host_cmd = str(host_bin["claude"])
                 offline_host_dir = str(host_bin["path"])
-                offline_seat_path = str(seat_bin["claude"])
+                offline_seat_path = str(seat_bin["claude"]) if seat_bin else None
                 self.offline_seat_claude = offline_seat_path
                 offline_sandbox_path = os.pathsep.join(
                     [offline_host_dir, env.get("PATH") or "/usr/local/bin:/usr/bin:/bin"])
@@ -14075,7 +14805,13 @@ class Worker:
             if stage in ("r2", "r3", "r4", RESUME_REVISION):
                 stage_check_manifest = getattr(self, "stage_check_manifest", None)
                 if not isinstance(stage_check_manifest, dict):
-                    stage_check_manifest = load_stage_check_manifest(self.topic, wd, recover=True)
+                    expected_stage = "r4" if stage in ("r4", RESUME_REVISION) else stage
+                    topic_guidance = (self.topic or {}).get("resumeGuidance") if isinstance((self.topic or {}).get("resumeGuidance"), dict) else {}
+                    expected_mode = ("r4_resume" if stage == RESUME_REVISION or
+                                     (stage == "r4" and is_r4_resume_review(self.topic)) else "full_review")
+                    stage_check_manifest = load_stage_check_manifest(
+                        self.topic, wd, recover=True, stage=expected_stage, mode=expected_mode,
+                        guidance=topic_guidance if expected_stage == "r4" else None)
                 if stage_check_manifest is not None:
                     stage_check_snapshot = write_stage_check_snapshot(
                         wd, stage, self.topic, stage_check_manifest,
@@ -15216,25 +15952,44 @@ class Worker:
             progress["activity"].update(observed_at=now_iso(), message="正在执行任务" if activity["tools"] else "正在处理报告")
         return progress
 
+    def _r4_resume_marker_path(self):
+        topic = getattr(self, "topic", None) or {}
+        identity = hashlib.sha256(_topic_key(topic).encode()).hexdigest()
+        return STATE_DIR / f"r4-resume-{identity}.json"
+
     def _prepared_manifest_required(self, wd, guidance=None):
-        if getattr(self, "_resume_manifest_required", False):
-            return True
-        final_council = getattr(self, "final_council", None)
-        if isinstance(final_council, dict) and final_council.get("manifestRequired") is True:
-            return True
         topic = getattr(self, "topic", None) or {}
         guidance = guidance if isinstance(guidance, dict) else (topic.get("resumeGuidance") if isinstance(topic.get("resumeGuidance"), dict) else {})
         final_review = guidance.get("finalReview")
-        if type(final_review) is int and final_review > 0 and not getattr(self, "final_council", None):
+        final_review = final_review if type(final_review) is int and final_review > 0 else None
+
+        def final_record_active(record):
+            if not isinstance(record, dict) or record.get("manifestRequired") is not True:
+                return False
+            if record.get("prepared") is not True:
+                return False
+            if final_review is None or record.get("seq") != final_review:
+                return False
+            queued = topic.get("queuedAt")
+            prepared_queued = record.get("resumeQueuedAt")
+            if queued is not None and prepared_queued is not None and prepared_queued != queued:
+                return False
+            return True
+
+        if getattr(self, "_resume_manifest_required", False):
+            return True
+        final_council = getattr(self, "final_council", None)
+        if isinstance(final_council, dict) and final_record_active(final_council):
+            return True
+        if final_review is not None and not getattr(self, "final_council", None):
             try:
                 record = json.loads(self.final_council_path().read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 record = None
-            if isinstance(record, dict) and record.get("manifestRequired") is True:
+            if final_record_active(record):
                 return True
-        if topic.get("publicId"):
-            identity = hashlib.sha256(_topic_key(topic).encode()).hexdigest()
-            marker = STATE_DIR / f"r4-resume-{identity}.json"
+        if topic.get("publicId") and final_review is None:
+            marker = self._r4_resume_marker_path()
             try:
                 data = json.loads(marker.read_text(encoding="utf-8"))
             except FileNotFoundError:
@@ -15242,17 +15997,57 @@ class Worker:
             except (OSError, ValueError):
                 return True
             if isinstance(data, dict) and data.get("manifestRequired") is True:
-                return True
+                if guidance.get("id") is not None and str(data.get("id")) == str(guidance.get("id")):
+                    return True
         return False
 
-    def _load_manifest_or_error(self, wd, *, required):
+    def _load_manifest_or_error(self, wd, *, required, stage=None, mode=None, guidance=None):
         try:
-            manifest = load_stage_check_manifest(self.topic, wd, recover=True)
+            manifest = load_stage_check_manifest(self.topic, wd, recover=True, stage=stage, mode=mode,
+                                                 guidance=guidance)
         except StageCheckManifestError:
             raise
         if manifest is None and required:
             raise StageCheckManifestError("冻结待核清单缺失且无可信备份（manifestRequired=true），拒绝继续")
         return manifest
+
+    def _load_manifest_or_stale(self, wd, *, required, stage, mode, guidance):
+        """读取绑定到当前批次的清单；仅把结构完整但身份过期的旧清单作为待保留项返回，损坏仍 Fail-Closed。"""
+        try:
+            manifest = load_stage_check_manifest(self.topic, wd, recover=True, stage=stage, mode=mode,
+                                                 guidance=guidance)
+        except StageCheckManifestError as exc:
+            if required:
+                raise
+            stale = None
+            for path in (_stage_check_manifest_path(self.topic), _stage_check_manifest_backup_path(self.topic)):
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    raise StageCheckManifestError(f"冻结待核清单无法访问或损坏，拒绝静默重建：{exc}") from None
+                try:
+                    raw = _secure_private_json(path, "冻结待核清单")
+                    raw = _validate_stage_check_manifest(raw)
+                except (RuntimeError, StageCheckManifestError):
+                    raise StageCheckManifestError(f"冻结待核清单损坏或字段无效，拒绝静默重建：{exc}") from None
+                if raw is None:
+                    continue
+                identity_problem = _manifest_identity_problem(raw, self.topic, wd, stage=None, mode=None,
+                                                               guidance=None)
+                if identity_problem:
+                    raise StageCheckManifestError(f"冻结待核清单与当前议题/工作目录不符，拒绝复用：{identity_problem}")
+                stale = raw
+                break
+            if stale is None:
+                return None, None
+            if stale.get("stage") != stage:
+                stale = None
+            return None, stale
+        if manifest is None and required:
+            raise StageCheckManifestError("冻结待核清单缺失且无可信备份（manifestRequired=true），拒绝继续")
+        return manifest, None
 
     def run_stage(self, wd, stage):
         attempt = 0
@@ -15262,31 +16057,47 @@ class Worker:
         keep_objections = getattr(self, "preserve_strategy_objections", False) or (
             stage == "r4" and (self.final_council or resolve_report_type(self.topic) == "strategy")
         )
+        topic_guidance = (self.topic or {}).get("resumeGuidance") if isinstance((self.topic or {}).get("resumeGuidance"), dict) else {}
         if stage in ("r2", "r3", "r4"):
-            required_manifest = stage == "r4" and self._prepared_manifest_required(wd)
-            existing_manifest = self._load_manifest_or_error(wd, required=required_manifest)
+            expected_stage = "r4" if stage == "r4" else stage
+            expected_mode = "r4_resume" if stage == "r4" and is_r4_resume_review(self.topic) else "full_review"
+            required_manifest = stage == "r4" and self._prepared_manifest_required(wd, topic_guidance)
+            existing_manifest, stale_manifest = self._load_manifest_or_stale(
+                wd, required=required_manifest, stage=expected_stage, mode=expected_mode,
+                guidance=topic_guidance if stage == "r4" else None)
             if (isinstance(existing_manifest, dict)
-                    and existing_manifest.get("stage") == ("r4" if stage == "r4" else stage)
+                    and existing_manifest.get("stage") == expected_stage
                     and (stage != "r4" or existing_manifest.get("mode") in ("r4_resume", "full_review"))):
                 self.stage_check_manifest = existing_manifest
             elif required_manifest:
                 raise StageCheckManifestError("必需冻结待核清单缺失或与阶段不符，拒绝重新冻结以保留待核项")
             else:
+                preserve = stale_manifest.get("pendingItems") if isinstance(stale_manifest, dict) else None
                 self.stage_check_manifest = freeze_stage_check_manifest(
-                    wd, stage, self.topic, affected=affected, will_clear=not keep_objections)
+                    wd, stage, self.topic, affected=affected, will_clear=not keep_objections,
+                    preserve_pending=preserve)
         elif stage == RESUME_REVISION:
-            required_manifest = self._prepared_manifest_required(wd) or bool(getattr(self, "_resume_manifest_required", False))
+            required_manifest = (self._prepared_manifest_required(wd, topic_guidance)
+                                 or bool(getattr(self, "_resume_manifest_required", False)))
             existing_manifest = getattr(self, "stage_check_manifest", None)
-            if not (isinstance(existing_manifest, dict) and existing_manifest.get("stage") == "r4"
-                    and existing_manifest.get("mode") == "r4_resume"):
-                existing_manifest = self._load_manifest_or_error(wd, required=required_manifest)
+            if isinstance(existing_manifest, dict):
+                problem = _manifest_identity_problem(
+                    existing_manifest, self.topic, wd, stage="r4", mode="r4_resume", guidance=topic_guidance)
+                if problem:
+                    existing_manifest = None
+            stale_manifest = None
+            if not isinstance(existing_manifest, dict):
+                existing_manifest, stale_manifest = self._load_manifest_or_stale(
+                    wd, required=required_manifest, stage="r4", mode="r4_resume", guidance=topic_guidance)
             if isinstance(existing_manifest, dict) and existing_manifest.get("stage") == "r4" and existing_manifest.get("mode") == "r4_resume":
                 self.stage_check_manifest = existing_manifest
             elif required_manifest:
                 raise StageCheckManifestError("必需冻结待核清单缺失、损坏或模式不符，拒绝继续")
             else:
+                preserve = stale_manifest.get("pendingItems") if isinstance(stale_manifest, dict) else None
                 existing_manifest = freeze_stage_check_manifest(
-                    wd, RESUME_REVISION, self.topic, affected=affected, will_clear=False)
+                    wd, RESUME_REVISION, self.topic, affected=affected, will_clear=False,
+                    guidance=topic_guidance, preserve_pending=preserve)
                 self.stage_check_manifest = existing_manifest
         if stage in REVISION_RESEARCH_STAGES:
             # 同阶段内重试（含额度等待续做）复用剩余配额与 URL 快照缓存；进入下一修订阶段重新计数。
@@ -15393,6 +16204,22 @@ class Worker:
                     if stage in ("r2", "r3", "r4"):
                         clear_stage_check_manifest(self.topic)
                         self.stage_check_manifest = None
+                        if stage == "r4":
+                            # r4 正式采纳后结束本批次必需清单标记生命周期；之后因非实质交付失败重排无需 resume-r4，
+                            # 旧标记不得再要求读取已按正常流程清除的清单。
+                            self._resume_manifest_required = False
+                            try:
+                                self._r4_resume_marker_path().unlink(missing_ok=True)
+                            except OSError as exc:
+                                log(f"清理 r4 续做准备标记失败：{exc}")
+                            final_council = getattr(self, "final_council", None)
+                            if isinstance(final_council, dict) and final_council.get("manifestRequired") is True:
+                                updated = {**final_council, "manifestRequired": False}
+                                try:
+                                    _write_private_json(self.final_council_path(), updated)
+                                    self.final_council = updated
+                                except OSError as exc:
+                                    log(f"更新全员复审准备标记失败：{exc}")
                     return result
             finally:
                 self.set_busy(None)
@@ -15433,18 +16260,27 @@ class Worker:
                 raise RuntimeError(f"续做前修订缺少材料：{path}")
             if path in (original, "sota/r4-body.md"):
                 check_locked_clauses(material, getattr(self, "locked_clauses", None), path)
+        guidance = (self.topic or {}).get("resumeGuidance")
+        guidance = guidance if isinstance(guidance, dict) else {}
         manifest = getattr(self, "stage_check_manifest", None)
-        required = bool(getattr(self, "_resume_manifest_required", False)) or self._prepared_manifest_required(wd)
+        required = bool(getattr(self, "_resume_manifest_required", False)) or self._prepared_manifest_required(wd, guidance)
+        if isinstance(manifest, dict):
+            problem = _manifest_identity_problem(manifest, self.topic, wd, stage="r4", mode="r4_resume",
+                                                  guidance=guidance)
+            if problem:
+                if required:
+                    raise StageCheckManifestError(f"冻结待核清单与当前续做批次不符：{problem}")
+                manifest = None
         try:
-            loaded_manifest = load_stage_check_manifest(self.topic, wd, recover=True)
+            loaded_manifest = load_stage_check_manifest(self.topic, wd, recover=True, stage="r4",
+                                                        mode="r4_resume", guidance=guidance)
         except StageCheckManifestError:
             raise
         if loaded_manifest is not None:
             manifest = loaded_manifest
         elif required and not isinstance(manifest, dict):
             raise StageCheckManifestError("冻结待核清单缺失且无可信备份（manifestRequired=true），拒绝继续")
-        guidance = (self.topic or {}).get("resumeGuidance")
-        note = guidance.get("note") if isinstance(guidance, dict) else None
+        note = guidance.get("note")
         offline_now = bool(resolve_offline_policy(self.topic or {}, wd).offline) if self.topic else None
         problems = validate_council_materials(
             wd, "r4", manifest=manifest, require_manifest=required,
@@ -15503,8 +16339,7 @@ class Worker:
     def prepare_r4_resume(self, wd, guidance):
         if not (guidance.get("revise") or guidance.get("legacy")):
             return
-        identity = hashlib.sha256(_topic_key(self.topic).encode()).hexdigest()
-        marker = STATE_DIR / f"r4-resume-{identity}.json"
+        marker = self._r4_resume_marker_path()
         try:
             prepared = json.loads(marker.read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -15512,7 +16347,11 @@ class Worker:
         prepared_id = prepared.get("id") if isinstance(prepared, dict) else prepared
         marker_required = isinstance(prepared, dict) and prepared.get("manifestRequired") is True
         final_review = guidance.get("finalReview")
-        already_prepared = (self.final_council.get("prepared") if final_review else prepared_id == guidance["id"])
+        if final_review:
+            already_prepared = bool(self.final_council and self.final_council.get("prepared")
+                                    and self.final_council.get("seq") == final_review)
+        else:
+            already_prepared = (guidance.get("id") is not None and prepared_id == guidance.get("id"))
         retrying_prepared = bool(already_prepared)
         if already_prepared:
             self._resume_manifest_required = bool(
@@ -15560,18 +16399,24 @@ class Worker:
         # 清理 r4.json / 本轮异议前冻结逐项待核清单；随后 run_stage("r4") 直接沿用，直至 r4 采纳。
         self._resume_manifest_required = True
         existing_manifest = getattr(self, "stage_check_manifest", None)
+        if isinstance(existing_manifest, dict):
+            problem = _manifest_identity_problem(existing_manifest, self.topic, wd, stage="r4",
+                                                  mode="r4_resume", guidance=guidance)
+            if problem:
+                existing_manifest = None
+        stale_manifest = None
         if not (isinstance(existing_manifest, dict) and existing_manifest.get("stage") == "r4"
                 and existing_manifest.get("mode") == "r4_resume"):
-            try:
-                existing_manifest = load_stage_check_manifest(self.topic, wd, recover=True)
-            except StageCheckManifestError:
-                raise
+            existing_manifest, stale_manifest = self._load_manifest_or_stale(
+                wd, required=retrying_prepared, stage="r4", mode="r4_resume", guidance=guidance)
         if not (isinstance(existing_manifest, dict) and existing_manifest.get("stage") == "r4"
                 and existing_manifest.get("mode") == "r4_resume"):
             if retrying_prepared:
                 raise StageCheckManifestError("必需冻结待核清单缺失或损坏，拒绝重新冻结以减少待核项")
+            preserve = stale_manifest.get("pendingItems") if isinstance(stale_manifest, dict) else None
             existing_manifest = freeze_stage_check_manifest(
-                wd, RESUME_REVISION, self.topic, affected=stages_from("r4"), will_clear=False, guidance=guidance)
+                wd, RESUME_REVISION, self.topic, affected=stages_from("r4"), will_clear=False,
+                guidance=guidance, preserve_pending=preserve)
         self.stage_check_manifest = existing_manifest
         try:
             self.run_stage(wd, RESUME_REVISION)

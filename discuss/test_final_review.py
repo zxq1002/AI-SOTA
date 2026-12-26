@@ -1067,11 +1067,12 @@ PY
             (home / "scripts" / "codex-review.sh").write_text(review_script, encoding="utf-8")
             (home / "scripts" / "codex-review.sh").chmod(0o755)
 
-            # 受控本地替代 bwrap：严格核对隔离参数、执行 --setenv、模拟只读挂载与断网，供无 userns 的 CI 验证集成行为
+            # 参数级替身：核对 bwrap 隔离参数并原样执行内部命令，不模拟断网或只读挂载；
+            # 真实内核 netns/只读挂载/跨 UID 隔离由 test/discuss-isolation.sh 集成回归验证。
             fake_bwrap = root / "fake-bwrap"
             bwrap_log = root / "bwrap.log"
             fake_bwrap.write_text(r'''#!/usr/bin/env python3
-import json, os, stat, subprocess, sys, tempfile
+import json, os, subprocess, sys
 args = sys.argv[1:]
 if os.environ.get("OFFLINE_BWRAP_LOG"):
     open(os.environ["OFFLINE_BWRAP_LOG"], "a").write(json.dumps(args) + "\n")
@@ -1091,84 +1092,15 @@ sep = args.index("--")
 opts = args[:sep]
 inner = args[sep + 1:]
 env = dict(os.environ)
-binds = []
 i = 0
 while i < len(opts):
     if opts[i] == "--setenv" and i + 2 < len(opts):
         env[opts[i + 1]] = opts[i + 2]
         i += 3
-    elif opts[i] == "--bind" and i + 2 < len(opts):
-        binds.append((opts[i + 1], opts[i + 2]))
-        i += 3
     else:
         i += 1
-probe_only = "--probe" in inner
-relay_port = "18080"
-if "--port" in inner:
-    try:
-        relay_port = inner[inner.index("--port") + 1]
-    except IndexError:
-        pass
-if not probe_only:
-    site = tempfile.mkdtemp(prefix="fake-bwrap-site-")
-    with open(os.path.join(site, "sitecustomize.py"), "w", encoding="utf-8") as fh:
-        fh.write("""import os, socket
-_orig_connect = socket.socket.connect
-_orig_gai = socket.getaddrinfo
-_allowed = os.environ.get("FAKE_BWRAP_ALLOW_PORT", "")
-def _ok_host(host):
-    return host in ("127.0.0.1", "localhost")
-def _blocked_gai(host, port, *a, **kw):
-    if not _ok_host(str(host)):
-        raise OSError("outbound network disabled by offline sandbox")
-    return _orig_gai(host, port, *a, **kw)
-socket.getaddrinfo = _blocked_gai
-def _blocked_connect(self, address):
-    if isinstance(address, str) or self.family == socket.AF_UNIX:
-        return _orig_connect(self, address)
-    host, port = (address[0], address[1]) if isinstance(address, tuple) else (None, None)
-    if _ok_host(str(host)) and str(port) == _allowed:
-        return _orig_connect(self, address)
-    raise OSError("outbound network disabled by offline sandbox")
-socket.socket.connect = _blocked_connect
-""")
-    env["PYTHONPATH"] = site + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-    env["FAKE_BWRAP_ALLOW_PORT"] = relay_port
-workdir = None
-for key in ("--workdir", "--cd"):
-    if key in inner:
-        try:
-            workdir = inner[inner.index(key) + 1]
-        except IndexError:
-            workdir = None
-        if workdir:
-            break
-readonly = False
-restore = {}
-if workdir and os.path.isdir(workdir):
-    writable = any(os.path.abspath(dst) == os.path.abspath(workdir) for _src, dst in binds)
-    if not writable:
-        readonly = True
-        for dirpath, dirnames, filenames in os.walk(workdir, topdown=False):
-            for name in filenames:
-                p = os.path.join(dirpath, name)
-                if os.path.islink(p):
-                    continue
-                restore[p] = stat.S_IMODE(os.lstat(p).st_mode)
-                os.chmod(p, 0o444)
-            restore[dirpath] = stat.S_IMODE(os.lstat(dirpath).st_mode)
-            os.chmod(dirpath, 0o555)
-env["FAKE_BWRAP_READONLY"] = "1" if readonly else "0"
-try:
-    proc = subprocess.run(inner, env=env)
-    code = proc.returncode
-finally:
-    for path, mode in sorted(restore.items(), key=lambda item: len(item[0]), reverse=True):
-        try:
-            os.chmod(path, mode)
-        except OSError:
-            pass
-sys.exit(code)
+proc = subprocess.run(inner, env=env)
+sys.exit(proc.returncode)
 ''', encoding="utf-8")
             fake_bwrap.chmod(0o755)
 
@@ -1190,24 +1122,6 @@ token = os.environ["OPENAI_API_KEY"]
 assert base.startswith("http://127.0.0.1:"), base
 assert token and token != "upstream-secret", "沙箱内只能拿到短效令牌"
 assert not any(k in os.environ for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"))
-# 出网探针：外部地址和宿主上游端口都必须被隔离环境阻断
-network_results = []
-for host, port in (("198.51.100.1", 443), ("127.0.0.1", int(os.environ["FAKE_HOST_PORT"]))):
-    try:
-        sock = socket.create_connection((host, port), timeout=2)
-        sock.close()
-        network_results.append(True)
-    except OSError:
-        network_results.append(False)
-assert network_results == [False, False], f"出网未被阻断：{network_results}"
-workdir = args[args.index("--cd") + 1] if "--cd" in args else os.getcwd()
-try:
-    with open(os.path.join(workdir, "forbidden-write.txt"), "w", encoding="utf-8") as fh:
-        fh.write("x")
-    write_blocked = False
-except OSError:
-    write_blocked = True
-assert write_blocked, "离线终审 <wd> 必须只读"
 
 def post(payload):
     req = urllib.request.Request(base + "/v1/responses", data=json.dumps(payload).encode(),
@@ -1269,8 +1183,7 @@ emit({"type": "turn.completed", "usage": {"input_tokens": 1200, "cached_input_to
                                            "output_tokens": 90, "reasoning_output_tokens": 10}})
 open(marker_path, "w", encoding="utf-8").write(json.dumps({
     "statuses": statuses, "web": web_status, "write": write_status, "mcp": mcp_status,
-    "network": network_results, "write_blocked": write_blocked, "args": args,
-    "token_file_visible": "OFFLINE_CODEX_TOKEN_FILE" in os.environ,
+    "args": args, "token_file_visible": "OFFLINE_CODEX_TOKEN_FILE" in os.environ,
 }, ensure_ascii=False))
 ''', encoding="utf-8")
             fake_codex.chmod(0o755)
@@ -1300,8 +1213,7 @@ open(marker_path, "w", encoding="utf-8").write(json.dumps({
             env = {"ALLOW_HTTP_TEST": "1", "OFFLINE_BWRAP_BIN": str(fake_bwrap),
                    "OFFLINE_BWRAP_LOG": str(bwrap_log), "CODEX_BIN": str(fake_codex),
                    "OFFLINE_CODEX_UPSTREAM_URL": upstream_url, "OFFLINE_CODEX_API_KEY": "upstream-secret",
-                   "OFFLINE_PROXY_MARKER": str(root / "proxy.json"),
-                   "FAKE_HOST_PORT": str(upstream.server_port)}
+                   "OFFLINE_PROXY_MARKER": str(root / "proxy.json")}
             topic = {"id": 41, "publicId": "offline-final-topic", "title": "离线终审议题",
                      "body": "合成离线任务说明", "offline": True}
             result = {"report_file": "final/report.md"}
@@ -1320,8 +1232,6 @@ open(marker_path, "w", encoding="utf-8").write(json.dumps({
                 marker = json.loads((root / "proxy.json").read_text())
                 self.assertEqual(marker["statuses"], [200, 200])
                 self.assertEqual((marker["web"], marker["write"], marker["mcp"]), (403, 403, 403))
-                self.assertEqual(marker["network"], [False, False])
-                self.assertTrue(marker["write_blocked"])
                 self.assertFalse(marker["token_file_visible"])
                 self.assertEqual(len(received), 2, "被代理拒绝的检索/写入/MCP 请求不得转发上游")
                 for item in received:
