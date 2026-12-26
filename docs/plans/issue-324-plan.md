@@ -17,7 +17,7 @@
 
 - **复核模式清晰区分且现有门禁零改动**：单测验证首次 `r4`（全面复审）与续做 `r4`（增量复核）的提示与任务书差异；严格沿用既有 `verdict_quorum_met`、`check_review`、`missing_strong_objections`、`final_pass_blocked` 及 `strategy` 交付失败语义——缺少依据说明绝不能让程序忽略真实强席位否决或普通异议。
 - **修订补证提示词有界、阶段共享硬配额清晰**：修订阶段复用 `ResearchSession` 访问限制（公网 HTTPS、禁重定向、凭据隔离、退出清理）；普通争议按命题最多两轮定向补证与充分即停作为提示词和修订记录要求；程序仅对每个修订阶段的全部命题共享 `search=4`、`fetch=4` 硬上限（阶段内重试复用剩余配额，搜索与抓取各自第 5 次确定性被拒），不新增补证状态机；`r1` 预算（`12/12`）不变。
-- **离线任务多源从严判定、请求级明文推理代理与 Fail-Closed**：四源优先级冲突从严，私有锁仅完成/取消终态清理，区分普通离线场景描述；覆盖含 `draft` 的全部 10 阶段、预检与终审，进程树默认运行于 `bwrap --unshare-user --unshare-net`，配按 UID 隔离的 UDS→loopback 明文中继与**受控明文推理代理请求级过滤**（禁用不透明 CONNECT，转发前拦截服务端检索与未验证工具）；宿主保留本地工具、席位强制空工具，任一条件不满足即停止。
+- **离线任务多源从严判定、请求级明文推理代理与 Fail-Closed**：四源优先级冲突从严，私有锁仅完成/取消终态清理，区分普通离线场景描述；覆盖含 `draft` 的全部 10 阶段、预检与终审，进程树默认运行于 `bwrap --unshare-user --unshare-net`，配按 UID 隔离的 UDS→loopback 中继与**受控明文推理代理**（禁不透明 CONNECT，重序列化转发并拒服务端检索/远程 MCP/外部 URL 引用）；按 `host` / `seat` / `final_review` 三角色区分策略（终审只读绑 `<wd>` 并允许读材命令），任一条件不满足即停止。
 - **双关口覆盖必需材料三件套、宿主可达清单与一致性，零静默截断**：清理前冻结清单（排除 `affected` 将清除的旧异议，固化 `B-<seat>-<n>`/`O-<shortId>`/`FR-<seq>` 并在 `prepared` 写入 `manifestRequired` 标记），同一脱敏文件注入 `resume-r4` 及 `r2`/`r3`/`r4` 并由 `build_prompt` 内联给宿主；双关口共享校验器执行 32 KiB 预算、三件套齐全非空与错轮拦截、结构字段、逐项映射、原文/快照定位及旧版引用校验；严禁静默截断。
 - **历史兼容与终审完整度 100% 保持**：严格区分「必需工作稿身份与三件套齐全非空」（刚性阻断）与「可选历史元数据」（缺失时安全降级）；摘要/比较表/正文冲突与重大新异议具备完整回归用例；Codex 独立终审继续完整读取全部必读材料并保持原 SHA-256 与逐项异议对账规则。
 
@@ -84,7 +84,7 @@ flowchart LR
 - **信任、隔离与模型推理通信边界**：
   - `EXA_API_KEY` 保留在 `_WORKER_ONLY_ENV`，绝不进入模型子进程、CLI 参数或 `--settings`；短效检索令牌在每次 `run_claude` 的 `finally` 块内随 `research.closed.set()`、`with research.lock: pass` 与文件删除立即失效；`SOTA_STAGE_CHECK_FILE`、`MODEL_CONFIG_DIR/offline-bin/<run_id>/`、隔离 `HOME`/临时目录及按 UID 隔离的 UDS 套接字均在 `finally` 清理（私有离线锁 `STATE_DIR/offline-lock/` 仅在议题完成或取消时清理）。
   - **模型推理通信与外部资料检索区分**：推理须经调度器托管的**受控明文推理代理**转发（按 `AGENT_USER`/`SEAT_USER` 独立可遍历 UDS 目录 + 命名空间内 loopback TCP→UDS 中继），转发前过滤 JSON 请求体，拒绝服务端检索、远程 MCP 与危险特性头。**离线模式严禁不透明 HTTPS CONNECT**；直连出网与 DNS 由内核 `--unshare-net` 物理阻断。
-  - **Fail-Closed 硬边界与角色分工**：安全边界仅由「`bwrap --unshare-user --unshare-net` + 受控明文推理代理」承担；同 UID argv 包装器、`PreToolUse` hook、`init` 断言与事件流审计仅作纵深防御。**宿主保留本地工具，席位强制空工具**；依赖不透明 CONNECT 的原生直连身份、`agy` 或任一探针失败即停止并说明原因。
+  - **Fail-Closed 硬边界与三角色分工**：安全边界仅由「`bwrap --unshare-user --unshare-net` + 受控明文推理代理（校验后重序列化）」承担；argv 包装器、`PreToolUse` hook、`init` 断言与事件流审计仅作纵深防御。按 **`host`（保留本地工具）/ `seat`（强制空工具）/ `final_review`（只读 `<wd>` + 只读读材命令）** 三角色区分；未配受控明文上游、`agy` 或探针失败即停止。
 - **部署与合并限制**：改动涉及执行器 `discuss/worker.py`，代码 PR 须人工合并并在真实部署环境使用合成议题验收；不改变维护模式、零在途发布与部署回滚命令。
 
 ## 4. 方案设计
@@ -99,9 +99,9 @@ flowchart LR
 | 拟新增（辅助函数/常量） | `discuss/worker.py` | `REVISION_RESEARCH_STAGES`、`REVISION_RESEARCH_MAX_SEARCH`、`REVISION_RESEARCH_MAX_FETCH`、`is_r4_resume_review`、`resolve_offline_policy`、`verify_offline_isolation`、`verify_locked_scripts`、`prepare_offline_bin`、`OfflineInferenceBridge`、`bwrap_offline_command`、`freeze_stage_check_manifest`、`write_stage_check_snapshot`、`validate_council_materials`、`format_material_problems` | `discuss/test_worker.py`、`discuss/test_research_exa.py`、`discuss/test_final_review.py` |
 | 已有（只读复用，不修改） | `discuss/worker.py` | `COUNCIL_CONTEXT_BYTES`、`SNAPSHOT_REF`、`canonical_research_command`、`research_cli`、`public_source_url`、`NoResearchRedirect`、`check_locked_clauses`、`verdict_quorum_met`、`skipped_stages`、`final_pass_blocked`、`check_review`、`check_review_result`、`missing_strong_objections`、`review_materials` | `discuss/test_worker.py`、`discuss/test_final_review.py`、`discuss/test_discussion_compat.py` |
 | 已有（只读参照，不修改） | `src/routes/topics.js`、`src/services/topics.js` | `brief`（`:830-834`）、`requeue`、`resumeGuidance` | `test/worker.test.js` |
-| 已有（更新用例） | `discuss/test_worker.py` | 新增首次/续做 `r4` 差异、门禁一致性、反外推、离线多源冲突从严与私有锁终态清理、`draft` 与全阶段断网/hook 异常零出网、**代理请求级过滤拒 `web_search`/`web_fetch`/`mcp_servers`/危险 `beta` 头**、**宿主保留本地工具与 `/proc/<pid>/exe` 绕过零外网**、双 UID 独立 socket/loopback 中继、脚本校验排除 `scripts/tests`、冻结清单排除 `affected` 异议与 `prepared` 标记重启校验回归 | `npm test`（Python unittest） |
+| 已有（更新用例） | `discuss/test_worker.py` | 新增首次/续做 `r4` 差异、门禁一致性、反外推、离线冲突从严与私有锁终态清理、`draft` 与全阶段断网/hook 异常零出网、**代理重序列化/拒重复键与未知字段/拒非白名单查询串/拒外部 URL 内容块/拒 `web_search`**、三角色分工与 `/proc/<pid>/exe` 绕过零外网、双 UID 独立 socket、脚本校验排除 `scripts/tests`、冻结清单排除 `affected` 与 `prepared` 标记重启回归 | `npm test`（Python unittest） |
 | 已有（更新用例） | `discuss/test_research_exa.py` | 新增修订阶段共享 `4/4` 配额、同 URL 缓存命中不扣配额、4 次实际抓取后新 URL 第 5 次被拒、阶段内重试复用剩余配额、`r1` 保持 `12/12`、两轮指引/充分即停、抓取失败不编造核验状态、修订快照文案去“首轮”硬编码、离线零签发令牌测试 | `npm test`（Python unittest） |
-| 已有（更新用例） | `discuss/test_final_review.py` | 同步 `resume-r4` 合成桩三件套与阻塞映射，补充离线终审 `request.md`、终审 `bwrap`+loopback 中继+请求级过滤及 `codex` 纵深防御包装器（覆盖 `web_search="live"`）、事件流 `web_search` 拒收、摘要/比较表/正文冲突与完整材料交付回归 | `npm test`（Python unittest） |
+| 已有（更新用例） | `discuss/test_final_review.py` | 同步 `resume-r4` 合成桩三件套与阻塞映射，补充离线终审 `request.md`、**经受控明文 Codex 代理（`tool_policy="final_review"`）完成只读分段读材通过交付门禁且 `<wd>` 只读**、代理拒 `web_search`/写入工具/MCP、未配受控上游 Fail-Closed、摘要/比较表/正文冲突与完整材料交付回归 | `npm test`（Python unittest） |
 | 已有（更新用例） | `test/worker.test.js` | 同步 `FAKE_CLAUDE` 的 `resume-r4` 合规三件套与逐项阻塞映射，补充缺映射/漏材料先退修再通过的端到端回归 | `npm test`（node:test） |
 | 已有（实施 PR 同步文档与版本） | `docs/discussion-worker.md`、`CHANGELOG.md`、`README.md`、`package.json`、`package-lock.json` | 补充四轮续做增量复核、修订共享 `4/4` 配额、多源离线从严隔离与 Fail-Closed、三件套送审一致性说明；同步版本至 `v1.84.0` / worker `1.18.0` | `npm run check:pre-merge`、`npm run check:sensitive` |
 
@@ -149,21 +149,22 @@ flowchart LR
      - **防偷懒边界**：若仅由模型可写的 `sota/research.md` 触发离线，程序仍从严禁网并记后台告警；既有 `r1` 失败门槛与终审语义复核仍禁止以虚假离线声明代替必需的外部调研。
 4. **全执行身份进程级隔离、脚本/CLI 完整性与 Fail-Closed 停止**：
    - 覆盖全部 10 个阶段（`r1`、**`draft`**、`r2`、`rev2`、`r3`、`rev3`、`r4`、`rev4`、`resume-r4`、`final`）、额度预检（`run_preflight`）及独立终审（`run_review` / `run_review_process`）：
-     1. **Exa 通道禁用**：离线任务全阶段不创建 `ResearchSession`、不写 `host-keys/*.research`、不注入检索环境变量。
-     2. **默认无外网的进程级执行边界（不依赖 hook 改写）**：离线模型进程树（宿主 `run_claude`、兼容席位 `SEAT_USER`、终审 `run_review_process` 及预检）由 `bwrap_offline_command` 在进程启动入口即运行于 `bwrap --unshare-user --unshare-net --ro-bind / / --bind <wd> <wd>` 断网只读命名空间内，挂载每阶段新建且退出即毁的隔离 `/tmp` 与最小化临时 `HOME` 视图。`PreToolUse` hook 仅作纵深防御与快速报错提示：即使 hook 崩溃、超时或未返回有效改写，进程及全部子命令仍物理处于无外网路由、无 DNS 的内核命名空间内。
-     3. **按执行身份隔离的受控明文推理代理与 loopback 中继（`OfflineInferenceBridge`，严禁不透明 CONNECT）**：
-        - **按 UID 独立可遍历目录**：`AGENT_USER` 与 `SEAT_USER` 不共用 `MODEL_CONFIG_DIR` socket；`AGENT_USER` 使用 `MODEL_CONFIG_DIR/offline-proxy/<run_id>.sock`，`SEAT_USER` 使用独立的 `SEAT_USER` 组可遍历受控目录（如独立运行态子目录，`finally` 清理）。启动前探针核验各自 UID 可遍历并连通。
-        - **命名空间内 loopback TCP→UDS 中继**：在 `bwrap --unshare-net` 内由只读 `worker.py --offline-bridge` 确认/拉起 loopback（无法绑定即 Fail-Closed），监听 `127.0.0.1:0` 将明文 HTTP 请求转发至对应 UDS，设 `ANTHROPIC_BASE_URL`（及受控明文代理时 `OPENAI_BASE_URL`）为 `http://127.0.0.1:<inner_port>`，清除 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` 等变量。
-        - **转发上游前的请求级硬过滤（Fail-Closed）**：离线令牌绑定 `offline=True` 与 `allow_local_tools=True/False`；仅受理纯推理端点（Claude 兼容路径仅 `POST /v1/messages`、`POST /v1/messages/count_tokens` 及可信 `/_council/*`；Codex/OpenCode 若经受控明文代理接入，仅受理对应纯推理路径）。非合法 JSON 对象或非白名单路径直接 HTTP 400/403 拒绝；拒绝任何顶层 `mcp_servers` / 远程 MCP 声明；拒绝或剥离含 `web-search`/`web-fetch`/`mcp-client`/`code-execution` 等联网能力的 `anthropic-beta` 特性头；校验 `tools`/`tool_choice`：① **席位/终审等无工具角色（`allow_local_tools=False`）**：禁止任何服务端/外部或未授权工具声明（特别是 `web_search*`/`web_fetch*`），违规直接 HTTP 403 拒绝；② **宿主角色（`allow_local_tools=True`）**：拒绝所有非 `"custom"` 类型的服务端内置工具（如 `web_search_*`/`web_fetch_*`/`computer_*`），且工具名须命中宿主本地工具白名单（`Read`/`Write`/`Edit`/`MultiEdit`/`Glob`/`Grep`/`Bash`/`LS` 等），拒绝 `WebSearch`/`WebFetch`/`web_search`/`web_fetch`/`mcp__*` 及未验证工具名。
-        - **严禁不透明 CONNECT**：不透明 HTTPS CONNECT 无法审阅加密请求体中的服务端检索工具，离线模式禁止启用；任何无法走受控明文推理代理的原生直连身份（原生 OAuth Claude / 原生 Codex / 原生 OpenCode）一律 Fail-Closed 停止。
-     4. **按角色区分配置与纵深防御（不将同 UID argv 包装器当作安全边界）**：
-        - **宿主（`AGENT_USER`）**：保留本地读写与 Bash 工具以完成写稿与派发，**不强制 `--tools ""`**；强制 `--setting-sources ""`（不加载用户/项目/本地 hooks、插件或 MCP）、`--disallowedTools WebSearch,WebFetch`、空 `--strict-mcp-config`（`{"mcpServers":{}}`）、临时 `HOME` 视图及最小 `stage_settings`。
-        - **席位（`SEAT_USER` / Council 席位）**：强制 `--tools "" --setting-sources ""` 与空 `--strict-mcp-config`。
-        - **纵深防御定位**：同 UID 命名空间内模型可能经 `/proc/<pid>/exe` 或定位私有路径绕过 argv 包装器，故真正的安全边界仅为「内核 `--unshare-net` + 受控明文推理代理请求级过滤」；`system/init` 事件硬断言（零插件/零外部 MCP/无 `WebSearch`/`WebFetch`/`mcp__*`）、`PreToolUse` hook 与包装器仅作纵深防御与快速明确报错。
-     5. **锁定脚本与插件运行时清单校验（`verify_locked_scripts`）**：因 `deploy/discuss-setup.sh:505` 安装 `REVIEW_SCRIPTS_DIR` 时明确移除了 `scripts/tests`，`verify_locked_scripts` 以 `REVIEW_SCRIPTS_DIR` 内全部运行时文件清单为基线，逐项核验 `$HOME/scripts/` 对应文件（`council-run.sh`、`quota-preflight.sh`、`codex-review.sh`、`lib/*`）存在、非符号链接且 SHA-256 匹配，同时拒绝运行时目录内新增未登记可执行文件或符号链接（显式排除 `scripts/tests` 等非运行时目录）；核验 `octopus-pin.json` 指向已登记 `UPSTREAM_COMMITS` 及锁定源码摘要；运行期由外层 `bwrap --ro-bind / /` 物理阻断篡改。
-     6. **真实 CLI 完整性与角色区分包装器（`prepare_offline_bin`）**：启动前解析活跃提供方真实 CLI 的 `realpath`，生产 UID 隔离下要求其不可被 `AGENT_USER` 写入或匹配 root 持有的受信任 SHA-256 摘要清单（如 `/etc/ai-sota-discuss-cli-digests.json`）。包装器按宿主/席位角色区分生成（宿主包装器仅禁用 `WebSearch`/`WebFetch`/MCP、保留本地工具；席位包装器强制 `--tools ""`；若 Codex 经受控明文代理放行离线，`codex` 包装器剥离/覆写 `codex-review.sh:254` 的 `-c web_search="live"` 为 `disabled`、`mcp_servers={}`、`--sandbox read-only`；`opencode` 仅在探针确认可禁用联网权限且走受控明文代理时放行）；即使包装器被 `/proc/<pid>/exe` 绕过，受控明文代理仍会在转发前拦截任何服务端检索工具。**`agy` 及无法实施请求级明文拦截的直连身份一律 Fail-Closed 停止**。
+     1. **Exa 通道禁用**：全阶段不创建 `ResearchSession`、不写 `host-keys/*.research`、不注入检索环境变量。
+     2. **默认无外网的进程级执行边界**：离线模型进程树（`run_claude`、兼容席位、终审及预检）启动即运行于 `bwrap --unshare-user --unshare-net --ro-bind / / --bind <wd> <wd>`（终审 `<wd>` 保持只读），配隔离 `/tmp` 与最小 `HOME` 视图。`PreToolUse` hook 仅作纵深防御，失效/超时仍物理断网。
+     3. **按身份隔离的受控明文推理代理与 loopback 中继（`OfflineInferenceBridge`）**：
+        - **按 UID 独立 socket 目录**：`AGENT_USER` 用 `MODEL_CONFIG_DIR/offline-proxy/<run_id>.sock`，`SEAT_USER` 用独立的 `SEAT_USER` 组可遍历受控目录（`finally` 清理）；启动前探针核验各自 UID 可遍历连通。
+        - **loopback TCP→UDS 中继**：`bwrap --unshare-net` 内由只读 `worker.py --offline-bridge` 确认/拉起 loopback（失败即 Fail-Closed），监听 `127.0.0.1:0` 转发至 UDS，设 `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL` 为 `http://127.0.0.1:<inner_port>`，清除 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`。
+        - **转发上游前的请求级硬过滤与重序列化（Fail-Closed）**：离线令牌绑定 `offline=True` 与三类策略 **`tool_policy in ("host", "seat", "final_review")`**；仅受理纯推理端点（Claude 兼容 `/v1/messages`、`/v1/messages/count_tokens` 及可信 `/_council/*`；Codex 受控明文 `/v1/responses`）。解析 JSON 时**拒绝重复键**、非对象及未知顶层能力字段，校验通过后**一律由校验后的 JSON 对象重新序列化转发**（不沿用 `worker.py:519-529` 条件重写原字节），且**仅透传白名单请求头、拒绝任何非白名单查询参数**（不沿用 `:546-548` 原始查询串拼接）。拒绝任何顶层 `mcp_servers`/远程 MCP、含 `web-search`/`web-fetch`/`mcp-client`/`code-execution` 的 `anthropic-beta` 头，并递归拒绝会令上游代取外部 URL/文件的内容块（如 `image`/`document` 的 `url`、`input_image`/`input_file` 的 `image_url`/`file_url`/外部 `file_id`，仅留文本与内联 `base64`）。`tools`/`tool_choice` 按三角色校验：① **`seat`**（隔离席位）：禁一切工具声明（`tools` 为空/省略）；② **`host`**（宿主）：禁非 `"custom"` 服务端内置工具，工具名须命中本地白名单（`Read`/`Write`/`Edit`/`MultiEdit`/`Glob`/`Grep`/`Bash`/`LS` 等），拒 `WebSearch`/`WebFetch`/`web_search`/`web_fetch`/`mcp__*`；③ **`final_review`**（独立终审）：允许白名单**本地只读 shell/命令工具声明**（供 `awk` 分段读材产生 `command_execution` 交付事件），严禁写入/补丁工具（`apply_patch`/`write_file`/`edit` 等）、服务端检索（`web_search*`/`web_fetch`/`file_search`/`code_interpreter`）与远程 MCP。
+        - **可执行受控接入契约与严禁不透明 CONNECT**：Claude 兼容路径复用 `LoopbackProxy` Anthropic 端点。独立终审 Codex（及可选 Codex 席位）在 `LoopbackProxy` 扩展受控 OpenAI `/v1/responses` 端点，**仅当宿主机配置受控明文上游与调度器私有凭据（如 `OFFLINE_CODEX_UPSTREAM_URL` + root 凭据文件，不进沙箱）时启用**，沙箱内设 `OPENAI_BASE_URL=http://127.0.0.1:<inner_port>` 并绑短效令牌（`final_review` 或 `seat`）。离线严禁不透明 HTTPS CONNECT；未配置受控明文上游的原生 OAuth Claude/Codex/OpenCode 一律 Fail-Closed 停止。
+     4. **按三角色区分配置与纵深防御（不将 argv 包装器当作安全边界）**：
+        - **`host`（`AGENT_USER`）**：`<wd>` 可写，保留本地读写与 Bash，**不强制 `--tools ""`**；强制 `--setting-sources ""`、`--disallowedTools WebSearch,WebFetch`、空 `--strict-mcp-config` 与临时 `HOME`。
+        - **`seat`（`SEAT_USER` / Council）**：强制 `--tools "" --setting-sources ""` 与空 `--strict-mcp-config`。
+        - **`final_review`（独立终审）**：**`bwrap` 不将 `<wd>` 挂为可写**（讨论目录全程只读，仅隔离 `/tmp` 可写），叠加 `--sandbox read-only` 形成双重只读，保留只读读材命令能力以通过 `derive_review` 交付门禁。
+        - **纵深防御定位**：同 UID 可经 `/proc/<pid>/exe` 绕过包装器，安全边界仅为「`bwrap --unshare-net` + 受控明文推理代理」；`system/init` 断言、`PreToolUse` hook 与包装器仅作纵深防御与快速报错。
+     5. **锁定脚本与插件运行时清单校验（`verify_locked_scripts`）**：因 `deploy/discuss-setup.sh:505` 移除 `scripts/tests`，`verify_locked_scripts` 以 `REVIEW_SCRIPTS_DIR` 运行时清单为基线，核验 `$HOME/scripts/` 对应文件（`council-run.sh`、`quota-preflight.sh`、`codex-review.sh`、`lib/*`）存在、非符号链接且 SHA-256 匹配，拒未登记可执行文件/符号链接（排除 `scripts/tests`）；核验 `octopus-pin.json` 指向已登记 `UPSTREAM_COMMITS`；运行期由 `bwrap --ro-bind / /` 物理防篡改。
+     6. **真实 CLI 完整性与三角色包装器（`prepare_offline_bin`）**：启动前校验活跃提供方真实 CLI 的 `realpath` 不可被 `AGENT_USER` 写入或匹配 root 摘要清单（如 `/etc/ai-sota-discuss-cli-digests.json`）。按 `host` / `seat` / `final_review` 生成包装器（`host` 禁 `WebSearch`/`WebFetch`/MCP、留本地工具；`seat` 强制 `--tools ""`；`final_review` 的 `codex` 覆盖 `codex-review.sh:254` 的 `-c web_search="live"` 为 `disabled`、`mcp_servers={}`、`--sandbox read-only` 并留只读读材能力；`opencode` 须探针确认禁网且走受控明文代理）。即使包装器被绕过，代理仍拦截检索工具；**`agy` 及无受控明文上游的直连身份一律 Fail-Closed**。
      7. **独立终审同步保护与提示词**：`review_request()` 离线时移除「联网抽查关键一手来源」并替换为离线材料核对与伪造联网声明投 `REVISE`；`derive_review()` 审计终审事件流，离线任务出现 `web_search` 或外部检索工具事件即判 `valid=False, passed=False`；`build_prompt()` 离线时移除包括 `r1`/修订/`final` 在内的所有冲突联网指令及 `--research` 指导。
-     8. **Fail-Closed 停止路径（`verify_offline_isolation`）**：任一离线阶段/预检/终审启动前执行探针，校验 ① `bwrap --unshare-user --unshare-net`、loopback 绑定及（需要时）嵌套 `bwrap` 可用；② 各活跃执行身份的独立 UID socket 目录可遍历且可连通受控明文推理代理、请求级过滤探针拒绝携带 `web_search` 的测试请求；③ 运行时脚本/插件清单与 CLI 不可写/摘要校验通过，且无 `agy` 或依赖不透明 CONNECT 的直连提供方。**任一项失败立即停止、不签发检索凭据、不启动模型子进程，抛出明确 `RuntimeError` 说明缺失隔离的身份与原因**。
+     8. **Fail-Closed 停止路径（`verify_offline_isolation`）**：任一离线阶段/预检/终审启动前校验 ① `bwrap --unshare-user --unshare-net`、loopback 及（需要时）嵌套 `bwrap` 可用；② 各活跃 UID 独立 socket 可遍历并连通受控明文代理（含 `OFFLINE_CODEX_UPSTREAM_URL` 就绪检查）、过滤探针拒 `web_search`；③ 运行时脚本/插件清单与 CLI 校验通过，且无 `agy` 或不透明直连提供方。**任一项失败立即停止、不签发凭据、不启动模型并说明原因**。
 
 ### 4.4 改动模块三：清理前冻结待核清单、必需材料结构与双关口一致性检查
 
@@ -195,7 +196,7 @@ flowchart LR
 | Issue 验收条件 | 分类 | 拟新增 / 更新用例与覆盖场景 | 预期结果 |
 |---|---|---|---|
 | 1. 首次全面复审与续做复核差异；新增阻塞须说明依据与实质影响；重大错误可阻塞、一般偏好列建议；缺少说明不能忽略真实否决 | CI 自动测试 | `discuss/test_worker.py`：① 对比首次 `r4` 与续做 `r4`（`revise=True`/`finalReview`）的 `build_prompt`；② 法定人数满足且存在缺说明强席位负面票：分别验证兼容路径（`final_pass_blocked` 阻断）与原生路径（`quorum_met=True`、补记 `blocking`、保留 `passable=False` 告警）；③ 法定人数满足且存在缺说明普通异议：验证并存且入账 `OPEN`；④ `strategy` 模式 `voting_contract_problems` 验证交付失败且原票保留。 | 首次与续做提示差异精确命中；缺失说明的真实否决与异议 100% 保留；严格匹配既有门禁语义。 |
-| 2. 合成样例反外推；补证/收窄/保留阻塞；离线冲突从严、请求级代理拦截零外部请求、Fail-Closed | CI 自动测试 | `test_worker.py`、`test_research_exa.py`、`test_final_review.py`：① 反外推提示及合成样例；② 无 `offline` 字段下指令生效、冲突从严、普通离线描述不误判、非布尔报错、私有锁仅完成/取消清理；③ **受控明文推理代理回归**：合法路径 `/v1/messages` 纯推理放行，携带 `web_search_20250305`/`web_fetch`/`mcp_servers`/未授权工具名/危险 `anthropic-beta` 头在转发前 HTTP 403 拒绝、上游 0 次检索请求；④ **角色分离与绕过回归**：离线宿主保留 Read/Write/Edit/Bash 可写稿派发，沙箱内调用未包装 CLI、`/proc/<pid>/exe` 或直连 HTTP 桩时外部请求为 0；`draft` 及全阶段 hook 失效仍零请求；⑤ 双 UID 独立 socket 目录连接、loopback 中继与白名单拒绝；存在 `scripts/tests` 不误报、篡改运行时脚本/新增符号链接被拒；⑥ **Fail-Closed**：不透明 CONNECT 原生直连渠道、`agy`、`bwrap`/loopback 失败或 CLI 校验未通过均确定性停止。 | 反外推覆盖；普通推理可用且服务端检索转发前被拒；宿主可用本地工具且绕过包装器零外网；不可隔离 100% Fail-Closed。 |
+| 2. 合成样例反外推；补证/收窄/保留阻塞；离线冲突从严、请求级代理拦截与终审读材、Fail-Closed | CI 自动测试 | `test_worker.py`、`test_research_exa.py`、`test_final_review.py`：① 反外推提示及合成样例；② 无 `offline` 字段下指令生效、冲突从严、普通离线描述不误判、非布尔报错、私有锁仅完成/取消清理；③ **代理过滤与重序列化**：纯推理放行，携带 `web_search`/`web_fetch`/`mcp_servers`/危险 `beta` 头、**重复 JSON 键、未知能力字段、非白名单查询串及外部 URL/文件引用内容块**均被 HTTP 403/400 拒绝、上游 0 次检索；④ **三角色与绕过**：`seat` 携任一工具 403；`host` 保留本地工具可写稿派发；**`final_review` 经受控明文 Codex 代理以只读 `<wd>` 完成分段读材通过 `derive_review` 交付门禁，且检索/写入工具/MCP 403**；`/proc/<pid>/exe` 与 hook 失效仍零外网；⑤ 双 UID socket/loopback 拒绝测试；`scripts/tests` 不误报、篡改/符号链接被拒；⑥ **Fail-Closed**：未配 `OFFLINE_CODEX_UPSTREAM_URL`、不透明直连、`agy`、`bwrap`/loopback 失败即停止。 | 反外推覆盖；重序列化防绕过；三角色各行其权且终审可完整读材；不可隔离 100% Fail-Closed。 |
 | 3. 两轮指引与充分即停、阶段内多命题共享配额、搜索/抓取第 5 次被拒、失败不编造核验状态 | CI 自动测试 | `test_research_exa.py`：① `rev2`/`rev3`/`rev4`/`resume-r4` 提示含两轮与充分即停；② 有 `EXA_API_KEY` 启动 `ResearchSession`、退出即吊销、保持 5 参数命令；③ 同阶段多命题共享 `4/4`、重试复用剩余配额、同 URL 缓存命中不扣额且无外部请求、4 次不同 URL 后新 URL 第 5 次与搜索第 5 次各自返回 502；④ `r1` 保持 `12/12`，快照标题去“首轮”；⑤ 复用 URL 校验/禁重定向/空正文/HTTP 错误不写快照。 | 两轮指引写入提示；共享 `4/4`、重试不重置、缓存不扣额、第 5 次被拒；`r1` 不变；失败不落盘。 |
 | 4. 32 KiB 预算；缺材料/结构/映射、原文不符、旧版引用或超限先纠正，不静默截断 | CI 自动测试 | `test_worker.py` & `test/worker.test.js`：① 32 KiB 临界与超限零截断；② 漏传 `body`/`evidence`/`brief`、空材料、错轮文件、缺结构均被拒，纯本地（无 URL）与离线/缺历史合法 `evidence` 通过；③ 宿主读 `resume-r4` 清单/内联 ID 过双关口，真实 `resume-r4`→`r4` 清理后删单项映射仍被拒，**重做/重排阶段冻结清单不包含将被清除的 `affected` 阶段异议**，`already_prepared` 重启失败可清标退修；④ 原文不符与旧版引用拦截，示例/代码/更新历史/历史对照不误报；⑤ `test/worker.test.js` 退修纠正后进入 `r4` 与终审。 | 三件套、结构、映射、定位、版本与 32 KiB 准确拦截，排除 `affected` 准确，防误报有效，零静默截断。 |
 | 5. 摘要/比较表/正文冲突、历史缺字段及重大新异议回归；终审完整读材 | CI 自动测试 | `test_worker.py` & `test_final_review.py`：① 修订/复审/`resume-r4`/终审 `request.md` 覆盖摘要、比较表与正文冲突；② 三类分离：(a) 无 `manifestRequired` 标记的升级前历史目录及缺可选元数据安全降级；(b) 缺 `rev3.report_file` 或不一致严格阻断；(c) **`prepared` 含 `manifestRequired: true` 且执行器重启后清单丢失**、损坏或为符号链接确定性报错拒绝；③ 重大新异议触发阻塞，终审 `review_materials` 完整交付且 SHA-256 绑定。 | 历史可选元数据零误报，必需身份与新流程清单丢失/损坏严格阻断，冲突与重大新异议回归通过。 |
@@ -214,7 +215,7 @@ flowchart LR
 Issue #324 已注明「维护者预核验：无」，且「涉及执行器，代码 PR 人工合并，需真实部署验收」。以下两项在**代码 PR 人工合并并完成真实部署后、关闭 Issue #324 前**执行，不提交实际报告或运行目录：
 
 1. **合成议题第 4 轮续做与共享 `4/4` 配额**：在启用 UID 隔离、`Delegate=yes`、`EXA_API_KEY` 与锁定讨论组的部署机上触发 `resume-r4`，核对共享 `4/4`（第 5 次新 URL/搜索被拒，同 URL 缓存不扣额）、退出清理 `host-keys/*.research` 与 `stage-checks/*.json`、`r4` 实际内联三件套/版本/映射且 ≤ 32 KiB，以及 Codex 终审完整读材。
-2. **离线合成议题受控明文代理与 Fail-Closed**：分别以「全走受控明文推理代理且不含 `agy`」和「含原生直连/`agy`/禁用 `bwrap`」配置测试离线议题：前者核对零 `ResearchSession`、宿主本地工具可用、双 UID 独立 socket/loopback 中继生效、代理拒 `web_search`、临时隔离产物已清理且终审无联网要求与事件；后者核对立即 Fail-Closed 且私有锁未误删。
+2. **离线合成议题受控明文代理与 Fail-Closed**：区分两档环境：① **全受控明文配置**（兼容路由 + 配 `OFFLINE_CODEX_UPSTREAM_URL` 与私有凭据的终审 Codex，无 `agy`）：核对零 `ResearchSession`、宿主本地工具可用、双 UID socket/loopback 中继生效、代理拒 `web_search`/外部 URL、终审只读 `<wd>` 完成分段读材并满足交付门禁、无残留文件；② **默认原生直连 / 缺 `OFFLINE_CODEX_UPSTREAM_URL` / 含 `agy` / 禁用 `bwrap`**：核对立即 Fail-Closed 且私有锁未误删。
 
 ## 6. 风险与回滚
 
@@ -236,7 +237,7 @@ Issue #324 已注明「维护者预核验：无」，且「涉及执行器，代
 
 ### 6.3 已确认的决策点
 
-1. **决策 A（双重硬边界，严禁不透明 CONNECT）**：离线进程树运行于 `bwrap --unshare-user --unshare-net --ro-bind / /`，经按 UID 独立可遍历 UDS + loopback 中继接入受控明文推理代理并做请求级过滤；宿主保留本地工具、席位强制空工具，argv 包装器仅作纵深防御；不透明 CONNECT 原生渠道、`agy` 或探针失败一律 Fail-Closed。
+1. **决策 A（双重硬边界与三角色策略，严禁不透明 CONNECT）**：离线进程树运行于 `bwrap --unshare-user --unshare-net --ro-bind / /`，经按 UID 独立 UDS + loopback 中继接入受控明文推理代理（校验后重序列化、拒重复键/外部 URL/非白名单查询串）；按 `host`（留本地工具）/ `seat`（强制空工具）/ `final_review`（只读 `<wd>` + 只读读材命令）三角色区分，argv 包装器仅纵深防御；未配受控明文上游、`agy` 或探针失败一律 Fail-Closed。
 2. **决策 B（一期不改站点 `brief()` 与队列）**：维持 `src/routes/topics.js`、`src/services/topics.js` 与表结构不变；`topic.offline` 缺失时按四源从严判定，私有离线锁仅在完成或取消时清理。
 3. **决策 C（合并与 #322 顺序）**：代码 PR 须人工合并并经真机合成议题验收后关单；若 #322 先合入，合并前须重基并核对 `discuss/worker.py` 共用路径。
 
@@ -245,7 +246,7 @@ Issue #324 已注明「维护者预核验：无」，且「涉及执行器，代
 预计总改动量约 700–1,000 行（核心逻辑集中在 `discuss/worker.py`，其余为测试与文档），属于单一子系统（讨论执行器），**适合在 1 个可控的小型 Code PR（≤ 1,000 行）内按 4 个独立可测小步提交完成**：
 
 1. **步骤 1：增量复核、反外推提示与门禁对齐** — 新增 `is_r4_resume_review`，更新提示词与 `review_request`，并在 `test_worker.py` 补齐首次/续做 `r4` 差异及兼容/原生/普通异议/`strategy` 门禁回归。
-2. **步骤 2：修订共享 `4/4` 检索与离线请求级隔离** — 扩展 `ResearchSession`/`research_snapshot_excerpts`（共享 `4/4`、重试复用、缓存不扣额、去“首轮”硬编码）；扩展 `LoopbackProxy._dispatch_request` 实现离线请求级过滤（严禁不透明 CONNECT）；新增 `resolve_offline_policy`、`verify_offline_isolation`、`verify_locked_scripts`（排除 `scripts/tests`）、`prepare_offline_bin`（按宿主/席位区分角色）、`OfflineInferenceBridge`（按 UID 独立 socket + loopback 中继）、`bwrap_offline_command` 覆盖全 10 阶段与终审；私有锁终态清理；补齐三份 Python 测试。
+2. **步骤 2：修订共享 `4/4` 检索与离线请求级隔离** — 扩展 `ResearchSession`/`research_snapshot_excerpts`（共享 `4/4`、重试复用、缓存不扣额、去“首轮”硬编码）；扩展 `LoopbackProxy._dispatch_request`（重序列化、拒重复键/未知字段/外部 URL/非白名单查询串、支持可选受控 OpenAI `/v1/responses`）；新增 `resolve_offline_policy`、`verify_offline_isolation`、`verify_locked_scripts`（排除 `scripts/tests`）、`prepare_offline_bin`（`host`/`seat`/`final_review` 三角色）、`OfflineInferenceBridge`、`bwrap_offline_command`（终审只读 `<wd>`）；私有锁终态清理；补齐三份 Python 测试。
 3. **步骤 3：冻结宿主可达清单与双关口一致性校验** — 新增 `freeze_stage_check_manifest`（排除 `affected` 将清除的旧异议、`prepared` 写入 `manifestRequired` 标记）、`write_stage_check_snapshot`、`validate_council_materials`、`format_material_problems`，同一脱敏清单注入 `resume-r4` 及 `r2`/`r3`/`r4` 并内联 ID；接入双关口（含 `already_prepared` 恢复），同步桩与全量回归。
 4. **步骤 4：版本文档同步与自检** — `VERSION` 升至 `1.18.0`，站点升至 `v1.84.0` 并更新 `docs/discussion-worker.md`；跑全量 Python（含 `test_strategy_voting.py`）、`npm test`、`check:sensitive` 与 `check:pre-merge`。
 
@@ -253,6 +254,6 @@ Issue #324 已注明「维护者预核验：无」，且「涉及执行器，代
 
 - `resolve_offline_policy` 识别显式禁检索指令与排除普通离线场景描述的具体正则/词表，以及 `STATE_DIR/offline-lock/` 原子写入辅助细节（由正/负样例与冲突用例单测锁定）。
 - `prepare_offline_bin` 为 `codex` 包装器剥离/覆写 `-c web_search="live"` 等参数的解析细节、`/etc/ai-sota-discuss-cli-digests.json` 受信任摘要清单格式，以及 `opencode` 版本能力探测命令与权限配置格式（以实测为准，无法确认即 Fail-Closed）。
-- `bwrap_offline_command` 与 `OfflineInferenceBridge` 的只读/可写绑定路径、按 `AGENT_USER`/`SEAT_USER` 分离的 UDS 目录权限、loopback 中继拉起方式以及受控明文推理代理的 `tools`/`anthropic-beta` 白名单细则（确保兼容 Ubuntu 24.04 AppArmor 下外层及嵌套 `bwrap`，不泄露私有目录）。
+- `bwrap_offline_command`、`OfflineInferenceBridge` 与 `LoopbackProxy` 的具体只读/可写绑定路径、按 UID 分离 UDS 权限、loopback 中继、`OFFLINE_CODEX_UPSTREAM_URL` 凭据配置格式，以及 `tools`/内容块/`anthropic-beta`/查询参数/请求头白名单细则（确保兼容 Ubuntu 24.04 AppArmor 下外层及嵌套 `bwrap`）。
 - `validate_council_materials` 内部各子校验器的拆分、空白规范化规则、`r{n}-evidence.md` 条目结构正则、示例/历史对照排除规则，以及 `check_resume_revision` 与 hook 返回的明细提示措辞。
 - `ResearchSession` 在修订阶段共享配额耗尽时的错误文案（保持既有 `r1` `test_research_exa.py` 断言 100% 兼容）。
