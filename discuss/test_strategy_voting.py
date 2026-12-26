@@ -50,9 +50,9 @@ class StrategyVotingTests(unittest.TestCase):
         path = "report/work.md"
         self.write(path, "# 决策\n\n" + block + "\n")
         self.write("sota/stages/rev3.json", json.dumps({"status": "done", "report_file": path}))
-        self.write("sota/r4-body.md", block + "\n")
-        for name in ("brief", "evidence"):
-            self.write(f"sota/r4-{name}.md", "范围与一手证据\n")
+        self.write("sota/r4-body.md", "# 决策\n\n" + block + "\n")
+        self.write("sota/r4-evidence.md", "# 证据摘要\n\n- E01：已核实；离线边界与缺口已记录，限制见 sota/research.md。\n")
+        self.write("sota/r4-brief.md", "逐项复核：report/work.md:1（已修复）\n")
         args = ["务虚研判", "--context-file", str(self.wd / "sota/r4-body.md")]
         self.write("runs/r4-1/plan/args.json", json.dumps(args))
         return block, {"archive": str(self.archive), "args": args}

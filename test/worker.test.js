@@ -29,16 +29,16 @@ test('部署门槛：指定讨论组目录时必须具备 python3', { skip: !dep
 });
 
 test('执行器纯逻辑（Python unittest）', { skip: !hasPython && '未安装 python3' }, () => {
-  const r = spawnSync(pythonBin, ['-m', 'unittest', 'discuss/test_worker.py', 'discuss/test_final_review.py', 'discuss/test_usage.py', 'discuss/test_preflight_scope.py', 'discuss/test_model_capabilities.py', 'discuss/test_compat_routes.py', 'discuss/test_research_exa.py', 'discuss/test_interpretation.py'], { cwd: ROOT, encoding: 'utf8', env: { ...process.env, WORKER_STATE_DIR: join(tmp, 'ut-state') } });
-  assert.equal(r.status, 0, r.stderr);
+  const r = spawnSync(pythonBin, ['-m', 'unittest', 'discuss/test_worker.py', 'discuss/test_final_review.py', 'discuss/test_usage.py', 'discuss/test_preflight_scope.py', 'discuss/test_model_capabilities.py', 'discuss/test_compat_routes.py', 'discuss/test_research_exa.py', 'discuss/test_interpretation.py'], { cwd: ROOT, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, env: { ...process.env, WORKER_STATE_DIR: join(tmp, 'ut-state') } });
+  assert.equal(r.status, 0, r.error ? `${r.error}\n${r.stderr}` : r.stderr);
 });
 
 // 翻译解读回传：400 禁图必须直接失败，422 格式错误才允许返工并消耗模型调用次数。
 test('执行器翻译解读回传：400 禁图直接失败，422 格式错误可返工', { skip: !hasPython && '未安装 python3' }, () => {
   const r = spawnSync(pythonBin, ['-m', 'unittest', 'discuss.test_interpretation.InterpretationCompletionErrorTest'], {
-    cwd: ROOT, encoding: 'utf8', env: { ...process.env, WORKER_STATE_DIR: join(tmp, 'interp-completion-state') },
+    cwd: ROOT, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, env: { ...process.env, WORKER_STATE_DIR: join(tmp, 'interp-completion-state') },
   });
-  assert.equal(r.status, 0, r.stderr || r.stdout);
+  assert.equal(r.status, 0, r.error ? `${r.error}\n${r.stderr}` : (r.stderr || r.stdout));
 });
 
 test('端到端：翻译解读禁图 400 只调用一次模型并落库失败，格式 422 返工后成功入库', { skip: !hasPython && '未安装 python3', timeout: 60000 }, async () => {
@@ -91,8 +91,8 @@ print(json.dumps([worker.is_history_title(t) for t in json.load(sys.stdin)]))
 
 // 与讨论组项目的接口兼容：契约样本始终运行；设置 DISCUSSION_GROUP_DIR（部署时自动设置）时另对真实脚本运行
 test('执行器与讨论组项目的接口兼容（Python unittest）', { skip: !hasPython && '未安装 python3' }, () => {
-  const r = spawnSync(pythonBin, ['-m', 'unittest', 'discuss/test_discussion_compat.py'], { cwd: ROOT, encoding: 'utf8', env: { ...process.env, WORKER_STATE_DIR: join(tmp, 'compat-state') } });
-  assert.equal(r.status, 0, r.stderr);
+  const r = spawnSync(pythonBin, ['-m', 'unittest', 'discuss/test_discussion_compat.py'], { cwd: ROOT, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, env: { ...process.env, WORKER_STATE_DIR: join(tmp, 'compat-state') } });
+  assert.equal(r.status, 0, r.error ? `${r.error}\n${r.stderr}` : r.stderr);
 });
 
 // 假 claude：按提示词中的阶段结果路径写出阶段结果；FAKE_FAIL_STAGE 指定的阶段不写结果（模拟失败）
@@ -167,11 +167,14 @@ if stage in ("r2", "r3", "r4"):
         assert "补全只有章节或行号的定位" in prompt
         assert "--context-file 随正式派发内联" in prompt and "概括逐项执行结果" in prompt
         assert "未执行原因以及相关章节是否仍有冲突" in prompt
-        assert open(os.path.join(d, "sota/r4-evidence.md")).read() == "E01 已补齐"
+        evidence_text = open(os.path.join(d, "sota/r4-evidence.md")).read()
+        assert "E01 已补齐" in evidence_text and "缺口与限制" in evidence_text
         brief = open(os.path.join(d, "sota/r4-brief.md")).read()
         assert "续做说明执行情况" in brief
         assert "补齐 E01 | 已执行 | report/测试报告-v0.1.md:1 | 按原始材料补证" in brief
         assert "删去旧前提 | 已执行 | report/测试报告-v0.1.md:1 | 统一正文适用范围" in brief
+        assert "B-verifier-1" in brief and "已修复" in brief
+        assert "冻结待核清单" in prompt
     # 研讨完整、插件法定人数满足（执行器据此确认复审轮可作为通过依据；意见收集轮的门槛由 Python 单元测试覆盖）
     json.dump({**({"required_delivery_met": True, "approving_origins": 1 if strong else 2} if stage == "r4" else {}),"depth": "standard", "complete": True, "quorum_met": True, "collected_only": False, "passable": not strong, "not_passable_reasons": ["强席位最终表决为异议"] if strong else [],
                "seat_verdicts": seats, "strong_objections": strong, "strong_unparsed": []}, open(os.path.join(rd, "verdict.json"), "w"))
@@ -189,15 +192,42 @@ if stage == "resume-r4":
     assert "report/工作稿.md:42" in prompt
     assert "相关章节是否还有等义旧表述" in prompt
     assert "适用对象、触发条件和处置范围" in prompt and "更窄或更宽" in prompt
+    log_lines = open(log).read().splitlines()
+    resumed_try = log_lines.count("resume-r4")
+    if resumed_try > 1:
+        assert "上次续做前修订未通过" in prompt
+    settings = json.loads(args[args.index("--settings") + 1])["env"]
+    snap_ids = []
+    snap_path = settings.get("SOTA_STAGE_CHECK_FILE")
+    if snap_path and os.path.exists(snap_path):
+        snap_ids = [item["id"] for item in json.load(open(snap_path)).get("pendingItems", [])]
     res["report_file"] = "report/测试报告-v0.1.md"
-    open(os.path.join(d, res["report_file"]), "w").write("工作稿已修订")
-    for filename in ("r4-body.md", "r4-evidence.md"):
-        open(os.path.join(d, "sota", filename), "w").write("E01 已补齐")
-    open(os.path.join(d, "sota/r4-brief.md"), "w").write(
-        "## 续做说明执行情况\\n\\n"
-        "| 补齐 E01 | 已执行 | report/测试报告-v0.1.md:1 | 按原始材料补证 |\\n"
-        "| 删去旧前提 | 已执行 | report/测试报告-v0.1.md:1 | 统一正文适用范围 |\\n"
-    )
+    os.makedirs(os.path.join(d, "report"), exist_ok=True)
+    open(os.path.join(d, res["report_file"]), "w").write("# 测试报告\\n\\n> 版本：v0.1\\n\\n## 结论\\n\\n工作稿已修订\\n")
+    bad_modes = [m for m in os.environ.get("FAKE_RESUME_BAD_MODES", "").split(",") if m]
+    bad_count_path = os.path.join(d, "sota", "resume-bad-count")
+    try:
+        bad_index = int(open(bad_count_path).read().strip() or "0")
+    except (OSError, ValueError):
+        bad_index = 0
+    bad_mode = bad_modes[bad_index] if bad_index < len(bad_modes) else ""
+    bad_now = bool(bad_mode)
+    if bad_now:
+        open(bad_count_path, "w").write(str(bad_index + 1))
+    open(os.path.join(d, "sota/r4-body.md"), "w").write("# 修订正文\\n\\n## 结论\\n\\nE01 已补齐\\n")
+    evidence_path = os.path.join(d, "sota/r4-evidence.md")
+    if bad_now and bad_mode == "evidence":
+        if os.path.exists(evidence_path):
+            os.unlink(evidence_path)
+    else:
+        open(evidence_path, "w").write("E01 已补齐\\n\\n边界：离线/纯本地核验记录已同步，缺口与限制已说明。\\n")
+    brief = ("## 续做说明执行情况\\n\\n"
+             "| 补齐 E01 | 已执行 | report/测试报告-v0.1.md:1 | 按原始材料补证 |\\n"
+             "| 删去旧前提 | 已执行 | report/测试报告-v0.1.md:1 | 统一正文适用范围 |\\n")
+    if not (bad_now and bad_mode == "mapping"):
+        for ident in snap_ids:
+            brief += "| " + ident + " | 已修复 | report/测试报告-v0.1.md:1 | 已按冻结待核项核对并修订 |\\n"
+    open(os.path.join(d, "sota/r4-brief.md"), "w").write(brief)
 if stage == "final":
     if os.environ.get("FAKE_R4_RESUMED") == "1":
         assert "本次重排的续做说明" not in prompt
@@ -497,6 +527,27 @@ test('端到端：r4 实质异议重排先修订证据，再复核并终审', { 
   const next = startWorker(s, { FAKE_R4_RESUMED: '1' });
   assert.ok(await waitFor(() => s.app.topics.get(s.topicId).status === 'completed'), next.output());
   assert.deepEqual(readFileSync(s.log, 'utf8').trim().split('\n'), ['resume-r4', 'r4', 'rev4', 'final']);
+});
+
+test('端到端：续做 r4 缺材料或缺映射先退修，修正后进入 r4 与终审', { skip: !hasPython && '未安装 python3', timeout: 60000 }, async () => {
+  const s = await setup('r4-resume-bad');
+  const first = startWorker(s, { FAKE_R4_BLOCK: '1' });
+  assert.ok(await waitFor(() => s.app.topics.get(s.topicId).status === 'failed'), first.output());
+  first.proc.kill('SIGTERM');
+  await new Promise((resolve) => first.proc.once('exit', resolve));
+  writeFileSync(s.log, '');
+  s.app.topics.requeue(s.topicId, 'test', '补齐 E01；删去旧前提');
+  const next = startWorker(s, {
+    FAKE_R4_RESUMED: '1', FAKE_RESUME_BAD_MODES: 'evidence,mapping', STAGE_MAX_ATTEMPTS: '3',
+  });
+  assert.ok(await waitFor(() => s.app.topics.get(s.topicId).status === 'completed'), next.output());
+  const stages = readFileSync(s.log, 'utf8').trim().split('\n');
+  assert.equal(stages.filter((x) => x === 'resume-r4').length, 3, stages.join(','));
+  assert.deepEqual(stages.slice(-3), ['r4', 'rev4', 'final']);
+  const errors = s.db.all("SELECT message FROM topic_events WHERE topic_id = :id AND internal = 1 AND kind = 'error'", { id: s.topicId })
+    .map((e) => e.message).join('\n');
+  assert.match(errors, /续做前修订无法读取材料：sota\/r4-evidence\.md/);
+  assert.match(errors, /缺少冻结待核项 B-verifier-1/);
 });
 
 test('端到端：按讨论组额度检查脚本的结论等待并展示状态，恢复后继续', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async () => {
