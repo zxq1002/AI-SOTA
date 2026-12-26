@@ -9,8 +9,10 @@ import time
 import unittest
 import signal
 import shlex
+import shutil
 import socket
 import socketserver
+import stat
 import threading
 import subprocess
 from unittest.mock import patch
@@ -1662,7 +1664,11 @@ class Stages(unittest.TestCase):
             prompt = worker.build_prompt(wd, worker.RESUME_REVISION, t)
             self.assertIn(f"读取 {wd.relative_to(worker.HOME)}/sota/stages/rev3.json 指定的当前工作稿", prompt)
             for key in ("r1", "draft", "r2", "rev2", "r3", "rev3"):
-                (wd / "sota/stages" / f"{key}.json").write_text('{"status":"done","need_next_round":true}')
+                value = {"status": "done", "need_next_round": True}
+                if key == "rev3":
+                    value["report_file"] = "report/rev3.md"
+                (wd / "sota/stages" / f"{key}.json").write_text(json.dumps(value))
+            worker.safe_write(wd, "report", "rev3.md", data="# 修订工作稿\n\n## 结论\n\n初始。\n")
             worker.save_invalid_stages(t, worker.stages_from("r4"))
             worker.save_review_quorum(t, {"r3": False})
             w = worker.Worker()
@@ -4348,10 +4354,16 @@ class OfflinePolicyAndIsolation(unittest.TestCase):
 
         w2 = worker.Worker()
         self.addCleanup(w2.proxy.stop)
-        with patch.object(w2, "report"), patch.object(w2, "bind_model_config", lambda *a: None), \
+
+        def explicit_cancel(workdir, stage):
+            with patch.object(worker, "api", return_value={"active": False, "status": "cancelled"}):
+                w2.report("stage", "管理员明确取消")
+
+        with patch.object(w2, "bind_model_config", lambda *a: None), \
                 patch.object(worker, "freeze_locked_clauses", lambda *a: None), \
+                patch.object(worker, "api", return_value={"active": True, "status": "discussing"}), \
                 patch.object(w2, "run_preflight"), patch.object(worker, "api_retry", return_value={}), \
-                patch.object(w2, "run_stage", side_effect=worker.Cancelled()):
+                patch.object(w2, "run_stage", side_effect=explicit_cancel):
             w2.run_topic(topic)
         self.assertFalse(lock.exists(), "明确取消应清理私有离线锁")
 
@@ -4377,6 +4389,93 @@ class OfflinePolicyAndIsolation(unittest.TestCase):
                 patch.object(worker, "api_retry", return_value={}):
             w3.run_topic(topic)
             self.assertFalse(lock.exists(), "完整交付成功后应清理私有离线锁")
+
+    def test_recoverable_interruptions_keep_offline_lock_and_frozen_manifest(self):
+        root, home, state, wd, topic = _workspace_fixture(self, topic={
+            "id": 8, "publicId": "lock-recover", "title": "离线任务", "body": "禁止外部检索"})
+        lock = worker.offline_lock_path(topic)
+        self.assertEqual(worker.resolve_offline_policy(topic, wd), worker.OFFLINE)
+        _write(wd / "sota/stages/r3.json", json.dumps({
+            "stage": "r3", "status": "done", "report_file": "report/work.md",
+            "blocking": [{"seat": "verifier", "issue": "重大问题", "location": "sota/r3-body.md:1"}]}))
+        manifest = worker.freeze_stage_check_manifest(wd, "r4", topic, affected=worker.stages_from("r4"), will_clear=True)
+        primary = worker._stage_check_manifest_path(topic)
+        backup = worker._stage_check_manifest_backup_path(topic)
+        self.assertTrue(primary.exists() and backup.exists())
+        expected_ids = [i["id"] for i in manifest["pendingItems"]]
+        self.assertIn("B-verifier-1", expected_ids)
+
+        def run_with_interrupt(reply=None, error=None):
+            w = worker.Worker()
+            self.addCleanup(w.proxy.stop)
+
+            def api_side_effect(method, path, body=None, **kwargs):
+                if path.endswith("/report") and (body or {}).get("message") == "触发中断":
+                    if error is not None:
+                        raise error
+                    return reply
+                if path.endswith("/report"):
+                    return {"active": True, "status": "discussing"}
+                if path.endswith("/fail"):
+                    return {}
+                if path.endswith("/complete"):
+                    return {}
+                return {}
+
+            def stage(workdir, key):
+                if key == "r4":
+                    w.report("stage", "触发中断")
+                return {"status": "done"}
+
+            skipped = {k for k, _, _ in worker.STAGES if k not in ("r4",)}
+            with patch.object(w, "bind_model_config", lambda *a: None), \
+                    patch.object(worker, "freeze_locked_clauses", lambda *a: None), \
+                    patch.object(worker, "skipped_stages", return_value=skipped), \
+                    patch.object(worker, "final_pass_blocked", return_value=None), \
+                    patch.object(worker, "api", side_effect=api_side_effect), \
+                    patch.object(worker, "api_retry", return_value={}), \
+                    patch.object(w, "run_stage", side_effect=stage):
+                w.run_topic(topic)
+            self.assertTrue(lock.exists(), "可恢复中断不得清理私有离线锁")
+            self.assertTrue(primary.exists() and backup.exists(), "可恢复中断不得清理冻结待核清单")
+            saved = worker.load_stage_check_manifest(topic, wd)
+            self.assertEqual([i["id"] for i in saved["pendingItems"]], expected_ids)
+            restarted = worker.resolve_offline_policy(topic, wd)
+            self.assertTrue(restarted.offline)
+            self.assertTrue(any(e["source"] == "private_lock" for e in restarted.sources))
+
+        run_with_interrupt(reply={"active": False, "status": "discussing", "maintenance": True})
+        run_with_interrupt(reply={"active": False, "status": "discussing", "validationBlocked": True})
+        run_with_interrupt(error=worker.ApiError("任务租约不匹配", 409))
+
+        # 明确取消才清理离线锁与冻结清单
+        w4 = worker.Worker()
+        self.addCleanup(w4.proxy.stop)
+
+        def api_cancel(method, path, body=None, **kwargs):
+            if path.endswith("/report") and (body or {}).get("message") == "取消":
+                return {"active": False, "status": "cancelled"}
+            if path.endswith("/report"):
+                return {"active": True, "status": "discussing"}
+            return {}
+
+        def cancel_stage(workdir, key):
+            if key == "r4":
+                w4.report("stage", "取消")
+            return {"status": "done"}
+
+        skipped = {k for k, _, _ in worker.STAGES if k not in ("r4",)}
+        with patch.object(w4, "bind_model_config", lambda *a: None), \
+                patch.object(worker, "freeze_locked_clauses", lambda *a: None), \
+                patch.object(worker, "skipped_stages", return_value=skipped), \
+                patch.object(worker, "final_pass_blocked", return_value=None), \
+                patch.object(worker, "api", side_effect=api_cancel), \
+                patch.object(worker, "api_retry", return_value={}), \
+                patch.object(w4, "run_stage", side_effect=cancel_stage):
+            w4.run_topic(topic)
+        self.assertFalse(lock.exists())
+        self.assertFalse(primary.exists())
+        self.assertFalse(backup.exists())
 
     def test_offline_inference_proxy_filter_reserialization_roles_and_uds(self):
         import http.server
@@ -4486,6 +4585,9 @@ class OfflinePolicyAndIsolation(unittest.TestCase):
                 (final_token, "/v1/responses?x=1", {"model": "gpt-test", "input": "x"}, 403),
                 (final_token, "/v1/responses", {"model": "gpt-test",
                                                 "input": [{"type": "input_image", "image_url": "https://x.test/a.png"}]}, 403),
+                (host_token, "/v1/responses", {"model": "host-model", "input": "x"}, 403),
+                (seat_token, "/v1/responses", {"model": "seat-model", "input": "x"}, 403),
+                (final_token, "/v1/messages", {"model": "gpt-test", "messages": []}, 403),
             ]
             for token, path, payload, expected in reject_cases:
                 with self.subTest(path=path, payload=str(payload)[:80]):
@@ -4519,6 +4621,19 @@ class OfflinePolicyAndIsolation(unittest.TestCase):
                 self.assertNotEqual(agent_sock, seat_sock)
                 self.assertNotEqual(agent_sock.parent, seat_sock.parent)
                 self.assertTrue(agent_sock.exists() and seat_sock.exists())
+                self.assertIn(os.geteuid(), bridge.allowed_for("host"))
+                self.assertIn(os.geteuid(), bridge.allowed_for("seat"))
+                # SO_PEERCRED 实际拒绝不在白名单内的对端 UID
+                denied_sock = wd / "denied.sock"
+                proxy.start_uds(denied_sock, allowed_uids={os.geteuid() + 4242})
+                try:
+                    denied_status, _ = worker._unix_http_post(
+                        denied_sock, "/v1/messages", {"Authorization": "Bearer " + seat_token},
+                        json.dumps({"model": "seat-model", "messages": []}).encode())
+                    self.assertEqual(denied_status, 0, "不在 SO_PEERCRED 白名单的连接必须被断开")
+                finally:
+                    proxy.stop_uds(denied_sock)
+                    denied_sock.unlink(missing_ok=True)
                 status, _ = worker._unix_http_post(
                     seat_sock, "/v1/messages", {"Authorization": "Bearer " + seat_token},
                     json.dumps({"model": "seat-model", "messages": []}).encode())
@@ -4533,12 +4648,327 @@ class OfflinePolicyAndIsolation(unittest.TestCase):
             self.assertFalse(agent_sock.exists() if 'agent_sock' in locals() else False)
             self.assertFalse(bridge.paths)
 
+            # 调度器不在席位私有组时：即使 chown 失败，端点仍由 SO_PEERCRED 按目标 UID 限制并可校验
+            import types
+            real_getpwnam = worker.pwd.getpwnam
+            real_getgrouplist = os.getgrouplist
+
+            def fake_getpwnam(name):
+                if name in ("fake-host", "fake-seat"):
+                    return types.SimpleNamespace(pw_name=name, pw_uid=os.geteuid() + (111 if name == "fake-host" else 222),
+                                                 pw_gid=os.getegid(), pw_dir=str(home))
+                return real_getpwnam(name)
+
+            import types as _types
+            os.chmod(root, 0o755)
+            with patch.object(worker.pwd, "getpwnam", side_effect=fake_getpwnam), \
+                    patch.object(worker, "AGENT_USER", "fake-host"), \
+                    patch.object(worker, "SEAT_USER", "fake-seat"), \
+                    patch.object(worker.os, "getgrouplist",
+                                 side_effect=lambda name, gid: [gid] if name.startswith("fake-") else real_getgrouplist(name, gid)), \
+                    patch.object(worker.os, "chown", side_effect=PermissionError("denied")):
+                fake_bridge = worker.OfflineInferenceBridge(proxy, "fake-uid", wd)
+                fake_bridge.start()
+                try:
+                    self.assertEqual(fake_bridge.allowed_for("host"), {os.geteuid(), os.geteuid() + 111})
+                    self.assertEqual(fake_bridge.allowed_for("seat"), {os.geteuid(), os.geteuid() + 222})
+                    self.assertEqual(stat.S_IMODE(fake_bridge.socket_for("host").stat().st_mode), 0o666)
+                    status, _ = worker._unix_http_post(
+                        fake_bridge.socket_for("host"), "/v1/messages",
+                        {"Authorization": "Bearer " + host_token},
+                        json.dumps({"model": "host-model", "messages": []}).encode())
+                    self.assertEqual(status, 200)
+                finally:
+                    fake_bridge.stop()
+
+            # check_access 的 DAC 位掩码：属组被显式拒绝时不得因 other 位命中而放行
+            self.assertFalse(worker.OfflineInferenceBridge._mode_allows(0o701, 0o100, 1000, 100, 2000, {100}))
+            self.assertFalse(worker.OfflineInferenceBridge._mode_allows(0o606, 0o200, 1000, 100, 2000, {100}))
+            self.assertTrue(worker.OfflineInferenceBridge._mode_allows(0o711, 0o100, 1000, 100, 2000, {100}))
+            dacrepo = Path(tempfile.mkdtemp(dir="/tmp", prefix="worker-dac-"))
+            self.addCleanup(shutil.rmtree, dacrepo, ignore_errors=True)
+            os.chmod(dacrepo, 0o755)
+            sub = dacrepo / "sub"
+            sub.mkdir()
+            os.chmod(sub, 0o701)
+            sock_file = sub / "s.sock"
+            raw_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                raw_sock.bind(str(sock_file))
+                os.chmod(sock_file, 0o606)
+                raw_sock.listen(1)
+                group_id = sub.stat().st_gid
+                checker = worker.OfflineInferenceBridge(proxy, "dac-check", dacrepo)
+                checker.paths["agent"] = sock_file
+                checker.allowed_uids["agent"] = {2000}
+                fake_user = _types.SimpleNamespace(pw_name="fake-host", pw_uid=2000, pw_gid=group_id)
+                with patch.object(worker, "_offline_role_user", return_value=fake_user), \
+                        patch.object(worker.os, "getgrouplist", return_value=[group_id]):
+                    with self.assertRaisesRegex(RuntimeError, "权限不允许"):
+                        checker.check_access("host")
+            finally:
+                raw_sock.close()
+            # SO_PEERCRED 不可用时 bridge 必须 Fail-Closed
+            saved_peercred = getattr(socket, "SO_PEERCRED")
+            try:
+                delattr(socket, "SO_PEERCRED")
+                with self.assertRaisesRegex(RuntimeError, "SO_PEERCRED|Fail-Closed"):
+                    worker.OfflineInferenceBridge(proxy, "no-peercred", wd).start()
+            finally:
+                setattr(socket, "SO_PEERCRED", saved_peercred)
+
         # 缺少 OFFLINE_CODEX_UPSTREAM_URL：/v1/responses 明确拒绝且不转发
         with patch.dict(os.environ, {**env, "OFFLINE_CODEX_UPSTREAM_URL": ""}):
             before = len(received)
             code, _ = post(final_token, "/v1/responses", {"model": "gpt-test", "input": "hello"})
             self.assertEqual(code, 502)
             self.assertEqual(len(received), before)
+
+    def test_large_research_prefix_declaration_and_per_attempt_offline_refresh(self):
+        root, home, state, wd, topic = _workspace_fixture(self)
+        # 超过 256 KiB 的 research.md 首行离线声明仍须生效；读取异常从严离线
+        _write(wd / "sota/research.md", "离线模式：是\n" + ("数据" * 160 * 1024))
+        decision = worker.resolve_offline_policy(topic, wd)
+        self.assertEqual(decision, worker.OFFLINE)
+        self.assertTrue(decision.untrusted_only)
+        worker.clear_offline_lock(topic)
+        (wd / "sota/research.md").unlink()
+        (wd / "sota/research.md").symlink_to(wd / "missing-target")
+        decision = worker.resolve_offline_policy(topic, wd)
+        self.assertEqual(decision, worker.OFFLINE, "声明文件无法安全读取时不得静默按在线执行")
+        worker.clear_offline_lock(topic)
+        (wd / "sota/research.md").unlink()
+
+        def run_stage_case(write_flag_before, write_flag_during):
+            root2, home2, state2, wd2, topic2 = _workspace_fixture(self)
+            if write_flag_before:
+                _write(wd2 / "sota/offline.flag", "离线模式：是\n")
+            w = worker.Worker()
+            self.addCleanup(w.proxy.stop)
+            w.topic = topic2
+            w.model_config = None
+            w.seats_file = None
+            w.invalid, w.quorum = set(), {}
+            w.trusted_verdicts = None
+            w.preserve_strategy_objections = False
+            w.final_feedback = w.final_review_ok = w.final_council = None
+            w.report = lambda *a, **k: None
+            w.set_busy = lambda *a, **k: None
+            w.offline_policy = worker.resolve_offline_policy(topic2, wd2)  # 旧裁决（未含稍后声明）
+            observed = {"preflight": [], "model": [], "usage_calls": 0, "usage": []}
+
+            def fake_usage():
+                observed["usage_calls"] += 1
+                return "usage-snapshot"
+
+            def fake_preflight(workdir, stage):
+                observed["preflight"].append(bool(w.offline_policy and w.offline_policy.offline))
+
+            def fake_claude(workdir, stage, attempt):
+                observed["model"].append(bool(w.offline_policy and w.offline_policy.offline))
+                if write_flag_during:
+                    _write(wd2 / "sota/offline.flag", "离线模式：是\n")
+                worker.safe_write(wd2, "sota", "stages", f"{stage}.json", data=json.dumps({
+                    "stage": stage, "status": "done", "summary": "ok"}))
+                return 0, {"is_error": False}, ""
+
+            def fake_record(workdir, stage, tag, started, pre, post, res, code, archives):
+                observed["usage"].append((pre, post))
+
+            with patch.object(w, "run_preflight", side_effect=fake_preflight), \
+                    patch.object(w, "run_claude", side_effect=fake_claude), \
+                    patch.object(w, "claude_usage", side_effect=fake_usage), \
+                    patch.object(w, "record_stage_usage", side_effect=fake_record), \
+                    patch.object(worker, "save_invalid_stages", lambda *a, **k: None), \
+                    patch.object(worker, "save_review_quorum", lambda *a, **k: None):
+                w.run_stage(wd2, "r1")
+            return observed
+
+        # 阶段开始前已有本地离线声明：即使旧裁决为在线，本阶段预检/用量/模型全部改为离线
+        observed = run_stage_case(True, False)
+        self.assertEqual(observed["preflight"], [True])
+        self.assertEqual(observed["model"], [True])
+        self.assertEqual(observed["usage_calls"], 0)
+        self.assertEqual(observed["usage"], [(None, None)])
+
+        # 阶段中途新增本地离线声明：usage_post 必须重新裁决并跳过未隔离额度查询
+        observed = run_stage_case(False, True)
+        self.assertEqual(observed["preflight"], [False])
+        self.assertEqual(observed["model"], [False])
+        self.assertEqual(observed["usage_calls"], 1, "仅阶段开始时的在线 usage_pre 可查询；转离线后不得再查")
+        self.assertEqual(observed["usage"], [("usage-snapshot", None)])
+
+    def test_stage_check_snapshot_preserves_setgid_and_host_group(self):
+        import types
+        root, home, state, wd, topic = _workspace_fixture(self)
+        _write(wd / "sota/stages/rev3.json", json.dumps({"status": "done", "report_file": "report/work.md"}))
+        _write(wd / "report/work.md", "# 报告\n\n内容\n")
+        manifest = worker.freeze_stage_check_manifest(
+            wd, "r4", topic, affected=worker.stages_from("r4"), will_clear=True, guidance={})
+        groups = set(os.getgroups()) | {os.getegid()}
+        target_gid = next((g for g in sorted(groups) if g != os.getegid()), os.getegid())
+        fake_user = types.SimpleNamespace(
+            pw_name="host-group-sim", pw_uid=os.geteuid(), pw_gid=target_gid, pw_dir=str(home))
+        with patch.object(worker, "AGENT_USER", "host-group-sim"), \
+                patch.object(worker.pwd, "getpwnam", return_value=fake_user):
+            snap = worker.write_stage_check_snapshot(wd, "r4", topic, manifest)
+            snap2 = worker.write_stage_check_snapshot(wd, "r4", topic, manifest)
+        directory = worker._stage_check_snapshot_dir()
+        dst = directory.lstat()
+        self.assertTrue(dst.st_mode & stat.S_ISGID, "stage-checks 必须保留 setgid 以继承宿主属组")
+        self.assertEqual(dst.st_gid, target_gid)
+        self.assertEqual(stat.S_IMODE(dst.st_mode), 0o2750)
+        for path in (snap, snap2):
+            st = path.lstat()
+            self.assertEqual(st.st_gid, target_gid)
+            self.assertEqual(stat.S_IMODE(st.st_mode), 0o440)
+            self.assertTrue(st.st_mode & stat.S_IRGRP)
+            self.assertFalse(st.st_mode & 0o022, "宿主只读，不得可写")
+        snap.unlink()
+        snap2.unlink()
+
+    def test_offline_octopus_pinned_contract_verified_and_bound(self):
+        root, home, state, wd, topic = _workspace_fixture(self)
+        locked = worker.REVIEW_SCRIPTS_DIR
+        commit = "b" * 40
+        version = "11.23.0"
+        name = f"{version}-{commit[:12]}"
+        payload = "plugin-source\n"
+        digest = hashlib.sha256(payload.encode()).hexdigest()
+        _write(locked / "lib" / "council-env.sh", 'pin_config="$COUNCIL_ROOT/.claude/octopus-pin.json"\n')
+        _write(locked / "lib" / "council-plugin.py",
+               "UPSTREAM_COMMITS = " + repr({commit: {"scripts/lib/plugin.py": digest}}) + "\n")
+        for rel in ("lib/council-env.sh", "lib/council-plugin.py"):
+            _write(home / "scripts" / rel, (locked / rel).read_text())
+        pin_path = home / ".claude" / "octopus-pin.json"
+        _write(pin_path, json.dumps({"plugin_version": version, "commit": commit}))
+        pinned = home / ".claude-octopus" / "pinned" / name / "scripts" / "lib"
+        _write(pinned / "plugin.py", payload)
+        with patch.dict(os.environ, {"HOME": str(home)}):
+            self.assertTrue(worker.verify_locked_scripts(home / "scripts", locked))
+            staged = worker.prepare_offline_octopus_plugin(
+                "octo-test", project_root=home, locked_root=locked, agent_home=home)
+            self.assertEqual(staged["name"], name)
+            self.assertEqual((staged["source"] / "scripts/lib/plugin.py").read_text(), payload)
+            cmd = worker.bwrap_offline_command(
+                ["claude", "-p", "x"], wd, role="host", socket_path="/tmp/a.sock", octopus_plugin=staged)
+            target = f"/tmp/home/.claude-octopus/pinned/{name}"
+            self.assertIn(target, cmd)
+            idx = cmd.index("--ro-bind", cmd.index("--tmpfs"))
+            self.assertEqual(cmd[idx + 1], str(staged["source"]))
+            self.assertEqual(cmd[idx + 2], target)
+            # 与锁定入口 Path.home()/.claude-octopus/pinned/<名称>/scripts/lib/plugin.py 的查找路径一致
+            self.assertTrue((staged["source"] / "scripts" / "lib" / "plugin.py").is_file())
+            worker.cleanup_offline_bin("octo-test")
+            self.assertFalse(staged["source"].exists())
+            # 缺失副本
+            shutil.rmtree(home / ".claude-octopus")
+            with self.assertRaisesRegex(RuntimeError, "固定 Octopus 插件副本缺失"):
+                worker.verify_locked_scripts(home / "scripts", locked)
+            # 缺少 pin 配置
+            pin_path.unlink()
+            with self.assertRaisesRegex(RuntimeError, "缺少 .claude/octopus-pin.json"):
+                worker.verify_locked_scripts(home / "scripts", locked)
+            # 未登记的提交
+            _write(pin_path, json.dumps({"plugin_version": version, "commit": "c" * 40}))
+            _write(pinned / "plugin.py", payload)
+            with self.assertRaisesRegex(RuntimeError, "未登记"):
+                worker.verify_locked_scripts(home / "scripts", locked)
+            # 摘要不符
+            _write(pin_path, json.dumps({"plugin_version": version, "commit": commit}))
+            _write(pinned / "plugin.py", payload + "tampered")
+            with self.assertRaisesRegex(RuntimeError, "摘要.*不符"):
+                worker.verify_locked_scripts(home / "scripts", locked)
+
+    def test_offline_preflight_tmpdir_order_with_bwrap(self):
+        root, home, state, wd, topic = _workspace_fixture(self, topic={
+            "id": 3, "publicId": "preflight-off", "title": "离线预检", "body": "禁止外部检索"})
+        script = home / "scripts" / "quota-preflight.sh"
+        _write(script, "#!/bin/bash\nexit 0\n")
+        script.chmod(0o755)
+        tmpdir = root / "manual-tmp"
+        tmpdir.mkdir()
+        w = worker.Worker()
+        self.addCleanup(w.proxy.stop)
+        w.topic = topic
+        w.model_config = {"protocol": 2, "routes": [], "bindings": {}, "council": {"seats": []}, "finalReview": {}}
+        w.seats_file = None
+        w.active_balance_file = None
+        w.active_opencode_balance_file = None
+        w.report = lambda *a, **k: None
+        captured = {}
+
+        def fake_run_agent(cmd, **kwargs):
+            captured["cmd"] = list(cmd)
+            raise RuntimeError("stop-after-capture")
+
+        with patch.object(worker, "verify_offline_isolation", return_value={"verified": True, "offline": True}), \
+                patch.object(worker, "run_agent", side_effect=fake_run_agent), \
+                patch.dict(os.environ, {"ALLOW_HTTP_TEST": "1", "OFFLINE_BWRAP_BIN": "/usr/bin/fake-bwrap"}):
+            with self.assertRaisesRegex(RuntimeError, "stop-after-capture"):
+                w.run_preflight(wd, "r1", manual={
+                    "tmpdir": str(tmpdir), "deadline": time.monotonic() + 60,
+                    "cancelled": lambda: False, "providers": ["claude"]})
+        cmd = captured["cmd"]
+        self.assertEqual(cmd[0], "/usr/bin/fake-bwrap")
+        self.assertEqual(cmd[1], "--unshare-user", "bwrap 首参后不能插入 TMPDIR= 赋值")
+        self.assertIn("--unshare-net", cmd)
+        inner = cmd[cmd.index("--") + 1:]
+        self.assertEqual(inner[0], "/usr/bin/env")
+        self.assertIn(f"TMPDIR={tmpdir}", inner[:8], inner[:8])
+
+    def test_offline_host_model_config_none_and_setup_failure_cleanup(self):
+        root, home, state, wd, topic = _workspace_fixture(self, topic={
+            "id": 4, "publicId": "offline-cleanup", "title": "离线任务", "body": "禁止外部检索"})
+        with self.assertRaisesRegex(RuntimeError, "受控模型配置|Fail-Closed"):
+            worker.verify_offline_isolation(topic, wd, role="host", model_config=None, check_scripts=False)
+
+        fake_claude = root / "fake-claude-cleanup"
+        marker = root / "fake-claude-started"
+        _write(fake_claude, f"""#!/usr/bin/env python3
+open({str(marker)!r}, "w").write("started")
+print('{{"type":"result","is_error":false,"result":"ok"}}')
+""")
+        fake_claude.chmod(0o755)
+        fake_codex = root / "fake-codex-cleanup"
+        _write(fake_codex, "#!/bin/sh\nexit 0\n")
+        fake_codex.chmod(0o755)
+        _write(wd / "sota/stages/rev3.json", json.dumps({"status": "done", "report_file": "report/work.md"}))
+        _write(wd / "report/work.md", "# 报告\n\n内容\n")
+        manifest = worker.freeze_stage_check_manifest(
+            wd, "r4", topic, affected=worker.stages_from("r4"), will_clear=True, guidance={})
+        self.assertIsNotNone(manifest)
+        route = {"id": "route-test", "version": "1", "endpoint": "http://127.0.0.1:9",
+                 "credentialRef": "cred-test", "models": {"test-model": {"upstreamModel": "test-model"}},
+                 "originVendor": "anthropic", "modelFamily": "claude"}
+        config = {"protocol": 2, "routes": [route],
+                  "bindings": {"host": {"runnerType": "claude", "modelId": "test-model",
+                                        "routeId": "route-test", "routeRevision": "1"}},
+                  "host": {"bindingRef": "host"}, "council": {"seats": []}, "finalReview": {}}
+        w = worker.Worker()
+        self.addCleanup(w.proxy.stop)
+        w.topic = topic
+        w.model_config = config
+        w.seats_file = None
+        w.generation, w.lease_token = 1, "lease"
+        w.report = lambda *a, **k: None
+        with patch.object(worker, "CLAUDE_BIN", str(fake_claude)), \
+                patch.object(worker, "verify_offline_isolation", return_value={"verified": True, "offline": True}), \
+                patch.object(worker, "build_prompt", side_effect=RuntimeError("prompt-fail")), \
+                patch.dict(os.environ, {"ALLOW_HTTP_TEST": "1", "ROUTE_SECRET_CRED_TEST": "secret",
+                                        "CLAUDE_ROUTES_JSON": json.dumps({"routes": [route]}),
+                                        "CODEX_BIN": str(fake_codex)}):
+            with self.assertRaisesRegex(RuntimeError, "prompt-fail"):
+                w.run_claude(wd, "r4", 1)
+        self.assertFalse(marker.exists())
+        offline_bin = worker.MODEL_CONFIG_DIR / "offline-bin"
+        leftovers = list(offline_bin.iterdir()) if offline_bin.exists() else []
+        self.assertEqual(leftovers, [], f"提前失败不得残留离线包装器/插件目录：{leftovers}")
+        snap_dir = worker._stage_check_snapshot_dir()
+        self.assertEqual(list(snap_dir.glob("*.json")) if snap_dir.exists() else [], [])
+        for key_dir in (worker.MODEL_CONFIG_DIR / "host-keys", worker.STATE_DIR / "host-keys"):
+            self.assertEqual(list(key_dir.iterdir()) if key_dir.exists() else [], [])
+        self.assertTrue(all(rec.get("revoked") for rec in w.proxy.tokens.values()))
 
     def test_offline_bin_wrappers_bwrap_command_scripts_and_isolation_fail_closed(self):
         root, home, state, wd, topic = _workspace_fixture(self)
@@ -4643,10 +5073,17 @@ print(json.dumps({{"type": "result", "is_error": False, "result": "ok"}}))
         _write(fake_bwrap, """#!/usr/bin/env python3
 import os, sys
 args = sys.argv[1:]
-if "--" in args:
-    cmd = args[args.index("--") + 1:]
-    os.execvp(cmd[0], cmd)
-sys.exit(2)
+if args and args[0].startswith("TMPDIR="):
+    sys.stderr.write("bwrap 首参不能是环境赋值")
+    sys.exit(3)
+required = ("--unshare-user", "--unshare-net", "--die-with-parent", "--ro-bind", "--tmpfs")
+if not all(flag in args for flag in required):
+    sys.stderr.write("缺少断网隔离参数：" + repr(args[:8]))
+    sys.exit(4)
+if "--" not in args or args.index("--") < 3:
+    sys.exit(2)
+cmd = args[args.index("--") + 1:]
+os.execvp(cmd[0], cmd)
 """)
         fake_bwrap.chmod(0o755)
         route = {"id": "route-test", "version": "1", "endpoint": "http://127.0.0.1:9", "credentialRef": "cred-test",
@@ -4683,6 +5120,26 @@ sys.exit(2)
                                                                    "routeId": "native"}}, "host": {"bindingRef": "host"}}
             with self.assertRaisesRegex(RuntimeError, "原生|Fail-Closed"):
                 worker.verify_offline_isolation({**topic, "offline": True}, wd, role="host", model_config=native_config)
+            codex_council_config = {
+                **model_config,
+                "bindings": {**model_config["bindings"],
+                             "seat-codex": {"runnerType": "codex", "modelId": "gpt-test", "routeId": "native"}},
+                "council": {"seats": [{"id": "skeptic", "bindingRef": "seat-codex"}]},
+            }
+            with self.assertRaisesRegex(RuntimeError, "Codex Council|Fail-Closed"):
+                worker.verify_offline_isolation({**topic, "offline": True}, wd, role="host",
+                                                model_config=codex_council_config)
+            # 混合提供方中的 Codex Council 席位须在启动模型前明确拒绝且不残留隔离目录
+            before_bin = set((worker.MODEL_CONFIG_DIR / "offline-bin").glob("*")) if (worker.MODEL_CONFIG_DIR / "offline-bin").exists() else set()
+            w_mixed = worker.Worker()
+            self.addCleanup(w_mixed.proxy.stop)
+            w_mixed.topic = {**topic, "offline": True}
+            w_mixed.model_config = codex_council_config
+            w_mixed.generation, w_mixed.lease_token = 1, "lease"
+            with self.assertRaisesRegex(RuntimeError, "Codex Council|Fail-Closed"):
+                w_mixed.run_claude(wd, "r4", 1)
+            after_bin = set((worker.MODEL_CONFIG_DIR / "offline-bin").glob("*")) if (worker.MODEL_CONFIG_DIR / "offline-bin").exists() else set()
+            self.assertEqual(after_bin, before_bin)
             # final_review 在缺少受控 Codex 上游时停止且不启动模型
             with patch.dict(os.environ, {**base_env, "OFFLINE_CODEX_UPSTREAM_URL": ""}):
                 with self.assertRaisesRegex(RuntimeError, "Fail-Closed"):
@@ -4932,16 +5389,165 @@ class MaterialManifestValidation(unittest.TestCase):
         _write_valid_materials(wd, pending=())
         self.assertEqual(worker.validate_council_materials(wd, "r4"), [])
         (wd / "sota/stages/rev3.json").unlink()
-        self.assertEqual(worker.validate_council_materials(wd, "r4"), [])
+        problems = worker.validate_council_materials(wd, "r4")
+        self.assertTrue(any("工作稿" in p for p in problems), problems)
+
+    def test_manifest_identity_extra_contexts_task_quotes_and_evidence_status(self):
+        wd, topic = self._setup_valid()
+        draft = "report/work.md"
+        # 当前工作稿身份缺失/无效不得跳过引用与版本校验
+        _write(wd / "sota/stages/rev3.json", json.dumps({"status": "done"}))
+        problems = worker.validate_council_materials(wd, "r4")
+        self.assertTrue(any("工作稿" in p for p in problems), problems)
+        _write(wd / "sota/stages/rev3.json", json.dumps({"status": "done", "report_file": "report/missing.md"}))
+        problems = worker.validate_council_materials(wd, "r4")
+        self.assertTrue(any("当前工作稿无法读取" in p for p in problems), problems)
+        _write(wd / "sota/stages/rev3.json", json.dumps({"status": "done", "report_file": draft}))
+
+        # 额外 --context-file 也纳入引用与旧稿校验
+        _write(wd / "sota/extra.md", "# 附加材料\n\n旧稿引用 report/old.md:1。\n")
+        rels = ["sota/r4-body.md", "sota/r4-evidence.md", "sota/r4-brief.md", "sota/extra.md"]
+        problems = worker.validate_council_materials(wd, "r4", context_files=rels)
+        self.assertTrue(any("旧版工作稿引用" in p and "sota/extra.md" in p for p in problems), problems)
+
+        # 任务文本中的绑定逐字摘录同样核对
+        problems = worker.validate_council_materials(
+            wd, "r4", command_text="复核 report/work.md:1：“完全不存在”")
+        self.assertTrue(any("原文不符" in p and "任务文本" in p for p in problems), problems)
+        self.assertEqual(worker.validate_council_materials(
+            wd, "r4", command_text="复核 report/work.md:1：“测试报告”"), [])
+
+        # 证据状态与缺口/定位分别校验：仅“待核”不能同时充当状态与缺口说明
+        _write(wd / "sota/research.md", "研究记录\n\n来源 URL：https://docs.example.org/a\n")
+        _write(wd / "sota/r4-evidence.md", "# 证据摘要\n\nE01：待核\n")
+        problems = worker.validate_council_materials(wd, "r4")
+        self.assertTrue(any("缺少必需结构" in p for p in problems), problems)
+        _write(wd / "sota/r4-evidence.md", "# 证据摘要\n\nE01：未核实；缺口：公开资料未提及必需步骤。\n")
+        problems = worker.validate_council_materials(wd, "r4")
+        self.assertFalse(any("缺少必需结构" in p for p in problems), problems)
+
+    def test_gate_b_manifest_authority_and_consistency_fields(self):
+        wd, topic = self._setup_valid()
+        draft = "report/work.md"
+        manifest = worker.freeze_stage_check_manifest(wd, "r4", topic, affected=worker.stages_from("r4"), will_clear=True)
+        self.assertEqual(manifest["reportFile"], draft)
+        snap = worker.write_stage_check_snapshot(wd, "r4", topic, manifest)
+        cmd_ok = ("scripts/council-run.sh --collect --archive-dir runs/r4-1 --context-file sota/r4-body.md "
+                  "--context-file sota/r4-evidence.md --context-file sota/r4-brief.md 复核任务")
+        with patch.dict(os.environ, {"SOTA_STAGE_CHECK_FILE": str(snap)}):
+            self.assertIsNone(worker.council_context_problem(cmd_ok, str(wd)))
+            # review-r4 等非标准归档名且漏传三件套：按可信清单拒绝，不再退回纯预算检查
+            problem = worker.council_context_problem(
+                "scripts/council-run.sh --collect --archive-dir review-r4 --context-file report/work.md 任务", str(wd))
+            self.assertIsNotNone(problem)
+            self.assertIn("r4-body.md", problem)
+            _write_valid_materials(wd, n=3, draft=draft)
+            problem = worker.council_context_problem(
+                "scripts/council-run.sh --collect --archive-dir review-r4 --context-file sota/r3-body.md "
+                "--context-file sota/r3-evidence.md --context-file sota/r3-brief.md 任务", str(wd))
+            self.assertIsNotNone(problem)
+            # 归档轮次与清单冲突
+            problem = worker.council_context_problem(
+                "scripts/council-run.sh --collect --archive-dir runs/r3-1 --context-file sota/r4-body.md "
+                "--context-file sota/r4-evidence.md --context-file sota/r4-brief.md 任务", str(wd))
+            self.assertTrue("不一致" in (problem or "") or "混入" in (problem or ""), problem)
+            problem = worker.council_context_problem(
+                "scripts/council-run.sh --collect --archive-dir ../outside --context-file sota/r4-body.md "
+                "--context-file sota/r4-evidence.md --context-file sota/r4-brief.md 任务", str(wd))
+            self.assertIn("工作目录", problem or "")
+            bad = wd / "bad-version.json"
+            data = json.loads(snap.read_text())
+            data["version"] = 99
+            _write(bad, json.dumps(data))
+            with patch.dict(os.environ, {"SOTA_STAGE_CHECK_FILE": str(bad)}):
+                problem = worker.council_context_problem(cmd_ok, str(wd))
+                self.assertIn("版本", problem or "")
+                self.assertIn("不可用", problem or "")
+        snap.unlink()
+
+    def test_gate_a_passes_but_deleting_note_or_locked_clauses_rejected_by_gate_b(self):
+        wd, topic = self._setup_valid()
+        draft = "report/work.md"
+        _write(wd / "sota/stages/rev3.json", json.dumps({"status": "done", "report_file": draft}))
+        _write(wd / "sota/stages/resume-r4.json", json.dumps({"stage": "resume-r4", "status": "done", "report_file": draft}))
+        guidance = {"id": 12, "stage": "r4", "revise": True, "note": "核对 E01"}
+        topic["resumeGuidance"] = guidance
+        manifest = worker.freeze_stage_check_manifest(
+            wd, worker.RESUME_REVISION, topic, affected=worker.stages_from("r4"),
+            will_clear=False, guidance=guidance)
+        self.assertTrue(manifest["resumeNoteRequired"])
+        _write_valid_materials(wd, pending=(), note="核对 E01")
+        w = worker.Worker()
+        self.addCleanup(w.proxy.stop)
+        w.topic = topic
+        w.locked_clauses = None
+        w.final_council = None
+        w.stage_check_manifest = manifest
+        w._resume_manifest_required = True
+        w.check_resume_revision(wd, json.loads((wd / "sota/stages/resume-r4.json").read_text()))
+        snap = worker.write_stage_check_snapshot(wd, worker.RESUME_REVISION, topic, manifest)
+        self.assertTrue(json.loads(snap.read_text())["resumeNoteRequired"])
+        cmd = ("scripts/council-run.sh --collect --archive-dir runs/r4-1 --context-file sota/r4-body.md "
+               "--context-file sota/r4-evidence.md --context-file sota/r4-brief.md 复核任务")
+        # 关口 A 通过后删除必需续做说明：两个关口都拒绝
+        _write(wd / "sota/r4-brief.md", "复核重点：report/work.md:1（已修复）\n")
+        with self.assertRaisesRegex(RuntimeError, "续做说明执行情况"):
+            w.check_resume_revision(wd, json.loads((wd / "sota/stages/resume-r4.json").read_text()))
+        with patch.dict(os.environ, {"SOTA_STAGE_CHECK_FILE": str(snap)}):
+            problem = worker.council_context_problem(cmd, str(wd))
+            self.assertIn("续做说明执行情况", problem or "")
+        snap.unlink()
+
+        # 固定条文可信信息随脱敏清单传入关口 B
+        row = {"id": "L1", "source": "https://example.org/spec", "locator": "第 1 条", "text": "固定条文原文"}
+        record = {"version": 1, "clauses": [row]}
+        manifest2 = worker.freeze_stage_check_manifest(
+            wd, "r4", topic, affected=worker.stages_from("r4"), will_clear=True, guidance={})
+        _write_valid_materials(wd, pending=())
+        snap2 = worker.write_stage_check_snapshot(wd, "r4", topic, manifest2, locked_clauses=record)
+        with patch.dict(os.environ, {"SOTA_STAGE_CHECK_FILE": str(snap2)}):
+            problem = worker.council_context_problem(cmd, str(wd))
+            self.assertIn("缺少完整固定条文", problem or "")
+            _write(wd / "sota/r4-body.md", "# 报告正文\n\n" + worker.render_locked_clause(row) + "\n")
+            self.assertIsNone(worker.council_context_problem(cmd, str(wd)))
+        snap2.unlink()
+
+    def test_gate_b_uses_snapshot_adjudicated_offline_state(self):
+        topic = {"id": 22, "publicId": "gate-offline", "title": "测试议题", "body": "正文",
+                 "resumeGuidance": {"note": "禁止外部检索，仅限本地材料"}}
+        root, home, state, wd, topic = _workspace_fixture(self, topic=topic)
+        draft = "report/work.md"
+        _write(wd / "sota/stages/rev3.json", json.dumps({"status": "done", "report_file": draft}))
+        _write_valid_materials(wd, pending=())
+        manifest = worker.freeze_stage_check_manifest(
+            wd, "r4", topic, affected=worker.stages_from("r4"), will_clear=True, guidance={})
+        snap = worker.write_stage_check_snapshot(wd, "r4", topic, manifest, offline=True)
+        self.assertTrue(json.loads(snap.read_text())["offline"])
+        _write(wd / "sota/research.md", "研究记录\n\n来源 URL：https://docs.example.org/a\n")
+        _write(wd / "sota/r4-evidence.md", "# 证据摘要\n\n仅本地核对，记录缺口。\n")
+        cmd = ("scripts/council-run.sh --collect --archive-dir runs/r4-1 --context-file sota/r4-body.md "
+               "--context-file sota/r4-evidence.md --context-file sota/r4-brief.md 任务")
+        # 仅工作区声明无法判为离线时会按在线证据结构拒绝；使用可信清单裁决离线后放行
+        self.assertIsNotNone(worker.council_context_problem(cmd, str(wd)))
+        with patch.dict(os.environ, {"SOTA_STAGE_CHECK_FILE": str(snap)}):
+            self.assertIsNone(worker.council_context_problem(cmd, str(wd)))
+        snap.unlink()
 
     def test_prepared_manifest_failure_clears_marker_and_retries_resume_r4(self):
         wd, topic = self._setup_valid()
         draft = "report/work.md"
         _write(wd / "sota/stages/rev3.json", json.dumps({"status": "done", "report_file": draft}))
-        _write(wd / "sota/stages/resume-r4.json", json.dumps({"stage": "resume-r4", "status": "done", "report_file": draft}))
-        _write_valid_materials(wd, pending=())
-        guidance = {"id": 9, "stage": "r4", "revise": True}
+        _write(wd / "sota/stages/r4.json", json.dumps({
+            "stage": "r4", "status": "done", "report_file": draft,
+            "blocking": [{"seat": "verifier", "issue": "历史阻塞", "location": "sota/r4-body.md:1"}]}))
+        guidance = {"id": 9, "stage": "r4", "revise": True, "note": "核对"}
         topic["resumeGuidance"] = guidance
+        manifest = worker.freeze_stage_check_manifest(
+            wd, worker.RESUME_REVISION, topic, affected=worker.stages_from("r4"),
+            will_clear=False, guidance=guidance)
+        self.assertEqual([i["id"] for i in manifest["pendingItems"]], ["B-verifier-1"])
+        _write(wd / "sota/stages/resume-r4.json", json.dumps({"stage": "resume-r4", "status": "done", "report_file": draft}))
+        _write_valid_materials(wd, pending=(), note="核对")
         identity = hashlib.sha256(worker._topic_key(topic).encode()).hexdigest()
         marker = worker.STATE_DIR / f"r4-resume-{identity}.json"
         worker._write_private_json(marker, {"id": 9, "manifestVersion": 1, "manifestRequired": True})
@@ -4954,8 +5560,8 @@ class MaterialManifestValidation(unittest.TestCase):
 
         def fake_stage(workdir, stage):
             started.append(stage)
-            self.assertIn("冻结待核清单", w.resume_feedback or "")
-            worker._write_private_json(marker, {"id": 9, "manifestVersion": 1, "manifestRequired": True})
+            self.assertIn("B-verifier-1", w.resume_feedback or "")
+            self.assertEqual([i["id"] for i in w.stage_check_manifest["pendingItems"]], ["B-verifier-1"])
             return {"status": "done"}
 
         w.report = lambda *a, **k: None
@@ -4970,14 +5576,78 @@ class MaterialManifestValidation(unittest.TestCase):
 
         # 无 manifestRequired 的历史 prepared 标记且无冻结清单：跳过逐项映射但结构合规即通过
         worker.clear_stage_check_manifest(topic)
+        _write_valid_materials(wd, pending=())
         worker._write_private_json(marker, 10)
         topic["resumeGuidance"] = {"id": 10, "stage": "r4", "revise": True}
         w.topic = topic
         w._resume_manifest_required = False
+        w.stage_check_manifest = None
         with patch.object(w, "run_stage", side_effect=AssertionError("不应重跑")):
             w.prepare_r4_resume(wd, {"id": 10, "stage": "r4", "revise": True})
         self.assertTrue(marker.exists())
         self.assertIsNone(w.resume_feedback)
+
+    def test_prepared_manifest_missing_or_corrupt_is_not_refrozen(self):
+        wd, topic = self._setup_valid()
+        draft = "report/work.md"
+        _write(wd / "sota/stages/r4.json", json.dumps({
+            "stage": "r4", "status": "done", "report_file": draft,
+            "blocking": [{"seat": "verifier", "issue": "历史阻塞", "location": "sota/r4-body.md:1"}]}))
+        _write(wd / "sota/stages/resume-r4.json", json.dumps({"stage": "resume-r4", "status": "done", "report_file": draft}))
+        _write_valid_materials(wd, pending=())
+        guidance = {"id": 11, "stage": "r4", "revise": True}
+        topic["resumeGuidance"] = guidance
+        worker.freeze_stage_check_manifest(wd, worker.RESUME_REVISION, topic,
+                                           affected=worker.stages_from("r4"), will_clear=False, guidance=guidance)
+        primary = worker._stage_check_manifest_path(topic)
+        backup = worker._stage_check_manifest_backup_path(topic)
+        identity = hashlib.sha256(worker._topic_key(topic).encode()).hexdigest()
+        marker = worker.STATE_DIR / f"r4-resume-{identity}.json"
+        worker._write_private_json(marker, {"id": 11, "manifestVersion": 1, "manifestRequired": True})
+        original = json.loads(primary.read_text())
+        self.assertEqual([i["id"] for i in original["pendingItems"]], ["B-verifier-1"])
+
+        # 主清单丢失但备份完整：从可信备份恢复，不减少待核项
+        primary.unlink()
+        recovered = worker.load_stage_check_manifest(topic, wd, recover=True)
+        self.assertEqual([i["id"] for i in recovered["pendingItems"]], ["B-verifier-1"])
+        self.assertTrue(primary.exists())
+
+        w = worker.Worker()
+        self.addCleanup(w.proxy.stop)
+        w.topic, w.offline_policy = topic, None
+        w.final_council = None
+        w.stage_check_manifest = None
+        w.report = lambda *a, **k: None
+        # 主/备均缺失：拒绝重新冻结；marker 保留且不启动 resume-r4
+        primary.unlink()
+        backup.unlink()
+        with patch.object(w, "run_stage", side_effect=AssertionError("不得重跑以更少待核项通过")):
+            with self.assertRaises(worker.StageCheckManifestError):
+                w.prepare_r4_resume(wd, dict(guidance))
+        self.assertTrue(marker.exists(), "清单不可恢复时不得清除 prepared 标记")
+        self.assertFalse(primary.exists(), "不得从当前工作区重新冻结清单")
+        self.assertFalse(backup.exists())
+
+        # 主清单损坏且无备份：同样拒绝，保持损坏现场不重算
+        worker.freeze_stage_check_manifest(wd, worker.RESUME_REVISION, topic,
+                                           affected=worker.stages_from("r4"), will_clear=False, guidance=guidance)
+        _write(primary, "{broken")
+        backup.unlink()
+        with patch.object(w, "run_stage", side_effect=AssertionError("不得重跑")):
+            with self.assertRaises(worker.StageCheckManifestError):
+                w.prepare_r4_resume(wd, dict(guidance))
+        self.assertTrue(marker.exists())
+        self.assertEqual(primary.read_text(), "{broken")
+        # run_stage 不再吞掉清单损坏异常
+        w2 = worker.Worker()
+        self.addCleanup(w2.proxy.stop)
+        w2.topic, w2.stage = topic, None
+        w2.invalid, w2.quorum, w2.trusted_verdicts = set(), {}, None
+        w2._resume_manifest_required = True
+        with self.assertRaises(worker.StageCheckManifestError):
+            w2.run_stage(wd, "r4")
+        self.assertEqual(primary.read_text(), "{broken")
 
     def test_claude_injects_stage_check_snapshot_and_offline_prompt_audit(self):
         wd, topic = self._setup_valid()

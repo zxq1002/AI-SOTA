@@ -192,6 +192,25 @@ print(json.dumps({{'type': 'result', 'is_error': False}}))
                 self.assertIn("免除该要求", prompt)
                 self.assertIn("支持范围和未核实项", prompt)
                 self.assertIn("收窄结论或保留核心阻塞", prompt)
+                # 无会话/离线提示不出现受控检索入口；启用会话时给出规范命令与共享 4/4 配额
+                self.assertNotIn("--research search", prompt)
+                enabled = worker.build_prompt(self.wd, stage, exa_research=True)
+                entry = shlex.join(worker.research_cli_entry())
+                self.assertIn(entry + " search '", enabled)
+                self.assertIn(entry + " fetch '", enabled)
+                self.assertIn("规范 5 参数", enabled)
+                self.assertIn(f"search={worker.REVISION_RESEARCH_MAX_SEARCH}", enabled)
+                self.assertIn(f"fetch={worker.REVISION_RESEARCH_MAX_FETCH}", enabled)
+                self.assertIn("共享", enabled)
+                offline = worker.build_prompt(self.wd, stage, exa_research=True, offline=True)
+                self.assertNotIn("--research search", offline)
+                self.assertNotIn(entry, offline)
+                # 提示中的规范命令可经 guard_bash_input 保留检索环境并执行
+                sample = entry + " search 'synthetic query'"
+                hook = worker.guard_bash_input({"tool_name": "Bash", "tool_input": {"command": sample}})
+                rendered = hook["hookSpecificOutput"]["updatedInput"]["command"]
+                self.assertNotIn("unset SOTA_RESEARCH_URL", rendered)
+                self.assertIn(sample, rendered)
         r1 = worker.ResearchSession(self.wd, "unused", 60)
         self.assertEqual(r1.remaining, {"search": 12, "fetch": 12})
         self.assertEqual(worker.REVISION_RESEARCH_MAX_SEARCH, 4)
@@ -257,6 +276,7 @@ settings = json.loads(sys.argv[sys.argv.index('--settings') + 1])['env']
 assert 'EXA_API_KEY' not in os.environ and 'EXA_API_KEY' not in settings
 prompt = sys.argv[sys.argv.index('-p') + 1]
 assert '最多两轮定向补证' in prompt
+assert '--research search' in prompt and 'search=4' in prompt
 assert 'SOTA_RESEARCH_TOKEN_FILE' in settings and 'SOTA_RESEARCH_URL' in settings
 token_file = Path(settings['SOTA_RESEARCH_TOKEN_FILE'])
 token = token_file.read_text().strip()
@@ -309,9 +329,16 @@ print(json.dumps({{'type': 'result', 'is_error': False, 'result': 'ok'}}))
         (root / "scripts" / "codex-review.sh").write_text("#!/bin/bash\nexit 0\n")
         (root / "scripts" / "codex-review.sh").chmod(0o755)
         fake_bwrap = root / "fake-bwrap"
+        bwrap_log = root / "bwrap-args.log"
         fake_bwrap.write_text("""#!/usr/bin/env python3
-import os, sys
+import json, os, sys
 args = sys.argv[1:]
+if os.environ.get("OFFLINE_BWRAP_LOG"):
+    open(os.environ["OFFLINE_BWRAP_LOG"], "a").write(json.dumps(args) + "\\n")
+if args and args[0].startswith("TMPDIR="):
+    sys.exit(3)
+if not all(flag in args for flag in ("--unshare-user", "--unshare-net", "--die-with-parent", "--ro-bind", "--tmpfs")):
+    sys.exit(4)
 if "--" in args:
     cmd = args[args.index("--") + 1:]
     os.execvp(cmd[0], cmd)
@@ -346,7 +373,8 @@ print(json.dumps({{'type': 'result', 'is_error': False, 'result': 'ok'}}))
                   "host": {"bindingRef": "host"}, "council": {"seats": []},
                   "finalReview": {"bindingRef": "final"}}
         env = {"ALLOW_HTTP_TEST": "1", "ROUTE_SECRET_CRED_TEST": "secret",
-               "OFFLINE_BWRAP_BIN": str(fake_bwrap), "CODEX_BIN": str(fake_codex),
+               "OFFLINE_BWRAP_BIN": str(fake_bwrap), "OFFLINE_BWRAP_LOG": str(bwrap_log),
+               "CODEX_BIN": str(fake_codex),
                "OFFLINE_CODEX_UPSTREAM_URL": "http://127.0.0.1:9", "OFFLINE_CODEX_API_KEY": "k",
                "CLAUDE_ROUTES_JSON": json.dumps({"routes": [route]}), "EXA_API_KEY": "worker-only"}
         w = worker.Worker()
@@ -369,6 +397,20 @@ print(json.dumps({{'type': 'result', 'is_error': False, 'result': 'ok'}}))
         self.assertFalse(list(host_keys.glob("*.research")) if host_keys.exists() else [])
         self.assertEqual(w.proxy.research_sessions, {})
         self.assertTrue(worker.offline_lock_path(w.topic).exists())
+        # 宿主 bwrap 通过 --setenv 恢复包含离线包装器的 PATH（不被 agent-launch.sh 重置丢失）
+        calls = [json.loads(line) for line in bwrap_log.read_text().splitlines() if line.strip()]
+        self.assertTrue(calls)
+        host_calls = [call for call in calls if "--offline-bridge" in call and "--probe" not in call]
+        self.assertTrue(host_calls)
+        for call in host_calls:
+            pairs = {}
+            for i, item in enumerate(call):
+                if item == "--setenv" and i + 2 < len(call):
+                    pairs[call[i + 1]] = call[i + 2]
+            self.assertIn("PATH", pairs)
+            self.assertIn("offline-bin", pairs["PATH"])
+        offline_bin = worker.MODEL_CONFIG_DIR / "offline-bin"
+        self.assertEqual(list(offline_bin.iterdir()) if offline_bin.exists() else [], [])
 
 
 if __name__ == "__main__":
