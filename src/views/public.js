@@ -451,12 +451,12 @@ export function reportPage({ report, version, versions, isAdmin, isHistory, canD
           ${isAdmin && report.id ? html`<a class="btn" href="/admin/reports/${report.id}">在后台管理</a>` : ''}
         </div>` : ''}
       </div>
-      ${showPageViews ? pageViewsBlock(`${base}/views`) : ''}
       ${report.tags ? html`<div class="meta">${report.tags.split(',').map((t) => html`<a class="chip" href="/?tag=${encodeURIComponent(t)}#reports">${t}</a>`)}</div>` : ''}
       <details class="doc-dates">
         <summary>文档日期与站内更新时间</summary>
         <dl><div><dt>文档日期</dt><dd>${version.doc_date || '未标注'}</dd></div><div><dt>站内更新</dt><dd>${dateTime(version.created_at)}</dd></div></dl>
       </details>
+      ${showPageViews ? pageViewsBlock(`${base}/views`) : ''}
       ${subscribe ? subscribeBox({ report, adminOnly: subscribe.adminOnly }) : ''}
       </div>
       ${statusNote}${privateNote}${historyNote}${historyHiddenNote}

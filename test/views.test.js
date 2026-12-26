@@ -583,6 +583,62 @@ test('报告页文档头的标记顺序与窄屏的视觉顺序一致：版本�
   assert.deepEqual(positions, [...positions].sort((x, y) => x - y), '标记顺序与窄屏上的排列顺序相同');
 });
 
+test('内容页访问统计内联布局：固定槽位、非独占整行、桌面网格与窄屏紧凑规则', () => {
+  const css = readFileSync(new URL('../public/css/site.css', import.meta.url), 'utf8');
+  const blocks = (query) => [...css.matchAll(new RegExp(`@media ${query.replaceAll(/[.*+?^${}()|[\]\\]/g, '\\$&')} \\{\\n([\\s\\S]*?)\\n\\}`, 'g'))]
+    .map((m) => m[1]).join('\n');
+
+  // 隐藏态通过 visibility 保留槽位，且不再 display:none
+  assert.match(css, /\.page-views\[hidden\] \{ display: flex; visibility: hidden; \}/, '隐藏占位保留槽位且视觉/读屏隐藏');
+  assert.doesNotMatch(css, /\.page-views\[hidden\] \{[^}]*display: none/, '隐藏占位不收起空间');
+  assert.match(css, /\.page-views span \{ white-space: nowrap; \}/);
+
+  // 报告页统计不再独占整行，而是两行紧凑块与固定槽位
+  assert.doesNotMatch(css, /\.doc-info-row > \.page-views \{[^}]*grid-column: 1 \/ -1/, '访问统计不再跨满整行');
+  const reportViews = css.match(/\.doc-info-row > \.page-views \{([^}]*)\}/)?.[1] || '';
+  assert.match(reportViews, /flex-direction: column;/, '报告页统计为两行紧凑块');
+  assert.match(reportViews, /width: 7\.75rem;/, '报告页统计固定槽位宽度');
+  assert.match(reportViews, /font-size: \.8rem; line-height: 1\.35;/, '报告页统计行高固定');
+
+  // 641px–1199px：信息卡、统计固定槽位、余下空间三列，操作栏位于下方独占一行
+  const tablet = blocks('(min-width: 641px)');
+  assert.match(tablet, /\.doc-info-row \{ display: grid; grid-template-columns: max-content 7\.75rem minmax\(0, 1fr\); align-items: center; column-gap: 16px; \}/);
+  assert.match(tablet, /\.doc-meta-row \{ display: contents; \}/);
+  assert.match(tablet, /\.spec div \{ padding: 10px 8px 11px; \}/, '信息卡收窄左右内边距容纳统计');
+  assert.match(tablet, /\.doc-meta-row \.spec \{ grid-area: 1 \/ 1; \}/);
+  assert.match(tablet, /\.doc-info-row > \.page-views \{ grid-area: 1 \/ 2; \}/);
+  assert.match(tablet, /\.doc-toolbar \{ grid-column: 1 \/ -1; margin-top: 12px; \}/);
+
+  // ≥1200px：操作栏进入第三列同行，统计两侧留间距，按钮不换行
+  const desktop = blocks('(min-width: 1200px)');
+  assert.match(desktop, /\.doc-info-row \{ grid-template-columns: max-content 7\.75rem minmax\(0, 1fr\); column-gap: 20px; \}/);
+  assert.match(desktop, /\.doc-toolbar \{ grid-row: 1; grid-column: 3; justify-self: end; justify-content: flex-end; flex-wrap: nowrap;/);
+  assert.match(desktop, /\.reading-tools, \.doc-toolbar \.doc-actions \{ flex-wrap: nowrap; gap: 5px; \}/);
+
+  // ≤640px：统计与日期摘要同行并靠右
+  const phone = blocks('(max-width: 640px)');
+  assert.match(phone, /\.doc-dates \{ display: block; margin-top: 0; font-size: var\(--fs-xs\); color: var\(--muted\); \}/);
+  assert.match(phone, /\.doc-info-row > \.page-views \{ margin-left: auto; \}/);
+
+  // 极窄屏（含 320px）：收紧统计字号与列间距
+  const narrow = blocks('(max-width: 360px)');
+  assert.match(narrow, /\.doc-info-row \{ column-gap: 6px; \}/);
+  assert.match(narrow, /\.doc-info-row > \.page-views \{ width: 7\.2rem; font-size: \.7rem; line-height: 1\.25; \}/);
+  assert.match(narrow, /\.briefing-meta \{ column-gap: 6px; font-size: var\(--fs-xs\); \}/);
+  assert.match(narrow, /\.briefing-meta \.briefing-method \{ padding: 1px 6px; \}/);
+  assert.match(narrow, /\.briefing-meta \.page-views \{ width: 7\.2rem; margin-left: 2px; font-size: \.7rem; line-height: 1\.15; \}/);
+
+  // 资讯页：宽屏行内（列间距 14 + margin-left 8 合计约 22px），窄屏两行紧凑块
+  assert.match(css, /\.briefing-meta \{ display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; color: var\(--muted\); font-size: var\(--fs-sm\); \}/, '资讯元信息行保持列间距 14px');
+  const briefingViews = css.match(/\.briefing-meta \.page-views \{([^}]*)\}/)?.[1] || '';
+  assert.match(briefingViews, /flex-wrap: nowrap;/);
+  assert.match(briefingViews, /width: 15\.5rem;/);
+  assert.match(briefingViews, /margin-left: 8px;/, '与版本文字合计间距约 22px');
+  const narrow560 = blocks('(max-width: 560px)');
+  assert.match(narrow560, /\.briefing-meta \{ column-gap: 8px; \}/);
+  assert.match(narrow560, /\.briefing-meta \.page-views \{[\s\S]*?flex-direction: column; align-items: flex-start; gap: 0;[\s\S]*?width: 7\.75rem; margin-left: 4px; line-height: 1\.2;[\s\S]*?\}/, '资讯页窄屏为两行紧凑块且行高小于徽章');
+});
+
 test('移动端与平板端响应式：双栏刊头、横屏适配、安全区、防缩放与分类行滚动提示', () => {
   const css = readFileSync(new URL('../public/css/site.css', import.meta.url), 'utf8');
   const blocks = (query) => [...css.matchAll(new RegExp(`@media ${query.replaceAll(/[.*+?^${}()|[\]\\]/g, '\\$&')} \\{\\n([\\s\\S]*?)\\n\\}`, 'g'))]

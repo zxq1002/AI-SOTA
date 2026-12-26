@@ -443,6 +443,11 @@ test('公开报告与资讯页面：默认隐藏占位、异步接口成功/空�
   const specBlock = html.body.match(/<dl class="spec">[\s\S]*?<\/dl>/)?.[0] || '';
   assert.ok(specBlock, '公开报告页保留 .spec 信息网格');
   assert.ok(!specBlock.includes('page-views'), '占位符不得插入 .spec 网格');
+  const headerBlock = html.body.match(/<header class="doc-head">[\s\S]*?<\/header>/)?.[0] || '';
+  assert.ok(headerBlock, '公开报告页保留文档头');
+  const docDatesBlock = headerBlock.match(/<details class="doc-dates">[\s\S]*?<\/details>/)?.[0] || '';
+  assert.ok(docDatesBlock, '报告页保留文档日期与站内更新时间摘要');
+  assert.ok(headerBlock.indexOf(block) > headerBlock.indexOf(docDatesBlock), '报告页访问次数占位于文档日期摘要之后');
   assert.equal(s.calls.length, 0, 'HTML 渲染不得同步等待 Cloudflare 查询');
   const htmlAgain = await s.get(`/r/${reportEnc}`);
   assert.equal(htmlAgain.headers.etag, html.headers.etag, '占位符静态文案保证 ETag 稳定');
@@ -478,6 +483,10 @@ test('公开报告与资讯页面：默认隐藏占位、异步接口成功/空�
   assert.match(briefingBlock, new RegExp(`data-page-views="/briefings/${briefingEnc.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/views"`));
   assert.match(briefingBlock, /\bhidden\b/);
   assert.match(briefingHtml.body, /<header class="briefing-heading">/);
+  const briefingMetaRow = briefingHtml.body.match(/<div class="briefing-meta"><span>AI 生成<\/span>[\s\S]*?<\/div><\/div>/)?.[0] || '';
+  assert.ok(briefingMetaRow, '资讯页保留 AI 生成 / 上架方式 / 版本行');
+  assert.ok(briefingMetaRow.includes(briefingBlock), '资讯页访问次数占位于 AI 生成 / 上架方式 / 版本的同一 .briefing-meta 行内');
+  assert.match(briefingMetaRow, /<span>版本 [^<]*<\/span><div class="page-views"/, '资讯页访问次数位于版本文字右侧');
   assert.equal(s.calls.length, 1, '资讯 HTML 渲染不触发上游查询');
   const briefingMod = await s.get(`/briefings/${briefingEnc}`, { headers: { 'if-none-match': briefingHtml.headers.etag } });
   assert.equal(briefingMod.statusCode, 304);

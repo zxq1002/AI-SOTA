@@ -741,18 +741,30 @@ body.is-doc #main { scroll-margin-top: var(--reading-top, 80px); }
 .doc-head .meta { margin-top: 16px; }
 .ver-select { max-width: 100%; height: 36px; border-radius: 999px; border: 1px solid var(--line-strong); background: var(--surface); padding: 0 12px; font-size: var(--fs-sm); box-shadow: var(--shadow-sm); }
 .page-views { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; margin-top: 12px; font-size: var(--fs-xs); color: var(--muted); }
-.page-views[hidden] { display: none; }
+/* 隐藏态仍保留与显示态一致的固定槽位，避免异步填充后出现布局位移；visibility 保证读屏也不暴露 */
+.page-views[hidden] { display: flex; visibility: hidden; }
 .page-views b { color: var(--ink-2); font-weight: 600; font-variant-numeric: tabular-nums; }
-.briefing-heading .page-views { margin-top: 10px; }
-@media (min-width: 1200px) {
-  .doc-info-row { display: grid; grid-template-columns: minmax(0, max-content) minmax(0, 1fr); align-items: center; column-gap: 24px; }
+.page-views span { white-space: nowrap; }
+.doc-info-row > .page-views {
+  flex: none; flex-direction: column; align-items: flex-start; justify-content: center; flex-wrap: nowrap;
+  gap: 1px; width: 7.75rem; margin-top: 0; font-size: .8rem; line-height: 1.35;
+}
+@media (min-width: 641px) {
+  .doc-info-row { display: grid; grid-template-columns: max-content 7.75rem minmax(0, 1fr); align-items: center; column-gap: 16px; }
   .doc-meta-row { display: contents; }
+  .spec div { padding: 10px 8px 11px; }
   .doc-meta-row .spec { grid-area: 1 / 1; }
   .doc-meta-row .ver-select { grid-area: 2 / 1; justify-self: start; max-width: 100%; margin-top: 12px; }
-  .doc-toolbar { grid-area: 1 / 2; justify-self: end; justify-content: flex-end; gap: 12px 16px; margin-top: 0; }
+  .doc-info-row > .page-views { grid-area: 1 / 2; }
+  .doc-toolbar { grid-column: 1 / -1; margin-top: 12px; }
+  .doc-info-row > .meta, .doc-info-row > .doc-dates, .doc-info-row > .subscribe-box { grid-column: 1 / -1; }
+}
+@media (min-width: 1200px) {
+  .doc-info-row { grid-template-columns: max-content 7.75rem minmax(0, 1fr); column-gap: 20px; }
+  .doc-toolbar { grid-row: 1; grid-column: 3; justify-self: end; justify-content: flex-end; flex-wrap: nowrap; gap: 12px 10px; margin-top: 0; }
+  .doc-toolbar .btn { padding: 0 8px; gap: 5px; font-size: var(--fs-xs); }
+  .reading-tools, .doc-toolbar .doc-actions { flex-wrap: nowrap; gap: 5px; }
   .doc-toolbar .doc-actions { margin-left: 0; }
-  .doc-info-row > .meta, .doc-info-row > .doc-dates { grid-column: 1 / -1; }
-  .doc-info-row > .page-views { grid-column: 1 / -1; }
 }
 @media (max-width: 640px) {
   .doc-head { padding: 18px 0 14px; }
@@ -774,6 +786,7 @@ body.is-doc #main { scroll-margin-top: var(--reading-top, 80px); }
   .doc-info-row > .meta { margin-top: 0; gap: 6px 8px; }
   .doc-info-row > .meta .chip { min-height: 30px; padding: 2px 11px; }
   .doc-dates { display: block; margin-top: 0; font-size: var(--fs-xs); color: var(--muted); }
+  .doc-info-row > .page-views { margin-left: auto; }
   .doc-info-row > .subscribe-box { margin-top: 0; }
   /* 展开后的日期或订阅表单独占一行 */
   .doc-dates[open], .doc-info-row > .subscribe-box[open] { flex-basis: 100%; }
@@ -1314,6 +1327,17 @@ body.toc-resizing { cursor: col-resize; user-select: none; }
 .briefing-card h2 a { text-decoration: none; }
 .briefing-card > p { color: var(--muted); line-height: 1.8; }
 .briefing-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; color: var(--muted); font-size: var(--fs-sm); }
+.briefing-meta .page-views {
+  flex: none; flex-wrap: nowrap; gap: 6px 16px; width: 15.5rem;
+  margin-top: 0; margin-left: 8px;
+}
+@media (max-width: 560px) {
+  .briefing-meta { column-gap: 8px; }
+  .briefing-meta .page-views {
+    flex-direction: column; align-items: flex-start; gap: 0;
+    width: 7.75rem; margin-left: 4px; line-height: 1.2;
+  }
+}
 .briefing-method { padding: 3px 8px; border-radius: 4px; border: 1px solid var(--line); }
 .briefing-method.auto { color: var(--ink); background: var(--surface); }
 .briefing-tags { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
@@ -1367,6 +1391,15 @@ body.toc-resizing { cursor: col-resize; user-select: none; }
   .briefing-items a { font-size: var(--fs-md); }
   /* 窄屏：标题独占一行，来源与标记换到下方小字行，来源名不被挤成省略号 */
   .briefing-items li { flex-wrap: wrap; row-gap: 0; } .briefing-items a { flex: 1 1 calc(100% - 11px); } .briefing-items a + * { margin-left: 11px; } .briefing-item-source { max-width: calc(100% - 11px); } .briefing-item-source::before { content: none; }
+}
+
+/* 极窄屏（含 320px）：收紧统计字号、行距与间距，保证摘要/版本行不换行、不溢出 */
+@media (max-width: 360px) {
+  .doc-info-row { column-gap: 6px; }
+  .doc-info-row > .page-views { width: 7.2rem; font-size: .7rem; line-height: 1.25; }
+  .briefing-meta { column-gap: 6px; font-size: var(--fs-xs); }
+  .briefing-meta .briefing-method { padding: 1px 6px; }
+  .briefing-meta .page-views { width: 7.2rem; margin-left: 2px; font-size: .7rem; line-height: 1.15; }
 }
 
 /* 防止 iOS Safari 聚焦小于 16px 的输入控件时自动放大页面（置于各组件基础规则之后并匹配选择器优先级） */
