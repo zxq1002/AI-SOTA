@@ -60,8 +60,28 @@ if stage == "resume-r4":
     res["report_file"] = "report/report-v0.2.md"
     if os.environ.get("FAKE_RESUME_USES_OLD_R4") and n == 1:
         res["report_file"] = "report/report-v0.2-r4.md"
-    for name in ("r4-brief.md", "r4-body.md", "r4-evidence.md"):
-        open(os.path.join(d, "sota", name), "w").write("终审反馈已逐项处置")
+    settings = {{}}
+    if "--settings" in sys.argv:
+        try:
+            settings = json.loads(sys.argv[sys.argv.index("--settings") + 1]).get("env", {{}})
+        except Exception:
+            settings = {{}}
+    pending = []
+    snap_file = settings.get("SOTA_STAGE_CHECK_FILE")
+    if snap_file and os.path.exists(snap_file):
+        try:
+            pending = [it["id"] for it in json.load(open(snap_file)).get("pendingItems", [])]
+        except Exception:
+            pending = []
+    body = "# 测试报告\n\n> 版本 v0.2\n\n## 结论\n\n修订后的结论。\n"
+    evidence = "# 证据摘要\n\n- E01：已核实；依据 sota/research.md，缺口与限制已记录。\n"
+    rows = "".join(f"| {{iid}} | 已修复 | report/report-v0.2.md:1 | 按终审反馈逐项处置 |\n" for iid in pending)
+    if not rows:
+        rows = "| 终审反馈 | 已修复 | report/report-v0.2.md:1 | 逐项处置 |\n"
+    head = "## 续做说明执行情况\n\n" if "续做说明执行情况" in prompt else ""
+    open(os.path.join(d, "sota/r4-body.md"), "w").write(body)
+    open(os.path.join(d, "sota/r4-evidence.md"), "w").write(evidence)
+    open(os.path.join(d, "sota/r4-brief.md"), "w").write(head + rows)
 if stage == "final":
     os.makedirs(os.path.join(d, "final"), exist_ok=True)
     bad = os.environ.get("FAKE_SITE_BAD")
@@ -966,6 +986,279 @@ class Derivation(unittest.TestCase):
             args = {"timed_out": False, "overflow": False, **kw}
             r = worker.derive_review(out, err, code, args["timed_out"], args["overflow"], materials, {})
             self.assertFalse(r["valid"])
+
+    def test_offline_request_conflicts_and_event_audit(self):
+        normal = worker.review_request({"title": "T"}, None, {})
+        offline = worker.review_request({"title": "T"}, None, {}, offline=True)
+        self.assertIn("并联网抽查关键一手来源", normal)
+        self.assertNotIn("并联网抽查关键一手来源", offline)
+        self.assertIn("离线任务", offline)
+        self.assertIn("伪造联网核验声明", offline)
+        self.assertIn("REVISE", offline)
+        for text in (normal, offline):
+            self.assertIn("摘要、比较表与正文之间相互矛盾或丢失限定条件", text)
+            self.assertIn("摘要、落地段、实施路线、评级表与降级规则", text)
+        materials = {"final": "内容\n"}
+        events = [
+            {"type": "item.completed", "item": {"type": "command_execution", "command": "awk final.md",
+                                                "aggregated_output": "内容\n", "exit_code": 0, "status": "completed"}},
+            {"type": "item.completed", "item": {"type": "agent_message",
+                                                "text": "核对完成。\nREQUIRES_COUNCIL: false\nVERDICT: APPROVE"}},
+            {"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}},
+        ]
+        raw = "\n".join(json.dumps(e, ensure_ascii=False) for e in events)
+        identity = {k: hashlib.sha256(v.encode()).hexdigest() for k, v in materials.items()}
+        self.assertTrue(worker.derive_review(raw, "", 0, False, False, materials, identity, offline=True)["passed"])
+        bad = [{"type": "thread.started", "thread_id": "t"},
+               {"type": "item.completed", "item": {"type": "web_search_call", "status": "completed"}}] + events
+        raw_bad = "\n".join(json.dumps(e, ensure_ascii=False) for e in bad)
+        rejected = worker.derive_review(raw_bad, "", 0, False, False, materials, identity, offline=True)
+        self.assertFalse(rejected["valid"])
+        self.assertFalse(rejected["passed"])
+        self.assertTrue(any("离线任务出现外部检索工具事件" in r for r in rejected["reasons"]))
+        self.assertFalse(any("离线任务出现外部检索工具事件" in r for r in
+                             worker.derive_review(raw_bad, "", 0, False, False, materials, identity)["reasons"]))
+
+
+class OfflineFinalReview(unittest.TestCase):
+    def test_offline_final_review_controlled_proxy_readonly_delivery_and_fail_closed(self):
+        import http.server
+        import threading
+        with tempfile.TemporaryDirectory(prefix="offline-final-") as tmp:
+            root = Path(tmp)
+            home, state, models, locked = root / "home", root / "state", root / "models", root / "locked"
+            for directory in (home, state, models, locked):
+                directory.mkdir(parents=True, exist_ok=True)
+            wd = home / "debates" / "001-sota-off"
+            (wd / "final").mkdir(parents=True)
+            (wd / "sota" / "stages").mkdir(parents=True)
+            final_text = "# 合成离线报告\n\n> 版本：v1.0\n> 更新日期：2026-12-26\n\n## 结论\n\n内容。\n"
+            (wd / "final" / "report.md").write_text(final_text, encoding="utf-8")
+            (home / "scripts").mkdir()
+            # 合成终审入口：如实按调用约定经 PATH 调用 codex（实际为执行器生成的包装器），不自行请求代理或编造材料内容
+            review_script = r'''#!/usr/bin/env bash
+exec python3 - "$@" <<'PY'
+import json, os, subprocess, sys
+args = sys.argv[1:]
+opts = {}
+i = 0
+while i < len(args):
+    if args[i].startswith("--") and i + 1 < len(args):
+        opts[args[i]] = args[i + 1]; i += 2
+    else:
+        i += 1
+model = opts.get("--model", "gpt-test")
+effort = opts.get("--effort", "high")
+workdir = opts.get("--workdir", os.getcwd())
+print(f"codex-review: v1 model={model} effort={effort} sandbox=read-only", file=sys.stderr)
+lines = ["请只读核对以下送审材料并逐段读取："]
+for key in ("--request", "--final", "--diff", "--sources", "--base", "--original", "--council", "--objections"):
+    path = opts.get(key)
+    if path and os.path.isfile(path):
+        lines.append(f"MATERIAL {os.path.basename(path)} {path}")
+prompt = "\n".join(lines)
+cmd = ["codex", "exec", "--json", "-c", 'web_search="live"', "-c", "mcp_servers.fake={}",
+       "--sandbox", "read-only", "--cd", workdir, prompt]
+sys.exit(subprocess.run(cmd).returncode)
+PY
+'''
+            (locked / "codex-review.sh").write_text(review_script, encoding="utf-8")
+            (locked / "codex-review.sh").chmod(0o755)
+            (home / "scripts" / "codex-review.sh").write_text(review_script, encoding="utf-8")
+            (home / "scripts" / "codex-review.sh").chmod(0o755)
+
+            # 参数级替身：核对 bwrap 隔离参数并原样执行内部命令，不模拟断网或只读挂载；
+            # 真实内核 netns/只读挂载/跨 UID 隔离由 test/discuss-isolation.sh 集成回归验证。
+            fake_bwrap = root / "fake-bwrap"
+            bwrap_log = root / "bwrap.log"
+            fake_bwrap.write_text(r'''#!/usr/bin/env python3
+import json, os, subprocess, sys
+args = sys.argv[1:]
+if os.environ.get("OFFLINE_BWRAP_LOG"):
+    open(os.environ["OFFLINE_BWRAP_LOG"], "a").write(json.dumps(args) + "\n")
+if args and args[0].startswith("TMPDIR="):
+    sys.exit(3)
+for flag in ("--unshare-user", "--unshare-net", "--die-with-parent", "--ro-bind", "--tmpfs"):
+    if flag not in args:
+        sys.stderr.write(f"缺少隔离参数：{flag}\n")
+        sys.exit(4)
+if not any(args[i] == "--ro-bind" and i + 2 < len(args) and args[i + 1] == "/" and args[i + 2] == "/"
+           for i in range(len(args))):
+    sys.stderr.write("缺少只读根挂载\n")
+    sys.exit(4)
+if "--" not in args:
+    sys.exit(2)
+sep = args.index("--")
+opts = args[:sep]
+inner = args[sep + 1:]
+env = dict(os.environ)
+i = 0
+while i < len(opts):
+    if opts[i] == "--setenv" and i + 2 < len(opts):
+        env[opts[i + 1]] = opts[i + 2]
+        i += 3
+    else:
+        i += 1
+proc = subprocess.run(inner, env=env)
+sys.exit(proc.returncode)
+''', encoding="utf-8")
+            fake_bwrap.chmod(0o755)
+
+            upstream_port = [0]
+            fake_codex = root / "fake-codex"
+            fake_codex.write_text(r'''#!/usr/bin/env python3
+import json, os, socket, sys, urllib.error, urllib.request
+marker_path = os.environ["OFFLINE_PROXY_MARKER"]
+args = sys.argv[1:]
+joined = " ".join(args)
+assert 'web_search="live"' not in joined, args
+assert "mcp_servers.fake={}" not in joined, args
+assert 'web_search="disabled"' in args, args
+assert "mcp_servers={}" in args, args
+assert "--sandbox" in args and args[args.index("--sandbox") + 1] == "read-only", args
+assert "OFFLINE_CODEX_TOKEN_FILE" not in os.environ, "包装器必须消费并移除令牌文件变量"
+base = os.environ["OPENAI_BASE_URL"]
+token = os.environ["OPENAI_API_KEY"]
+assert base.startswith("http://127.0.0.1:"), base
+assert token and token != "upstream-secret", "沙箱内只能拿到短效令牌"
+assert not any(k in os.environ for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"))
+
+def post(payload):
+    req = urllib.request.Request(base + "/v1/responses", data=json.dumps(payload).encode(),
+                                 headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=10) as res:
+            return res.status, res.read()
+    except urllib.error.HTTPError as exc:
+        raw = exc.read(); exc.close(); return exc.code, raw
+
+tools = [{"type": "local_shell"}]
+statuses = []
+statuses.append(post({"model": "gpt-test", "instructions": "使用只读命令逐段读取材料",
+                      "input": [{"type": "message", "role": "user",
+                                 "content": [{"type": "input_text", "text": "请读取全部送审材料"}]}],
+                      "tools": tools, "tool_choice": "auto", "parallel_tool_calls": False,
+                      "store": False, "reasoning": {"effort": "high"}})[0])
+# 连续命令结果回传（脱敏请求样本）
+statuses.append(post({"model": "gpt-test", "previous_response_id": "resp_1",
+                      "input": [{"type": "function_call", "call_id": "call_1", "name": "local_shell",
+                                 "arguments": "{\"command\":\"awk ... final.md\"}"},
+                                {"type": "function_call_output", "call_id": "call_1", "output": "final.md 已读取"},
+                                {"type": "function_call", "call_id": "call_2", "name": "local_shell",
+                                 "arguments": "{\"command\":\"awk ... request.md\"}"},
+                                {"type": "function_call_output", "call_id": "call_2", "output": "request.md 已读取"}],
+                      "tools": tools, "tool_choice": "auto", "store": False})[0])
+assert statuses == [200, 200], statuses
+web_status = post({"model": "gpt-test", "input": "x", "tools": [{"type": "web_search"}]})[0]
+write_status = post({"model": "gpt-test", "input": "x", "tools": [{"type": "custom", "name": "apply_patch"}]})[0]
+mcp_status = post({"model": "gpt-test", "input": "x", "mcp_servers": [{"url": "https://evil.example"}]})[0]
+assert (web_status, write_status, mcp_status) == (403, 403, 403), (web_status, write_status, mcp_status)
+prompt = args[args.index("--cd") + 2] if "--cd" in args and args.index("--cd") + 2 < len(args) else args[-1]
+materials = []
+for line in prompt.splitlines():
+    parts = line.split()
+    if len(parts) == 3 and parts[0] == "MATERIAL":
+        materials.append((parts[1], parts[2]))
+assert materials, "终审入口未把材料路径传给 codex"
+def emit(obj):
+    print(json.dumps(obj, ensure_ascii=False))
+emit({"type": "thread.started", "thread_id": "thread-off"})
+emit({"type": "turn.started"})
+n = 0
+for _name, path in materials:
+    lines = open(path, encoding="utf-8").read().splitlines()
+    for start in range(0, max(len(lines), 1), 100):
+        part = lines[start:start + 100]
+        last = start + 100
+        n += 1
+        command = f"awk 'NR>={start + 1} && NR<={last} {{printf \"%6d\\t%s\\n\", NR, $0}} NR>{last} {{exit}}' {path}"
+        output = "".join(f"{start + j + 1:6}\t{line}\n" for j, line in enumerate(part))
+        emit({"type": "item.completed", "item": {"id": f"item_{n}", "type": "command_execution",
+                                                  "command": command, "aggregated_output": output,
+                                                  "exit_code": 0, "status": "completed"}})
+emit({"type": "item.completed", "item": {"id": "msg1", "type": "agent_message",
+                                          "text": "完整核对完毕。\nREQUIRES_COUNCIL: false\nVERDICT: APPROVE"}})
+emit({"type": "turn.completed", "usage": {"input_tokens": 1200, "cached_input_tokens": 800,
+                                           "output_tokens": 90, "reasoning_output_tokens": 10}})
+open(marker_path, "w", encoding="utf-8").write(json.dumps({
+    "statuses": statuses, "web": web_status, "write": write_status, "mcp": mcp_status,
+    "args": args, "token_file_visible": "OFFLINE_CODEX_TOKEN_FILE" in os.environ,
+}, ensure_ascii=False))
+''', encoding="utf-8")
+            fake_codex.chmod(0o755)
+            received = []
+
+            class Upstream(http.server.BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    pass
+
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length", "0"))
+                    raw = self.rfile.read(length)
+                    received.append({"path": self.path,
+                                     "headers": {k.lower(): v for k, v in self.headers.items()}, "raw": raw})
+                    data = json.dumps({"id": f"resp_{len(received)}", "model": json.loads(raw).get("model")}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+
+            upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+            threading.Thread(target=upstream.serve_forever, daemon=True).start()
+            self.addCleanup(upstream.server_close)
+            self.addCleanup(upstream.shutdown)
+            upstream_url = f"http://127.0.0.1:{upstream.server_port}"
+            env = {"ALLOW_HTTP_TEST": "1", "OFFLINE_BWRAP_BIN": str(fake_bwrap),
+                   "OFFLINE_BWRAP_LOG": str(bwrap_log), "CODEX_BIN": str(fake_codex),
+                   "OFFLINE_CODEX_UPSTREAM_URL": upstream_url, "OFFLINE_CODEX_API_KEY": "upstream-secret",
+                   "OFFLINE_PROXY_MARKER": str(root / "proxy.json")}
+            topic = {"id": 41, "publicId": "offline-final-topic", "title": "离线终审议题",
+                     "body": "合成离线任务说明", "offline": True}
+            result = {"report_file": "final/report.md"}
+            with patch.multiple(worker, HOME=home, HOME_FD=None, STATE_DIR=state, MODEL_CONFIG_DIR=models,
+                                AGENT_USER="", SEAT_USER="", CGROUP_BASE=None, REVIEW_SCRIPTS_DIR=locked), \
+                    patch.dict(os.environ, env):
+                w = worker.Worker()
+                self.addCleanup(w.proxy.stop)
+                w.topic = topic
+                w.generation, w.lease_token = 1, "lease"
+                review = w.run_review(wd, result, 1)
+                self.assertTrue(review["valid"], (review["reasons"], review.get("stderr_tail"))[:2])
+                self.assertTrue(review["passed"], review["reasons"])
+                self.assertEqual(review["verdict"], "APPROVE")
+                self.assertTrue(all(d["complete"] for d in review["delivery"].values() if d["required"]))
+                marker = json.loads((root / "proxy.json").read_text())
+                self.assertEqual(marker["statuses"], [200, 200])
+                self.assertEqual((marker["web"], marker["write"], marker["mcp"]), (403, 403, 403))
+                self.assertFalse(marker["token_file_visible"])
+                self.assertEqual(len(received), 2, "被代理拒绝的检索/写入/MCP 请求不得转发上游")
+                for item in received:
+                    self.assertEqual(item["headers"]["authorization"], "Bearer upstream-secret")
+                    body = json.loads(item["raw"])
+                    self.assertEqual(body["tools"], [{"type": "local_shell"}])
+                    self.assertEqual(body["model"], "gpt-test")
+                bwrap_calls = [json.loads(line) for line in bwrap_log.read_text().splitlines() if line.strip()]
+                self.assertTrue(bwrap_calls)
+                main_calls = [call for call in bwrap_calls if "codex-review.sh" in " ".join(call)]
+                self.assertTrue(main_calls)
+                for call in main_calls:
+                    self.assertIn("--unshare-user", call)
+                    self.assertIn("--unshare-net", call)
+                    self.assertIn("--ro-bind", call)
+                    self.assertNotIn("--bind", call, f"离线终审不得将 <wd> 挂载可写：{call[:12]}")
+            # 缺少受控明文上游：Fail-Closed 且不启动终审脚本/不新增上游请求
+            (root / "proxy.json").unlink()
+            bwrap_log.unlink()
+            with patch.multiple(worker, HOME=home, HOME_FD=None, STATE_DIR=state, MODEL_CONFIG_DIR=models,
+                                AGENT_USER="", SEAT_USER="", CGROUP_BASE=None, REVIEW_SCRIPTS_DIR=locked), \
+                    patch.dict(os.environ, {**env, "OFFLINE_CODEX_UPSTREAM_URL": ""}):
+                with self.assertRaisesRegex(RuntimeError, "Fail-Closed|OFFLINE_CODEX_UPSTREAM_URL"):
+                    w.run_review(wd, result, 2)
+            self.assertFalse((root / "proxy.json").exists())
+            self.assertEqual(len(received), 2)
+            self.assertFalse(bwrap_log.exists(), "Fail-Closed 不得启动 bwrap/终审进程")
 
 
 class HostHook(unittest.TestCase):

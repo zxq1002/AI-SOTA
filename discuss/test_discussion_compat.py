@@ -721,6 +721,21 @@ class LiveDiscussionGroup(unittest.TestCase):
     def tearDownClass(cls):
         cls.box.close()
 
+    def test_offline_octopus_upstream_registry_matches_pinned_contract(self):
+        root = Path(LIVE_DIR)
+        if not uses_pinned_copy(root):
+            return
+        pin = worker._octopus_pin_data(root)
+        self.assertIsNotNone(pin)
+        contract = worker._parse_upstream_commits(root / "scripts", pin["commit"])
+        self.assertEqual(contract["version"], pin["version"])
+        self.assertTrue(contract["sets"])
+        for digest_map in contract["sets"]:
+            self.assertTrue(isinstance(digest_map, dict) and digest_map)
+            for rel, digest in digest_map.items():
+                self.assertTrue(worker._octopus_safe_rel(rel) == rel)
+                self.assertRegex(digest, r"^[0-9a-f]{64}$")
+
     def test_interpretation_preflight_runs_locked_script_for_each_runner(self):
         bindings = [
             {"runnerType": "claude", "modelId": "claude-sonnet-5-5", "effort": "high", "routeId": "native",
