@@ -17,8 +17,8 @@
 
 - **复核模式清晰区分且现有门禁零改动**：单测验证首次 `r4`（全面复审）与续做 `r4`（增量复核）的提示与任务书差异；严格沿用既有 `verdict_quorum_met`、`check_review`、`missing_strong_objections`、`final_pass_blocked` 及 `strategy` 交付失败语义——缺少依据说明绝不能让程序忽略真实强席位否决或普通异议。
 - **修订补证提示词有界、阶段共享硬配额清晰**：修订阶段复用 `ResearchSession` 访问限制（公网 HTTPS、禁重定向、凭据隔离、退出清理）；普通争议按命题最多两轮定向补证与充分即停作为提示词和修订记录要求；程序仅对每个修订阶段的全部命题共享 `search=4`、`fetch=4` 硬上限（阶段内重试复用剩余配额，搜索与抓取各自第 5 次确定性被拒），不新增补证状态机；`r1` 预算（`12/12`）不变。
-- **离线任务多源从严判定、全身份进程级隔离且 Fail-Closed**：四源优先级（可信标记/私有锁 → 管理员指令 → 议题指令 → 本地声明）冲突从严，私有锁仅完成/取消终态清理，区分普通离线场景描述；覆盖含 `draft` 的全部 10 阶段、预检与独立终审，进程树默认运行于 `bwrap --unshare-user --unshare-net` 命名空间，配 UDS 推理桥、`--setting-sources ""` + `init` 硬断言、脚本/插件摘要校验及真实 CLI 绝对路径覆写挂载；任一条件不满足即停止并说明原因。
-- **双关口覆盖必需材料三件套、宿主可达清单与一致性，零静默截断**：清理前冻结清单（固化 `B-<seat>-<n>`/`O-<shortId>`/`FR-<seq>`），同一脱敏文件注入 `resume-r4` 及 `r2`/`r3`/`r4` 并由 `build_prompt` 内联给宿主；双关口共享校验器执行 32 KiB 预算、三件套齐全非空与错轮拦截、结构字段、逐项映射、原文/快照定位及旧版引用校验；严禁静默截断。
+- **离线任务多源从严判定、请求级明文推理代理与 Fail-Closed**：四源优先级冲突从严，私有锁仅完成/取消终态清理，区分普通离线场景描述；覆盖含 `draft` 的全部 10 阶段、预检与终审，进程树默认运行于 `bwrap --unshare-user --unshare-net`，配按 UID 隔离的 UDS→loopback 明文中继与**受控明文推理代理请求级过滤**（禁用不透明 CONNECT，转发前拦截服务端检索与未验证工具）；宿主保留本地工具、席位强制空工具，任一条件不满足即停止。
+- **双关口覆盖必需材料三件套、宿主可达清单与一致性，零静默截断**：清理前冻结清单（排除 `affected` 将清除的旧异议，固化 `B-<seat>-<n>`/`O-<shortId>`/`FR-<seq>` 并在 `prepared` 写入 `manifestRequired` 标记），同一脱敏文件注入 `resume-r4` 及 `r2`/`r3`/`r4` 并由 `build_prompt` 内联给宿主；双关口共享校验器执行 32 KiB 预算、三件套齐全非空与错轮拦截、结构字段、逐项映射、原文/快照定位及旧版引用校验；严禁静默截断。
 - **历史兼容与终审完整度 100% 保持**：严格区分「必需工作稿身份与三件套齐全非空」（刚性阻断）与「可选历史元数据」（缺失时安全降级）；摘要/比较表/正文冲突与重大新异议具备完整回归用例；Codex 独立终审继续完整读取全部必读材料并保持原 SHA-256 与逐项异议对账规则。
 
 ## 2. 范围与非目标
@@ -33,9 +33,9 @@
    - 将「普通争议按命题最多两轮定向补证、证据充分即停」写入提示词和 `sota/research.md` 修订记录规范；向非离线修订阶段开放 `ResearchSession` 复用现有 5 参数规范命令、URL 校验、禁止重定向、凭据隔离与退出清理，**每个修订阶段共享 `search=4`、`fetch=4` 硬配额**（阶段内重试复用剩余配额，不按命题重置、不以调用次数推算轮次、不新增补证状态机）。抓取失败如实报错且不编造核验状态。
 3. **离线任务多源从严判定、全链路进程级隔离与 Fail-Closed 停止**：
    - `resolve_offline_policy(topic, wd)`：四源优先级冲突从严（预留 `topic.offline` 与跨重试/重启保留的私有锁、管理员 `note`、议题明确指令、本地声明），模型材料不得解除离线，普通离线场景描述不误判。
-   - `verify_offline_isolation`、`prepare_offline_bin`、`verify_locked_scripts`、`OfflineInferenceBridge` 及 `bwrap_offline_command`：覆盖全部 10 阶段（含 `draft`）、预检、Council 与独立终审；以默认断网 `bwrap --unshare-user --unshare-net --ro-bind / /`、UDS 推理桥、`--setting-sources ""` + `init` 断言、脚本/插件摘要校验及 CLI 绝对路径 `--ro-bind` 覆写建立 Fail-Closed 隔离（详细契约见 §4.3）。
+   - `verify_offline_isolation`、`prepare_offline_bin`、`verify_locked_scripts`、`OfflineInferenceBridge` 及 `bwrap_offline_command`：覆盖全部 10 阶段（含 `draft`）、预检、Council 与终审；以默认断网 `bwrap --unshare-user --unshare-net --ro-bind / /`、按 UID 隔离的 UDS→loopback 明文中继与**请求级明文推理代理**为硬边界（严禁不透明 CONNECT，按宿主/席位区分 CLI 工具策略，运行时脚本校验排除 `scripts/tests`），不满足即停止（见 §4.3）。
 4. **送审前一致性检查（含宿主可达冻结清单、三件套与结构字段）与压缩保护**：
-   - 清理前冻结清单并统一注入 `resume-r4` 及 `r2`/`r3`/`r4`（同时由 `build_prompt` 内联给宿主）；关口 A/B 共享 `validate_council_materials`，执行 32 KiB、三件套齐全/结构/错轮、逐项映射、定位与旧版引用校验，区分历史无清单与新流程损坏（见 §4.4）。
+   - 清理前冻结清单（仅收不被 `affected` 清除的保留异议，`prepared` 写清单标记）并统一注入 `resume-r4` 及 `r2`/`r3`/`r4`；关口 A/B 共享 `validate_council_materials`，执行 32 KiB、三件套齐全/结构/错轮、逐项映射、定位与旧版引用校验（见 §4.4）。
    - 将「比较表」与限定条件同步纳入跨章节口径核对（`sota/cross-check.md`）、材料压缩保护及 Codex 终审 `request.md`。
 5. **文档、测试与版本同步**（实施阶段完成）：
    - 补充 `discuss/test_worker.py`、`discuss/test_research_exa.py`、`discuss/test_final_review.py` 及 `test/worker.test.js` 合成样例测试。
@@ -82,9 +82,9 @@ flowchart LR
   - `check_resume_revision` 严格保留 `discuss/worker.py:11827-11841` 原契约：`rev3.json` 必须提供有效 `report_file` 且与 `resume-r4` 结果的 `report_file` 一致，工作稿与本轮 `r4-{body,evidence,brief}.md` 齐全且非空，固定条文锚点完整；缺失或不一致保留原阻断。
   - 仅对**可选历史元数据**（缺失 `verdict.json` 新字段、`objections.json`、`sota/research.md`、`sota/cross-check.md`、工作稿缺失标准文首版本行、或升级前已完成 `resume-r4` 缺少冻结待核清单）安全降级跳过对应可选子校验。
 - **信任、隔离与模型推理通信边界**：
-  - `EXA_API_KEY` 保留在 `_WORKER_ONLY_ENV`，绝不进入模型子进程、CLI 参数或 `--settings`；短效检索令牌在每次 `run_claude` 的 `finally` 块内随 `research.closed.set()`、`with research.lock: pass` 与文件删除立即失效；`SOTA_STAGE_CHECK_FILE` 脱敏文件、`MODEL_CONFIG_DIR/offline-bin/<run_id>/` 包装器、隔离 `HOME`/临时目录及 UDS 套接字 `MODEL_CONFIG_DIR/offline-proxy/<run_id>.sock` 均在 `finally` 中立即清理（私有离线锁 `STATE_DIR/offline-lock/` 仅在议题完成或取消时清理）。
-  - **模型推理通信与外部资料检索区分**：模型运行所必需的推理通信经调度器托管的 UDS 受控推理桥转发——兼容路由仅通本机 `LoopbackProxy`（`/v1/messages`、`/v1/messages/count_tokens` 及可信 `/_council/*`），原生 CLI 仅通推理域名白名单 CONNECT 代理（限定 443 端口与活跃提供方受控推理域名，拒一切其他域名/IP/内网地址）；全部外部资料检索、网页搜索、页面抓取与任意直连出网通道均由内核 `--unshare-net` 物理阻断。
-  - **离线隔离 Fail-Closed 边界**：离线模型进程树默认运行于外层 `bwrap --unshare-user --unshare-net --ro-bind / / --bind <wd> <wd>` 断网只读命名空间内，`PreToolUse` hook 退居纵深防御层（hook 异常/超时不影响物理断网）；启动前核验锁定脚本/插件 SHA-256、真实 CLI 不可被 `AGENT_USER` 写入或匹配 root 持有的受信任 SHA-256 摘要清单，并用 `--ro-bind` 将受保护包装器覆写挂载到真实 CLI 绝对路径上。**任一条件或探针不满足（缺失 `bwrap` userns/嵌套能力、CLI 不支持禁用参数或未通过不可写/摘要校验、脚本/插件摘要不符、或活跃席位含 `agy` 等无法可验证断网提供方），一律停止相关执行并报告具体身份与原因**。
+  - `EXA_API_KEY` 保留在 `_WORKER_ONLY_ENV`，绝不进入模型子进程、CLI 参数或 `--settings`；短效检索令牌在每次 `run_claude` 的 `finally` 块内随 `research.closed.set()`、`with research.lock: pass` 与文件删除立即失效；`SOTA_STAGE_CHECK_FILE`、`MODEL_CONFIG_DIR/offline-bin/<run_id>/`、隔离 `HOME`/临时目录及按 UID 隔离的 UDS 套接字均在 `finally` 清理（私有离线锁 `STATE_DIR/offline-lock/` 仅在议题完成或取消时清理）。
+  - **模型推理通信与外部资料检索区分**：推理须经调度器托管的**受控明文推理代理**转发（按 `AGENT_USER`/`SEAT_USER` 独立可遍历 UDS 目录 + 命名空间内 loopback TCP→UDS 中继），转发前过滤 JSON 请求体，拒绝服务端检索、远程 MCP 与危险特性头。**离线模式严禁不透明 HTTPS CONNECT**；直连出网与 DNS 由内核 `--unshare-net` 物理阻断。
+  - **Fail-Closed 硬边界与角色分工**：安全边界仅由「`bwrap --unshare-user --unshare-net` + 受控明文推理代理」承担；同 UID argv 包装器、`PreToolUse` hook、`init` 断言与事件流审计仅作纵深防御。**宿主保留本地工具，席位强制空工具**；依赖不透明 CONNECT 的原生直连身份、`agy` 或任一探针失败即停止并说明原因。
 - **部署与合并限制**：改动涉及执行器 `discuss/worker.py`，代码 PR 须人工合并并在真实部署环境使用合成议题验收；不改变维护模式、零在途发布与部署回滚命令。
 
 ## 4. 方案设计
@@ -94,14 +94,14 @@ flowchart LR
 | 类别 | 仓库相对路径 | 关键函数 / 常量 / 路由 | 对应测试文件 |
 |---|---|---|---|
 | 已有（修改） | `discuss/worker.py` | `VERSION`、`STAGE_PROMPTS`、`COUNCIL_PROMPT`、`build_prompt`、`review_request`、`derive_review` | `discuss/test_worker.py`、`discuss/test_final_review.py` |
-| 已有（修改） | `discuss/worker.py` | `ResearchSession`、`research_snapshot_excerpts`、`LoopbackProxy._dispatch_research`、`stage_settings`、`guard_bash_input`、`run_claude`、`run_preflight`、`run_review`、`run_review_process` | `discuss/test_research_exa.py`、`discuss/test_worker.py`、`discuss/test_final_review.py` |
+| 已有（修改） | `discuss/worker.py` | `ResearchSession`、`research_snapshot_excerpts`、`LoopbackProxy._dispatch_research`、`LoopbackProxy._dispatch_request`、`stage_settings`、`guard_bash_input`、`run_claude`、`run_preflight`、`run_review`、`run_review_process` | `discuss/test_research_exa.py`、`discuss/test_worker.py`、`discuss/test_final_review.py` |
 | 已有（修改） | `discuss/worker.py` | `council_context_problem`、`Worker.prepare_r4_resume`、`Worker.run_stage`、`Worker.check_resume_revision`、`Worker.run_topic` | `discuss/test_worker.py`、`discuss/test_final_review.py`、`discuss/test_strategy_voting.py`、`test/worker.test.js` |
 | 拟新增（辅助函数/常量） | `discuss/worker.py` | `REVISION_RESEARCH_STAGES`、`REVISION_RESEARCH_MAX_SEARCH`、`REVISION_RESEARCH_MAX_FETCH`、`is_r4_resume_review`、`resolve_offline_policy`、`verify_offline_isolation`、`verify_locked_scripts`、`prepare_offline_bin`、`OfflineInferenceBridge`、`bwrap_offline_command`、`freeze_stage_check_manifest`、`write_stage_check_snapshot`、`validate_council_materials`、`format_material_problems` | `discuss/test_worker.py`、`discuss/test_research_exa.py`、`discuss/test_final_review.py` |
 | 已有（只读复用，不修改） | `discuss/worker.py` | `COUNCIL_CONTEXT_BYTES`、`SNAPSHOT_REF`、`canonical_research_command`、`research_cli`、`public_source_url`、`NoResearchRedirect`、`check_locked_clauses`、`verdict_quorum_met`、`skipped_stages`、`final_pass_blocked`、`check_review`、`check_review_result`、`missing_strong_objections`、`review_materials` | `discuss/test_worker.py`、`discuss/test_final_review.py`、`discuss/test_discussion_compat.py` |
 | 已有（只读参照，不修改） | `src/routes/topics.js`、`src/services/topics.js` | `brief`（`:830-834`）、`requeue`、`resumeGuidance` | `test/worker.test.js` |
-| 已有（更新用例） | `discuss/test_worker.py` | 新增首次/续做 `r4` 差异、门禁一致性、反外推、离线多源冲突从严与私有锁终态清理、`draft` 与全阶段默认断网/hook 异常零出网、`--setting-sources ""`/`init` 硬断言、脚本/插件/CLI 完整性与绝对路径覆写、UDS 桥白名单与 Fail-Closed、宿主读冻结清单过双关口、历史/损坏分离与 `already_prepared` 恢复回归 | `npm test`（Python unittest） |
+| 已有（更新用例） | `discuss/test_worker.py` | 新增首次/续做 `r4` 差异、门禁一致性、反外推、离线多源冲突从严与私有锁终态清理、`draft` 与全阶段断网/hook 异常零出网、**代理请求级过滤拒 `web_search`/`web_fetch`/`mcp_servers`/危险 `beta` 头**、**宿主保留本地工具与 `/proc/<pid>/exe` 绕过零外网**、双 UID 独立 socket/loopback 中继、脚本校验排除 `scripts/tests`、冻结清单排除 `affected` 异议与 `prepared` 标记重启校验回归 | `npm test`（Python unittest） |
 | 已有（更新用例） | `discuss/test_research_exa.py` | 新增修订阶段共享 `4/4` 配额、同 URL 缓存命中不扣配额、4 次实际抓取后新 URL 第 5 次被拒、阶段内重试复用剩余配额、`r1` 保持 `12/12`、两轮指引/充分即停、抓取失败不编造核验状态、修订快照文案去“首轮”硬编码、离线零签发令牌测试 | `npm test`（Python unittest） |
-| 已有（更新用例） | `discuss/test_final_review.py` | 同步 `resume-r4` 合成桩输出合规三件套与逐项阻塞映射，补充离线终审 `request.md`、终审 `bwrap`+UDS 桥+`codex` 绝对路径覆写包装器（覆盖 `-c web_search="live"`）、事件流 `web_search` 审计拒收、摘要/比较表/正文冲突与完整材料交付回归 | `npm test`（Python unittest） |
+| 已有（更新用例） | `discuss/test_final_review.py` | 同步 `resume-r4` 合成桩三件套与阻塞映射，补充离线终审 `request.md`、终审 `bwrap`+loopback 中继+请求级过滤及 `codex` 纵深防御包装器（覆盖 `web_search="live"`）、事件流 `web_search` 拒收、摘要/比较表/正文冲突与完整材料交付回归 | `npm test`（Python unittest） |
 | 已有（更新用例） | `test/worker.test.js` | 同步 `FAKE_CLAUDE` 的 `resume-r4` 合规三件套与逐项阻塞映射，补充缺映射/漏材料先退修再通过的端到端回归 | `npm test`（node:test） |
 | 已有（实施 PR 同步文档与版本） | `docs/discussion-worker.md`、`CHANGELOG.md`、`README.md`、`package.json`、`package-lock.json` | 补充四轮续做增量复核、修订共享 `4/4` 配额、多源离线从严隔离与 Fail-Closed、三件套送审一致性说明；同步版本至 `v1.84.0` / worker `1.18.0` | `npm run check:pre-merge`、`npm run check:sensitive` |
 
@@ -151,20 +151,27 @@ flowchart LR
    - 覆盖全部 10 个阶段（`r1`、**`draft`**、`r2`、`rev2`、`r3`、`rev3`、`r4`、`rev4`、`resume-r4`、`final`）、额度预检（`run_preflight`）及独立终审（`run_review` / `run_review_process`）：
      1. **Exa 通道禁用**：离线任务全阶段不创建 `ResearchSession`、不写 `host-keys/*.research`、不注入检索环境变量。
      2. **默认无外网的进程级执行边界（不依赖 hook 改写）**：离线模型进程树（宿主 `run_claude`、兼容席位 `SEAT_USER`、终审 `run_review_process` 及预检）由 `bwrap_offline_command` 在进程启动入口即运行于 `bwrap --unshare-user --unshare-net --ro-bind / / --bind <wd> <wd>` 断网只读命名空间内，挂载每阶段新建且退出即毁的隔离 `/tmp` 与最小化临时 `HOME` 视图。`PreToolUse` hook 仅作纵深防御与快速报错提示：即使 hook 崩溃、超时或未返回有效改写，进程及全部子命令仍物理处于无外网路由、无 DNS 的内核命名空间内。
-     3. **UDS 受控推理桥（`OfflineInferenceBridge`）**：仅保留必要模型推理通信——① 兼容路由身份经挂载入 `bwrap` 的 UDS 套接字 `MODEL_CONFIG_DIR/offline-proxy/<run_id>.sock`（`0660`，`AGENT_USER`/`SEAT_USER` 只连，`finally` 清理）连接命名空间内 `worker.py --offline-bridge`，只转发至宿主机 `LoopbackProxy`（仅受理带短效 token 的 `/v1/messages`、`/v1/messages/count_tokens` 与可信 `/_council/*`），不设任何通用代理；② 原生 CLI 身份（原生 Claude / 原生 Codex 含终审 / 原生 OpenCode）经同一 UDS 桥连接调度器托管的**推理域名白名单 CONNECT 代理**（仅放行活跃提供方受控推理 API 域名且限定 443 端口，拒其他域名、IP 字面量、内网/回环与非 CONNECT 明文请求，向上游转发时按需复用宿主机出站代理），命名空间内强制覆写 `HTTPS_PROXY`/`HTTP_PROXY` 并清除 `ALL_PROXY` 等绕过变量。
-     4. **隔离配置源与 `system/init` 硬核验**：离线宿主 `run_claude` 强制 `--setting-sources ""`（不加载任何用户/项目/本地 `.claude/` settings、hooks、插件或 MCP）、`--disallowedTools WebSearch,WebFetch`、空 `--strict-mcp-config`（`{"mcpServers":{}}`）与临时 `HOME` 视图；`stage_settings` 仅注入最小 `env`、`apiKeyHelper`、`permissions.deny` 与 `PreToolUse` hook。解析 `system/init` 事件时硬断言 `plugins` 为空、`mcp_servers` 无外部连接、`tools` 不含 `WebSearch`/`WebFetch`/`mcp__*`；关键字段缺失或检出违规加载项/禁用工具调用事件时立即 `terminate_process` 并 Fail-Closed 报错。
-     5. **锁定脚本与插件摘要核验（`verify_locked_scripts`）**：离线预检及 `council-run.sh` 所在阶段启动前，以 root 所有的只读 `REVIEW_SCRIPTS_DIR`（由 `deploy/discuss-setup.sh` 安装）为权威基线，逐文件校验 `$HOME/scripts/`（含 `council-run.sh`、`quota-preflight.sh`、`lib/*`）SHA-256 一致且无符号链接；核验 `$HOME/.claude/octopus-pin.json` 指向 `council-plugin.py` 已登记的 `UPSTREAM_COMMITS` 及锁定源码摘要；运行期由外层 `bwrap --ro-bind / /` 物理阻断任何篡改。
-     6. **真实 CLI 不可写/摘要核验与绝对路径覆写挂载（`prepare_offline_bin`）**：启动前解析每个活跃提供方真实 CLI 的 `realpath`，生产 UID 隔离下要求其**不可被 `AGENT_USER` 写入**（如 root 所有目录）**或**匹配 root 持有的受信任 SHA-256 摘要清单（如 `/etc/ai-sota-discuss-cli-digests.json`）。运行期在 `bwrap` 内将真实 CLI 只读绑定至私有执行路径，并把调度器于 `MODEL_CONFIG_DIR/offline-bin/<run_id>/` 生成的只读包装器通过 `--ro-bind <wrapper> <real_cli_path>` **覆写挂载到真实 CLI 绝对路径上**（同时前置 `PATH`），彻底封堵绝对路径与插件绕过：`claude` 包装器强制 `--tools ""`、`--setting-sources ""` 与空 `--strict-mcp-config`；`codex` 包装器剥离/覆写 `-c web_search="live"`（覆盖 `codex-review.sh:254` 硬编码参数）与绕沙箱选项，强制 `-c web_search="disabled"`、`-c mcp_servers={}`、`--sandbox read-only`；`opencode` 包装器仅在探针确认禁用 `webfetch`/`websearch`/`bash`/MCP 权限生效时放行；**`agy` 一律 Fail-Closed 停止**。
+     3. **按执行身份隔离的受控明文推理代理与 loopback 中继（`OfflineInferenceBridge`，严禁不透明 CONNECT）**：
+        - **按 UID 独立可遍历目录**：`AGENT_USER` 与 `SEAT_USER` 不共用 `MODEL_CONFIG_DIR` socket；`AGENT_USER` 使用 `MODEL_CONFIG_DIR/offline-proxy/<run_id>.sock`，`SEAT_USER` 使用独立的 `SEAT_USER` 组可遍历受控目录（如独立运行态子目录，`finally` 清理）。启动前探针核验各自 UID 可遍历并连通。
+        - **命名空间内 loopback TCP→UDS 中继**：在 `bwrap --unshare-net` 内由只读 `worker.py --offline-bridge` 确认/拉起 loopback（无法绑定即 Fail-Closed），监听 `127.0.0.1:0` 将明文 HTTP 请求转发至对应 UDS，设 `ANTHROPIC_BASE_URL`（及受控明文代理时 `OPENAI_BASE_URL`）为 `http://127.0.0.1:<inner_port>`，清除 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` 等变量。
+        - **转发上游前的请求级硬过滤（Fail-Closed）**：离线令牌绑定 `offline=True` 与 `allow_local_tools=True/False`；仅受理纯推理端点（Claude 兼容路径仅 `POST /v1/messages`、`POST /v1/messages/count_tokens` 及可信 `/_council/*`；Codex/OpenCode 若经受控明文代理接入，仅受理对应纯推理路径）。非合法 JSON 对象或非白名单路径直接 HTTP 400/403 拒绝；拒绝任何顶层 `mcp_servers` / 远程 MCP 声明；拒绝或剥离含 `web-search`/`web-fetch`/`mcp-client`/`code-execution` 等联网能力的 `anthropic-beta` 特性头；校验 `tools`/`tool_choice`：① **席位/终审等无工具角色（`allow_local_tools=False`）**：禁止任何服务端/外部或未授权工具声明（特别是 `web_search*`/`web_fetch*`），违规直接 HTTP 403 拒绝；② **宿主角色（`allow_local_tools=True`）**：拒绝所有非 `"custom"` 类型的服务端内置工具（如 `web_search_*`/`web_fetch_*`/`computer_*`），且工具名须命中宿主本地工具白名单（`Read`/`Write`/`Edit`/`MultiEdit`/`Glob`/`Grep`/`Bash`/`LS` 等），拒绝 `WebSearch`/`WebFetch`/`web_search`/`web_fetch`/`mcp__*` 及未验证工具名。
+        - **严禁不透明 CONNECT**：不透明 HTTPS CONNECT 无法审阅加密请求体中的服务端检索工具，离线模式禁止启用；任何无法走受控明文推理代理的原生直连身份（原生 OAuth Claude / 原生 Codex / 原生 OpenCode）一律 Fail-Closed 停止。
+     4. **按角色区分配置与纵深防御（不将同 UID argv 包装器当作安全边界）**：
+        - **宿主（`AGENT_USER`）**：保留本地读写与 Bash 工具以完成写稿与派发，**不强制 `--tools ""`**；强制 `--setting-sources ""`（不加载用户/项目/本地 hooks、插件或 MCP）、`--disallowedTools WebSearch,WebFetch`、空 `--strict-mcp-config`（`{"mcpServers":{}}`）、临时 `HOME` 视图及最小 `stage_settings`。
+        - **席位（`SEAT_USER` / Council 席位）**：强制 `--tools "" --setting-sources ""` 与空 `--strict-mcp-config`。
+        - **纵深防御定位**：同 UID 命名空间内模型可能经 `/proc/<pid>/exe` 或定位私有路径绕过 argv 包装器，故真正的安全边界仅为「内核 `--unshare-net` + 受控明文推理代理请求级过滤」；`system/init` 事件硬断言（零插件/零外部 MCP/无 `WebSearch`/`WebFetch`/`mcp__*`）、`PreToolUse` hook 与包装器仅作纵深防御与快速明确报错。
+     5. **锁定脚本与插件运行时清单校验（`verify_locked_scripts`）**：因 `deploy/discuss-setup.sh:505` 安装 `REVIEW_SCRIPTS_DIR` 时明确移除了 `scripts/tests`，`verify_locked_scripts` 以 `REVIEW_SCRIPTS_DIR` 内全部运行时文件清单为基线，逐项核验 `$HOME/scripts/` 对应文件（`council-run.sh`、`quota-preflight.sh`、`codex-review.sh`、`lib/*`）存在、非符号链接且 SHA-256 匹配，同时拒绝运行时目录内新增未登记可执行文件或符号链接（显式排除 `scripts/tests` 等非运行时目录）；核验 `octopus-pin.json` 指向已登记 `UPSTREAM_COMMITS` 及锁定源码摘要；运行期由外层 `bwrap --ro-bind / /` 物理阻断篡改。
+     6. **真实 CLI 完整性与角色区分包装器（`prepare_offline_bin`）**：启动前解析活跃提供方真实 CLI 的 `realpath`，生产 UID 隔离下要求其不可被 `AGENT_USER` 写入或匹配 root 持有的受信任 SHA-256 摘要清单（如 `/etc/ai-sota-discuss-cli-digests.json`）。包装器按宿主/席位角色区分生成（宿主包装器仅禁用 `WebSearch`/`WebFetch`/MCP、保留本地工具；席位包装器强制 `--tools ""`；若 Codex 经受控明文代理放行离线，`codex` 包装器剥离/覆写 `codex-review.sh:254` 的 `-c web_search="live"` 为 `disabled`、`mcp_servers={}`、`--sandbox read-only`；`opencode` 仅在探针确认可禁用联网权限且走受控明文代理时放行）；即使包装器被 `/proc/<pid>/exe` 绕过，受控明文代理仍会在转发前拦截任何服务端检索工具。**`agy` 及无法实施请求级明文拦截的直连身份一律 Fail-Closed 停止**。
      7. **独立终审同步保护与提示词**：`review_request()` 离线时移除「联网抽查关键一手来源」并替换为离线材料核对与伪造联网声明投 `REVISE`；`derive_review()` 审计终审事件流，离线任务出现 `web_search` 或外部检索工具事件即判 `valid=False, passed=False`；`build_prompt()` 离线时移除包括 `r1`/修订/`final` 在内的所有冲突联网指令及 `--research` 指导。
-     8. **Fail-Closed 停止路径（`verify_offline_isolation`）**：任一离线阶段/预检/终审启动前执行探针，校验 ① `bwrap --unshare-user --unshare-net` 与（需要时）嵌套 `bwrap` 可用（含 Ubuntu 24.04 AppArmor 实测）；② UDS 推理桥与白名单代理只通受控推理目标、拒非白名单地址；③ 脚本/插件摘要及活跃身份 CLI 不可写或受信任摘要校验通过、覆写挂载生效且无 `agy` 等未验证提供方。**任一项失败立即停止、不签发检索凭据、不启动模型子进程，抛出明确 `RuntimeError` 说明缺失隔离的身份与原因**。
+     8. **Fail-Closed 停止路径（`verify_offline_isolation`）**：任一离线阶段/预检/终审启动前执行探针，校验 ① `bwrap --unshare-user --unshare-net`、loopback 绑定及（需要时）嵌套 `bwrap` 可用；② 各活跃执行身份的独立 UID socket 目录可遍历且可连通受控明文推理代理、请求级过滤探针拒绝携带 `web_search` 的测试请求；③ 运行时脚本/插件清单与 CLI 不可写/摘要校验通过，且无 `agy` 或依赖不透明 CONNECT 的直连提供方。**任一项失败立即停止、不签发检索凭据、不启动模型子进程，抛出明确 `RuntimeError` 说明缺失隔离的身份与原因**。
 
 ### 4.4 改动模块三：清理前冻结待核清单、必需材料结构与双关口一致性检查
 
 1. **清理前冻结逐项待核清单与宿主可达契约（`freeze_stage_check_manifest`）**：
    - **时序不变量**：续做 `r4` 在 `prepare_r4_resume` 启动 `resume-r4` **之前**冻结待核清单至 `STATE_DIR/stage-checks/<topic_hash>.json`；随后 `run_stage(wd, "r4")` 执行 `safe_unlink("r4.json")` 和 `clear_objections_for_stages` 不重新反推待核项，直接沿用冻结清单直至 `r4` 采纳或议题结束清理。常规复审（`r2`/`r3`/首次 `r4`）同样在 `run_stage` 清理前冻结。
-   - **确定性 ID 与排序规则**：① **强席阻塞 `B-<seat>-<n>`**：合并上一轮（续做前取上次 `r4`）`sota/stages/<prev>.json` 的 `blocking` 与 `verdict.json` 的 `strong_objections`/`strong_unparsed`（已补记项去重），`<seat>` 规范化为冻结席位 ID（固定按 `verifier` 先于 `skeptic` 排序，无法归类时回退稳定 ASCII 键），同席按来源原序从 `1` 连续编号；② **普通异议 `O-<shortId>`**：取清理前私有异议账本 `load_objections_ledger(wd)` 中 `status == "OPEN"` 条目（按 `stage` 与账本原序排序），`<shortId>` 直接复用私有账本既有 `item["shortId"]`（`obj.get("shortId") or oid[:12]`，与工作区展示副本 `objections.json` 一致）；③ **终审回退 `FR-<seq>`**：`resumeGuidance.finalReview` 为正整数 `seq` 时生成 `FR-<seq>`（对应 `sota/final-review/<seq>/review.md`）；若该次私有终审记录 `objection_verdicts` 含 `REJECT`，对应异议的 `O-<shortId>` 同列于 `pendingItems`（附 `rejectedByFinalReview: seq`），不重复造 ID。
+   - **确定性 ID 与排序规则**：① **强席阻塞 `B-<seat>-<n>`**：合并上一轮（续做前取上次 `r4`）`sota/stages/<prev>.json` 的 `blocking` 与 `verdict.json` 的 `strong_objections`/`strong_unparsed`（已补记项去重），`<seat>` 规范化为冻结席位 ID（固定按 `verifier` 先于 `skeptic` 排序，无法归类时回退稳定 ASCII 键），同席按来源原序从 `1` 连续编号；② **普通异议 `O-<shortId>`**：按现有 `keep_objections` 规则先确定本轮保留的普通异议集合——续做 `r4` 在 `prepare_r4_resume` 冻结前一次 `r4` 的 `OPEN` 异议；重做 `r2`/`r3`/首次 `r4` 且随后会执行 `clear_objections_for_stages(wd, affected)` 时，**仅收录 `item["stage"] not in affected` 的 `OPEN` 条目**（按 `stage` 与账本原序排序），避免要求宿主映射即将被清除的异议；`<shortId>` 直接复用私有账本既有 `item["shortId"]`（`obj.get("shortId") or oid[:12]`）；③ **终审回退 `FR-<seq>`**：`resumeGuidance.finalReview` 为正整数 `seq` 时生成 `FR-<seq>`（对应 `sota/final-review/<seq>/review.md`）；若该次私有终审记录 `objection_verdicts` 含 `REJECT`，对应异议的 `O-<shortId>` 同列于 `pendingItems`（附 `rejectedByFinalReview: seq`），不重复造 ID。
    - **统一注入 `resume-r4` 及 `r2`/`r3`/`r4` 并内联给宿主**：`run_claude()` 在 **`resume-r4`、`r2`、`r3`、`r4`** 均将冻结清单的**脱敏子集**（`stage`/`mode`/`finalReview`/`workdir`/`reportFile`/`reportVersion` 与 `pendingItems` 的 `id`/`kind`/`seat`/`seatLabel`/`location`/简要指纹，不含 `sourceContent` 或私有原文/令牌）写入 `MODEL_CONFIG_DIR/stage-checks/<hex>.json`（`0440`、`AGENT_USER` 只读），经 `SOTA_STAGE_CHECK_FILE` 传入并在 `finally` 立即删除；`build_prompt()` 同步将确定性待核项 ID 列表直接内联给宿主，明确读取 `$SOTA_STAGE_CHECK_FILE` 的方式及 `r{n}-brief.md` 写法（逐项写明精确 `<ID>`、处置状态词 `已修复`/`已收窄`/`已驳回`/`保留阻塞` 与至少 1 个有效 `路径:行号`）。
-   - **区分“升级前历史无清单”与“新流程清单缺失/损坏”**：仅升级前已完成 `resume-r4`（存在旧 `r4-resume-*.json` 或 `final_council.prepared=True` 且从未生成 `stage-checks/`）或旧目录无清单且未注入 `SOTA_STAGE_CHECK_FILE` 时，安全降级跳过逐项 ID 映射；若新流程已冻结或已注入 `SOTA_STAGE_CHECK_FILE`，但文件缺失、JSON 损坏、字段无效或为符号链接，**明确报错拒绝放行**，绝不静默跳过校验。
+   - **区分“升级前历史无清单”与“新流程清单缺失/损坏”**：新流程在调度器私有的 `STATE_DIR/r4-resume-<hash>.json` 与 `STATE_DIR/final-council/<hash>.json` 的 `prepared` 记录中保存显式标记（`manifestVersion: 1`、`manifestRequired: true`），作为独立判定依据（不单凭文件不存在推断历史状态）。仅当无该标记且未注入 `SOTA_STAGE_CHECK_FILE` 的升级前历史任务才安全降级跳过逐项 ID 映射；若 `manifestRequired` 为真、新流程已冻结或已注入 `SOTA_STAGE_CHECK_FILE`，但清单缺失、JSON 损坏、字段无效或为符号链接，**明确报错拒绝放行**。
 2. **职责边界划分（程序校验 vs 语义核对）**：
 
 | 检查项 | 程序校验（`validate_council_materials`，确定性阻断/退修） | 语义核对（宿主自检 + Council 席位 + Codex 终审） |
@@ -188,10 +195,10 @@ flowchart LR
 | Issue 验收条件 | 分类 | 拟新增 / 更新用例与覆盖场景 | 预期结果 |
 |---|---|---|---|
 | 1. 首次全面复审与续做复核差异；新增阻塞须说明依据与实质影响；重大错误可阻塞、一般偏好列建议；缺少说明不能忽略真实否决 | CI 自动测试 | `discuss/test_worker.py`：① 对比首次 `r4` 与续做 `r4`（`revise=True`/`finalReview`）的 `build_prompt`；② 法定人数满足且存在缺说明强席位负面票：分别验证兼容路径（`final_pass_blocked` 阻断）与原生路径（`quorum_met=True`、补记 `blocking`、保留 `passable=False` 告警）；③ 法定人数满足且存在缺说明普通异议：验证并存且入账 `OPEN`；④ `strategy` 模式 `voting_contract_problems` 验证交付失败且原票保留。 | 首次与续做提示差异精确命中；缺失说明的真实否决与异议 100% 保留；严格匹配既有门禁语义。 |
-| 2. 合成样例反外推；补证/收窄/保留阻塞；离线多源冲突从严、各入口拒网零请求、隔离不可用 Fail-Closed | CI 自动测试 | `test_worker.py`、`test_research_exa.py`、`test_final_review.py`：① 反外推提示及合成样例；② 无 `offline` 字段下指令生效、冲突从严、本地声明告警、普通离线描述不误判、非布尔报错、私有锁跨失败/重排/重启保留且仅完成/取消清理；③ 回环 HTTP 桩实测：`draft` 及全阶段默认 `bwrap --unshare-net`，hook 不可用/异常/超时仍零请求；`--setting-sources ""` 与 `init` 拦住注入 hooks/插件/MCP；篡改脚本/插件摘要与绝对路径调 CLI 被拒/覆写；UDS 桥只通 `/v1/messages` 与推理域名白名单；终审包装器覆盖 `web_search="live"`、事件流出现 `web_search` 判无效，桩服务 **0 次外部请求**；④ `bwrap`/嵌套失败、CLI 可写无摘要、含 `agy` 时停止且不签发凭据。 | 反外推覆盖；冲突从严与锁生命周期正确；全阶段默认断网且零外部请求；不可隔离 100% Fail-Closed。 |
+| 2. 合成样例反外推；补证/收窄/保留阻塞；离线冲突从严、请求级代理拦截零外部请求、Fail-Closed | CI 自动测试 | `test_worker.py`、`test_research_exa.py`、`test_final_review.py`：① 反外推提示及合成样例；② 无 `offline` 字段下指令生效、冲突从严、普通离线描述不误判、非布尔报错、私有锁仅完成/取消清理；③ **受控明文推理代理回归**：合法路径 `/v1/messages` 纯推理放行，携带 `web_search_20250305`/`web_fetch`/`mcp_servers`/未授权工具名/危险 `anthropic-beta` 头在转发前 HTTP 403 拒绝、上游 0 次检索请求；④ **角色分离与绕过回归**：离线宿主保留 Read/Write/Edit/Bash 可写稿派发，沙箱内调用未包装 CLI、`/proc/<pid>/exe` 或直连 HTTP 桩时外部请求为 0；`draft` 及全阶段 hook 失效仍零请求；⑤ 双 UID 独立 socket 目录连接、loopback 中继与白名单拒绝；存在 `scripts/tests` 不误报、篡改运行时脚本/新增符号链接被拒；⑥ **Fail-Closed**：不透明 CONNECT 原生直连渠道、`agy`、`bwrap`/loopback 失败或 CLI 校验未通过均确定性停止。 | 反外推覆盖；普通推理可用且服务端检索转发前被拒；宿主可用本地工具且绕过包装器零外网；不可隔离 100% Fail-Closed。 |
 | 3. 两轮指引与充分即停、阶段内多命题共享配额、搜索/抓取第 5 次被拒、失败不编造核验状态 | CI 自动测试 | `test_research_exa.py`：① `rev2`/`rev3`/`rev4`/`resume-r4` 提示含两轮与充分即停；② 有 `EXA_API_KEY` 启动 `ResearchSession`、退出即吊销、保持 5 参数命令；③ 同阶段多命题共享 `4/4`、重试复用剩余配额、同 URL 缓存命中不扣额且无外部请求、4 次不同 URL 后新 URL 第 5 次与搜索第 5 次各自返回 502；④ `r1` 保持 `12/12`，快照标题去“首轮”；⑤ 复用 URL 校验/禁重定向/空正文/HTTP 错误不写快照。 | 两轮指引写入提示；共享 `4/4`、重试不重置、缓存不扣额、第 5 次被拒；`r1` 不变；失败不落盘。 |
-| 4. 32 KiB 预算；缺材料/结构/映射、原文不符、旧版引用或超限先纠正，不静默截断 | CI 自动测试 | `test_worker.py` & `test/worker.test.js`：① 32 KiB 临界与超限零截断；② 常规复审与续做 `r4` 分别漏传 `body`/`evidence`/`brief`、空材料、错轮文件、缺结构均被拒，**纯本地（有 `research.md` 无 URL）及离线/缺历史**合法 `evidence` 通过；③ **宿主读 `resume-r4` 注入清单/内联 ID 生成 `r4-brief.md` 过双关口**，真实 `resume-r4`→`r4` 清理后删单项映射仍被拒（同席多项/`O-<shortId>`/`FR-<seq>`），`already_prepared` 重启失败可清标退修；④ 原文不符与旧版引用拦截，示例/代码围栏/行内代码/更新历史与历史对照不误报；⑤ `test/worker.test.js` 验证退修纠正后进入 `r4` 与终审。 | 三件套、结构、映射、定位、版本与 32 KiB 准确拦截，宿主可达并纠正放行，防误报有效，零静默截断。 |
-| 5. 摘要/比较表/正文冲突、历史缺字段及重大新异议回归；终审完整读材 | CI 自动测试 | `test_worker.py` & `test_final_review.py`：① 修订/复审/`resume-r4`/终审 `request.md` 覆盖摘要、比较表与正文冲突；② 三类分离：(a) 具 `rev3.report_file` 与非空三件套但缺新字段/`objections`/`research`/`cross-check`/版本行或属升级前无清单目录安全降级；(b) 缺 `rev3.report_file` 或不一致严格阻断；(c) 新流程清单缺失/损坏/符号链接报错拒绝；③ 重大新异议触发阻塞，终审 `review_materials` 完整交付且 SHA-256 绑定。 | 历史可选元数据零误报，必需身份与新流程清单损坏严格阻断，冲突与重大新异议回归通过。 |
+| 4. 32 KiB 预算；缺材料/结构/映射、原文不符、旧版引用或超限先纠正，不静默截断 | CI 自动测试 | `test_worker.py` & `test/worker.test.js`：① 32 KiB 临界与超限零截断；② 漏传 `body`/`evidence`/`brief`、空材料、错轮文件、缺结构均被拒，纯本地（无 URL）与离线/缺历史合法 `evidence` 通过；③ 宿主读 `resume-r4` 清单/内联 ID 过双关口，真实 `resume-r4`→`r4` 清理后删单项映射仍被拒，**重做/重排阶段冻结清单不包含将被清除的 `affected` 阶段异议**，`already_prepared` 重启失败可清标退修；④ 原文不符与旧版引用拦截，示例/代码/更新历史/历史对照不误报；⑤ `test/worker.test.js` 退修纠正后进入 `r4` 与终审。 | 三件套、结构、映射、定位、版本与 32 KiB 准确拦截，排除 `affected` 准确，防误报有效，零静默截断。 |
+| 5. 摘要/比较表/正文冲突、历史缺字段及重大新异议回归；终审完整读材 | CI 自动测试 | `test_worker.py` & `test_final_review.py`：① 修订/复审/`resume-r4`/终审 `request.md` 覆盖摘要、比较表与正文冲突；② 三类分离：(a) 无 `manifestRequired` 标记的升级前历史目录及缺可选元数据安全降级；(b) 缺 `rev3.report_file` 或不一致严格阻断；(c) **`prepared` 含 `manifestRequired: true` 且执行器重启后清单丢失**、损坏或为符号链接确定性报错拒绝；③ 重大新异议触发阻塞，终审 `review_materials` 完整交付且 SHA-256 绑定。 | 历史可选元数据零误报，必需身份与新流程清单丢失/损坏严格阻断，冲突与重大新异议回归通过。 |
 
 ### 5.2 CI 自动测试命令与通过标准
 
@@ -206,14 +213,8 @@ flowchart LR
 
 Issue #324 已注明「维护者预核验：无」，且「涉及执行器，代码 PR 人工合并，需真实部署验收」。以下两项在**代码 PR 人工合并并完成真实部署后、关闭 Issue #324 前**执行，不提交实际报告或运行目录：
 
-1. **真机合成议题第 4 轮续做与修订共享 `4/4` 配额验收**
-   - **环境**：已部署新版本执行器（`v1.18.0`）的自托管宿主机（UID 隔离、`Delegate=yes`、配置 `EXA_API_KEY`、锁定讨论组提交不变）。
-   - **步骤**：① 合成技术调研议题触发 `resume-r4` 续做，核对修订阶段 `ResearchSession` 共享 `search=4/fetch=4`（第 5 次新 URL/搜索被拒，同 URL 缓存不扣额）、快照落盘 `sota/sources/<sha256>.md` 且阶段退出后 `host-keys/*.research` 与 `stage-checks/*.json` 已清理；② 核对 `r4` 实际派发内联本轮三件套、版本与逐项阻塞映射且未超 32 KiB；③ 核对 Codex 终审完整读取 `final.md`、`sources.md`、`objections.json` 与 `council.md`（含修订新增证据）。
-   - **预期结果**：续做 `r4` 优先核查阻塞闭环并保留重大问题审查权；无凭据泄露或残留文件；终审材料 100% 完整。
-2. **真机离线合成议题进程级隔离与 Fail-Closed 验收**
-   - **环境**：同上自托管宿主机（保留 `EXA_API_KEY` 开启、`bwrap` 可用；另备不含 `agy` 且满足 CLI 不可写/摘要清单的全可验证隔离配置，以及含 `agy` 或禁用 `bwrap` 环境各测一次）。
-   - **步骤**：① 对显式禁检索合成议题，在全可验证隔离配置下运行 `r1`/`draft`/修订/复审/终审，核对零 `ResearchSession`/零 `/_research/*` 调用、默认 `bwrap --unshare-net` 与 UDS 推理桥生效、`offline-bin`/`offline-proxy`/隔离 `HOME` 已清理、终审 `request.md` 无联网要求且无外部检索事件；② 在含 `agy`、禁用 `bwrap` 或 CLI 校验未通过环境下触发离线任务，核对立即 Fail-Closed 停止且私有离线锁未被失败路径误删。
-   - **预期结果**：可隔离配置下外部资料检索零成功请求（模型推理通信正常）；隔离不可用时 100% 停止且原因明确。
+1. **合成议题第 4 轮续做与共享 `4/4` 配额**：在启用 UID 隔离、`Delegate=yes`、`EXA_API_KEY` 与锁定讨论组的部署机上触发 `resume-r4`，核对共享 `4/4`（第 5 次新 URL/搜索被拒，同 URL 缓存不扣额）、退出清理 `host-keys/*.research` 与 `stage-checks/*.json`、`r4` 实际内联三件套/版本/映射且 ≤ 32 KiB，以及 Codex 终审完整读材。
+2. **离线合成议题受控明文代理与 Fail-Closed**：分别以「全走受控明文推理代理且不含 `agy`」和「含原生直连/`agy`/禁用 `bwrap`」配置测试离线议题：前者核对零 `ResearchSession`、宿主本地工具可用、双 UID 独立 socket/loopback 中继生效、代理拒 `web_search`、临时隔离产物已清理且终审无联网要求与事件；后者核对立即 Fail-Closed 且私有锁未误删。
 
 ## 6. 风险与回滚
 
@@ -221,7 +222,7 @@ Issue #324 已注明「维护者预核验：无」，且「涉及执行器，代
 
 | 失败模式 | 触发场景 | 缓解与降级策略 |
 |---|---|---|
-| **默认含 `agy` 或 CLI/嵌套 `bwrap` 校验未通过导致离线停止** | 默认五席含 `agy`、CLI 可写且无 root 摘要清单，或 AppArmor 下外层+嵌套 `bwrap` 探针失败 | 按 Issue 硬要求 Fail-Closed 停止并明确报告缺失隔离的具体身份与原因；运维可切换全可验证隔离席位配置并登记受信任 CLI 摘要清单，或另立 Issue 扩展 `agy` 断网能力。 |
+| **原生直连渠道 / `agy` 或探针未通过导致离线停止** | 活跃席位含 `agy` 或依赖不透明 CONNECT 的原生 OAuth Claude/Codex/OpenCode，或 CLI/嵌套 `bwrap`/loopback 探针失败 | 按 Issue 硬要求 Fail-Closed 停止并明确报告缺失请求级隔离的身份与原因；运维可切换全员走受控明文推理代理的配置，或另立 Issue 扩展对应提供方的受控明文接入与 `agy` 断网能力。 |
 | **离线指令词法误判或漏判** | 自由文本出现「离线」字样或隐晦禁检索表达 | 严格区分「普通离线场景描述」（仅技术语境词，放行）与「明确禁检索指令」（显式声明头或约束动词 + 外部检索对象），并由冲突从严单测与负例集回归锁定；后续若站点新增 `topics.offline` 字段可直接走最高优先级可信标记。 |
 | **送审三件套或结构校验误杀合法材料** | 历史目录缺 `research.md`/版本行、纯本地无外部 URL，或含示例/历史对照引用 | 严格分离必需项（`rev3.report_file`、本轮三件套齐全非空、基础结构与有效定位）与可选历史元数据；明确状态词/边界标记词并排除围栏/行内代码、示例引文及更新历史/历史对照节；新流程清单损坏仍严格阻断。 |
 | **清理后丢待核项、宿主不知 ID 或同席多项覆盖** | `run_stage("r4")` 清理旧 `r4.json` 与本轮异议，或 `resume-r4` 缺少 ID | 清理前冻结清单并固化 `B-<seat>-<n>`/`O-<shortId>`/`FR-<seq>`，同一脱敏副本注入 `resume-r4` 及 `r2`/`r3`/`r4` 并由 `build_prompt` 内联给宿主，关口 A/B 一对一核验。 |
@@ -235,23 +236,23 @@ Issue #324 已注明「维护者预核验：无」，且「涉及执行器，代
 
 ### 6.3 已确认的决策点
 
-1. **决策 A（统一外层 `bwrap --unshare-net` + UDS 推理桥 + CLI 不可写或摘要核验，不满足即 Fail-Closed）**：已确认离线进程树（含 `draft`、预检、兼容席位与独立终审）统一运行于外层 `bwrap --unshare-user --unshare-net --ro-bind / /` 命名空间，兼容路由经 UDS 连 `LoopbackProxy`、原生 CLI 经 UDS 连推理域名白名单 CONNECT 代理，真实 CLI 须不可被 `AGENT_USER` 写入或匹配 root 持有的受信任 SHA-256 摘要清单并被 `--ro-bind` 包装器覆写挂载；遇 `agy`、CLI 校验失败或嵌套 `bwrap` 探针失败一律 Fail-Closed 停止。
-2. **决策 B（一期维持不改站点 `brief()` 与队列，四源从严判定）**：已确认本期不改 `src/routes/topics.js`、`src/services/topics.js` 与数据库，在 `topic.offline` 缺失时按「可信任务标记（含私有离线锁）→ 管理员 `resumeGuidance.note` → 议题明确指令 → 本地声明」从严判定，锁仅在议题完成或取消时清理。
-3. **决策 C（代码 PR 合并与 #322 顺序）**：本改动涉及执行器，须人工合并并在真实部署环境以合成议题验收后关单；若 #322 先行合入，合并前须同步重基并核对 `discuss/worker.py` 共用路径。
+1. **决策 A（双重硬边界，严禁不透明 CONNECT）**：离线进程树运行于 `bwrap --unshare-user --unshare-net --ro-bind / /`，经按 UID 独立可遍历 UDS + loopback 中继接入受控明文推理代理并做请求级过滤；宿主保留本地工具、席位强制空工具，argv 包装器仅作纵深防御；不透明 CONNECT 原生渠道、`agy` 或探针失败一律 Fail-Closed。
+2. **决策 B（一期不改站点 `brief()` 与队列）**：维持 `src/routes/topics.js`、`src/services/topics.js` 与表结构不变；`topic.offline` 缺失时按四源从严判定，私有离线锁仅在完成或取消时清理。
+3. **决策 C（合并与 #322 顺序）**：代码 PR 须人工合并并经真机合成议题验收后关单；若 #322 先合入，合并前须重基并核对 `discuss/worker.py` 共用路径。
 
 ## 7. 实施顺序
 
 预计总改动量约 700–1,000 行（核心逻辑集中在 `discuss/worker.py`，其余为测试与文档），属于单一子系统（讨论执行器），**适合在 1 个可控的小型 Code PR（≤ 1,000 行）内按 4 个独立可测小步提交完成**：
 
 1. **步骤 1：增量复核、反外推提示与门禁对齐** — 新增 `is_r4_resume_review`，更新提示词与 `review_request`，并在 `test_worker.py` 补齐首次/续做 `r4` 差异及兼容/原生/普通异议/`strategy` 门禁回归。
-2. **步骤 2：修订共享 `4/4` 检索与离线进程级隔离** — 扩展 `ResearchSession`/`research_snapshot_excerpts`（共享 `4/4`、重试复用、缓存不扣额、去“首轮”硬编码）；新增 `resolve_offline_policy`、`verify_offline_isolation`、`verify_locked_scripts`、`prepare_offline_bin`、`OfflineInferenceBridge`、`bwrap_offline_command` 覆盖全部 10 阶段（含 `draft`）、预检与终审；私有锁终态清理；补齐三份 Python 测试。
-3. **步骤 3：冻结宿主可达清单与双关口一致性校验** — 新增 `freeze_stage_check_manifest`、`write_stage_check_snapshot`、`validate_council_materials`、`format_material_problems`，同一脱敏清单注入 `resume-r4` 及 `r2`/`r3`/`r4` 并内联 ID；接入双关口（含 `already_prepared` 恢复），同步桩与全量回归。
+2. **步骤 2：修订共享 `4/4` 检索与离线请求级隔离** — 扩展 `ResearchSession`/`research_snapshot_excerpts`（共享 `4/4`、重试复用、缓存不扣额、去“首轮”硬编码）；扩展 `LoopbackProxy._dispatch_request` 实现离线请求级过滤（严禁不透明 CONNECT）；新增 `resolve_offline_policy`、`verify_offline_isolation`、`verify_locked_scripts`（排除 `scripts/tests`）、`prepare_offline_bin`（按宿主/席位区分角色）、`OfflineInferenceBridge`（按 UID 独立 socket + loopback 中继）、`bwrap_offline_command` 覆盖全 10 阶段与终审；私有锁终态清理；补齐三份 Python 测试。
+3. **步骤 3：冻结宿主可达清单与双关口一致性校验** — 新增 `freeze_stage_check_manifest`（排除 `affected` 将清除的旧异议、`prepared` 写入 `manifestRequired` 标记）、`write_stage_check_snapshot`、`validate_council_materials`、`format_material_problems`，同一脱敏清单注入 `resume-r4` 及 `r2`/`r3`/`r4` 并内联 ID；接入双关口（含 `already_prepared` 恢复），同步桩与全量回归。
 4. **步骤 4：版本文档同步与自检** — `VERSION` 升至 `1.18.0`，站点升至 `v1.84.0` 并更新 `docs/discussion-worker.md`；跑全量 Python（含 `test_strategy_voting.py`）、`npm test`、`check:sensitive` 与 `check:pre-merge`。
 
 ## 8. 留待代码阶段验证的实现决策（Deferred to Code）
 
 - `resolve_offline_policy` 识别显式禁检索指令与排除普通离线场景描述的具体正则/词表，以及 `STATE_DIR/offline-lock/` 原子写入辅助细节（由正/负样例与冲突用例单测锁定）。
 - `prepare_offline_bin` 为 `codex` 包装器剥离/覆写 `-c web_search="live"` 等参数的解析细节、`/etc/ai-sota-discuss-cli-digests.json` 受信任摘要清单格式，以及 `opencode` 版本能力探测命令与权限配置格式（以实测为准，无法确认即 Fail-Closed）。
-- `bwrap_offline_command` 与 `OfflineInferenceBridge` 的具体只读/可写绑定路径、UDS 套接字转发循环、推理域名白名单列表（Anthropic/OpenAI/OpenCode）及宿主机出站代理复用细节（确保在 Ubuntu 24.04 AppArmor 下兼容外层及 `codex` 嵌套 `bwrap`，不泄露私有目录）。
+- `bwrap_offline_command` 与 `OfflineInferenceBridge` 的只读/可写绑定路径、按 `AGENT_USER`/`SEAT_USER` 分离的 UDS 目录权限、loopback 中继拉起方式以及受控明文推理代理的 `tools`/`anthropic-beta` 白名单细则（确保兼容 Ubuntu 24.04 AppArmor 下外层及嵌套 `bwrap`，不泄露私有目录）。
 - `validate_council_materials` 内部各子校验器的拆分、空白规范化规则、`r{n}-evidence.md` 条目结构正则、示例/历史对照排除规则，以及 `check_resume_revision` 与 hook 返回的明细提示措辞。
 - `ResearchSession` 在修订阶段共享配额耗尽时的错误文案（保持既有 `r1` `test_research_exa.py` 断言 100% 兼容）。
