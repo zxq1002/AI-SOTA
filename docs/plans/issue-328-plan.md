@@ -55,10 +55,10 @@ Relates to #328
 当前执行器单次议题执行中，宿主模型存在三条割裂路径：
 
 1. **启动与代理路径（已动态化）**：`run_topic` 调用 `bind_model_config` 绑定议题冻结快照 `self.model_config`；`run_claude` 从 v2 `host.bindingRef` 读取 `modelId` 与 `effort`（非 v2 或未填时回退全局 `CLAUDE_MODEL` 与 `None`），再经 `get_host_route()` 校验冻结路由并经 `claude_route_runtime(host_route, host_model)` 得到实际传给 CLI 的 `--model`（DeepSeek 官方特定模型追加 `[1m]`）与运行环境变量；代理令牌绑定不含 `[1m]` 的 `host_model`。
-2. **阶段核对与私有归档路径（仍静态化）**：`run_claude` 在流式事件 `system.init` 中将 `event["model"][:100]` 写入 `self.init_model`（未做空白归一化）；阶段结束后 `record_stage_usage` 调用 `host_usage_record(res, self.init_model, self.init_plugins)`，其中 `requested_model` 固定写 `CLAUDE_MODEL or None`；随后 `record_stage_usage` 直接比对 `CLAUDE_MODEL` 与 `host["init_model"]`，既不认识 v2 冻结宿主，也不认识显式 `upstreamModel` 或 `[1m]` 标记，且 `init_model` 缺失时静默跳过。
-3. **心跳与后台展示路径（静态 + 串题残留）**：
-   - `heartbeat` 独立线程发送 `modelConfig`，其中 `hostModel` 恒为 `CLAUDE_MODEL`、`hostEffort` 恒为 `""`、`actualHostModel` 直接无锁读取 `self.init_model`。
-   - `run_topic` 的 `finally` 块只重置 `self.topic`、`self.model_config` 和 `self.state`，从未清空 `self.init_model`；`interpretation` 类型议题提前返回亦未清理；`process_model_job` 校验通过后会写入 `self.model_config` 并在空闲期保留。
+2. **阶段核对与私有归档路径（仍静态化且异常绕过）**：`run_claude` 在流式事件 `system.init` 中将 `event["model"][:100]` 原样写入 `self.init_model`；`record_stage_usage` 仅在 `run_claude` 正常返回且 `assert_contained()` 通过后调用（启动进程失败等异常会直接绕过归档），且调用 `host_usage_record(res, self.init_model, self.init_plugins)` 时 `requested_model` 固定写 `CLAUDE_MODEL or None`。随后 `record_stage_usage` 直接比对 `CLAUDE_MODEL` 与原始 `host["init_model"]`，既不认识 v2 冻结宿主、显式 `upstreamModel` 或 `[1m]` 标记，也未用派生值对纯空白或缺失模型做“无法核实”判定。
+3. **心跳与后台展示路径（静态 + 串题残留 + 采样拼接）**：
+   - `heartbeat` 独立线程先读取 `self.state` / `self.message`、执行耗时的 `agent_versions()` / `discussion_version()`，再分别读取 `activity_snapshot()`、`self.init_model` 与 `self.model_config`（`hostModel` 恒为 `CLAUDE_MODEL`、`hostEffort` 恒为 `""`）。即使各个字段分别加锁，顺序读取仍可能跨切题或跨阶段拼接，且旧站点无法使用新增字段纠正。
+   - `run_claude` 退出时会清空 `self.activity`，但从未解除 `self.init_model` 的运行中会话关联：退出后进入额度等待、下一阶段预检或独立 Codex 终审（`run_review_process` 会重新发布同一议题、`final` 阶段的 `activity`）时，刚结束的 Claude 会话仍被当成本次会话展示。`run_topic` 的 `finally` 块也只重置 `self.topic`、`self.model_config` 和 `self.state`；`interpretation` 议题提前返回同样未清理；`process_model_job` 校验通过后会写入 `self.model_config` 并在空闲期保留。
    - 站点 `POST /internal/worker/heartbeat` 仅提取 5 个固定字段（`protocol`、`hostModel`、`hostEffort`、`actualHostModel`、`active`）写入 `meta.worker_status`（有 8,000 字节总长度预算）。后台 `src/views/discussion-models.js` 仅在 v1 表格渲染 `state.host`（标注“最近会话实际模型”），v2 面板与 `src/views/admin-topics.js` 的 `workerPanel` 未清晰区分部署默认与运行中宿主状态。
 
 ### 3.2 关键约束
@@ -78,8 +78,8 @@ Relates to #328
 
 | 类别 | 仓库相对路径 | 关键函数 / 路由 / 组件 | 对应测试文件（已有 / 拟新增） |
 | --- | --- | --- | --- |
-| 已有（修改） | `discuss/worker.py` | `claude_route_runtime`、`host_usage_record`、`Worker.__init__`、`Worker.get_host_route`、`Worker.heartbeat`、`Worker.run_claude`、`Worker.record_stage_usage`、`Worker.run_stage`、`Worker.run_topic`、`Worker.run_interpretation_topic`、`Worker.main` | 已有：`discuss/test_worker.py`、`discuss/test_usage.py`、`discuss/test_compat_routes.py`、`test/worker.test.js`（拟在其中补充回归用例） |
-| 拟新增（模块内） | `discuss/worker.py` | 阶段宿主解析与核对辅助（如 `resolve_host_spec`、`verify_host_model`、`Worker.host_runtime_snapshot` / 状态更新方法） | 已有测试文件扩展：`discuss/test_usage.py`、`discuss/test_worker.py`、`discuss/test_compat_routes.py` |
+| 已有（修改） | `discuss/worker.py` | `claude_route_runtime`、`host_usage_record`、`Worker.__init__`、`Worker.get_host_route`、`Worker.heartbeat`、`Worker.run_claude`、`Worker.run_review_process`、`Worker.record_stage_usage`、`Worker.run_stage`、`Worker.run_topic`、`Worker.run_interpretation_topic`、`Worker.process_model_job`、`Worker.main` | 已有：`discuss/test_worker.py`、`discuss/test_usage.py`、`discuss/test_compat_routes.py`、`test/worker.test.js`（拟在其中补充回归用例） |
+| 拟新增（模块内） | `discuss/worker.py` | 阶段宿主解析与核对辅助（`resolve_host_spec`、`normalize_init_model`、`verify_host_model`、`Worker.heartbeat_snapshot` 及受 `self.lock` 保护的原子状态更新辅助） | 已有测试文件扩展：`discuss/test_usage.py`、`discuss/test_worker.py`、`discuss/test_compat_routes.py` |
 | 已有（修改） | `src/routes/topics.js` | `registerWorker` 内 `POST /internal/worker/heartbeat` | 已有：`test/worker.test.js`、`test/topics.test.js`（拟在 `test/worker.test.js` 补充心跳与混部用例） |
 | 已有（修改） | `src/services/discussion-models.js` | `createDiscussionModels().info()` | 已有：`test/discussion-models.test.js`（拟补充运行态/空闲态与混部读取用例） |
 | 已有（修改） | `src/views/admin-topics.js` | `workerPanel` | 已有：`test/worker.test.js`、`test/discussion-models.test.js`（拟补充视图渲染断言） |
@@ -114,18 +114,21 @@ Relates to #328
 
 ### 4.3 阶段核对、告警口径与私有归档（`record_stage_usage` 与 `host_usage_record`）
 
-#### 流式 `init` 采集归一化
+#### 原始 `init` 采集保留与派生核对值
 
-- 在 `run_claude` 的 `consume` 中，对 `type == "system"` 且 `subtype == "init"` 事件的 `model` 字段做 `.strip()[:100]` 归一化；空字符串或纯空白按 `None`（未报告）处理，避免空串绕过缺失判定。
+- **原始采集保持不变**：在 `run_claude` 的 `consume` 中保留现有采集字段与长度边界，对 `type == "system"` 且 `subtype == "init"` 事件，若 `isinstance(event.get("model"), str)`，原样采集 `event["model"][:100]` 写入本次尝试的 `init_model`（不做 `strip()`，也不将空串 `""` 或纯空白 `"   "` 转换为 `None`；字段缺失或非字符串时仍为 `None`）。
+- **派生核对值（`normalize_init_model`）**：仅用于空白判定、模型一致性核对与运行中心跳 `actualHostModel` 上报——当原始值为字符串且 `.strip()` 后非空时取 `raw.strip()`，否则派生为 `None`（视作未报告）。原始 `init_model` 永不被派生值覆盖。
 
 #### 四态核对语义（`verify_host_model`）
 
+以下四态均基于派生核对值 `reported = normalize_init_model(init_model)` 判定；缺失、`""` 或纯空白（如 `"   "`）统一视为 `reported is None`（未报告），带首尾空格的模型（如 `" deepseek-v4.1-flash "` 或 `" claude-opus-5-5 "`）按去首尾空格后的值精确比对，**不做前缀/子串模糊匹配**：
+
 | 状态 | 触发条件 | 阶段内部动态提示（`internal=True`） | 是否告警 |
 | --- | --- | --- | --- |
-| `matched` | `expected_models` 非空且 `init_model` 精确命中核对集合 | 展示本次预期请求模型（标明来源：议题冻结 / 部署默认）、会话报告模型与用量明细 | 否 |
-| `mismatch` | `expected_models` 非空、`init_model` 非空且未命中核对集合（含 `init_model == CLAUDE_MODEL` 的反向偏离） | 追加明确告警：同时列出预期集合与会话报告值 | 是 |
-| `unverified` | `expected_models` 非空但 `init_model` 为 `None`（未报告） | 追加明确提示：会话未报告 `init` 模型，无法核实是否与预期一致；**严禁**从 `model_usage` 推断宿主 | 是（无法核实提示） |
-| `unpinned` | `expected_models` 为空（未固定模型，沿用 CLI 默认） | 标明“未固定，沿用 CLI 默认”，如实展示会话报告（或“未报告”）与用量明细 | 否 |
+| `matched` | `expected_models` 非空且 `reported` 精确命中核对集合 | 展示本次预期请求模型（标明来源：议题冻结 / 部署默认）、会话报告模型与用量明细 | 否 |
+| `mismatch` | `expected_models` 非空、`reported` 非空且未命中核对集合（含 `reported == CLAUDE_MODEL` 的反向偏离） | 追加明确告警：同时列出预期集合与会话报告值 | 是 |
+| `unverified` | `expected_models` 非空但 `reported` 为 `None`（缺失、空串或纯空白） | 追加明确提示：会话未报告 `init` 模型，无法核实是否与预期一致；**严禁**从 `model_usage` 推断宿主 | 是（无法核实提示） |
+| `unpinned` | `expected_models` 为空（未固定模型，沿用 CLI 默认） | 标明“未固定，沿用 CLI 默认”，如实展示会话报告（`reported is None` 时标“未报告”）与用量明细 | 否 |
 
 - **消息兼容性**：阶段摘要继续保持 `f"{STAGE_NAME[stage]}用量：..."` 前缀及后续用时、API 等价成本、Claude 5 小时/7 天窗口、DeepSeek/OpenCode 余额与席位用量格式，避免破坏既有日志阅读习惯与测试断言。
 - **多模型用量明细隔离**：`model_usage` 仅作为“用量明细”独立展示与归档（如宿主调用子代理产生 Haiku 用量时，不拿 `model_usage` 的键替代 `init_model` 参与宿主一致性判定）。
@@ -149,25 +152,34 @@ Relates to #328
 }
 ```
 
-- **原值保留**：`init_model` 与 `model_usage` 保持原始采集结果不变，不做覆写或清洗。
+- **原值保留**：`init_model` 严格保留原始采集结果（含首尾空格、空串 `""`、纯空白 `"   "` 或 `null`，以及既有 100 字符截断边界），`model_usage` 同样保留原值，不做覆写或清洗；`model_verification` 由派生核对值产出。
 - **历史可读**：全部新增字段均为纯增量可选键；既有字段名与类型完全不变，历史 `host.json` 无需回写或迁移即可直接读取。
 
 ### 4.4 运行中心跳、生命周期与新旧混部契约
 
-#### 执行器侧状态机与线程安全（`discuss/worker.py`）
+#### 执行器侧三层作用域与原子心跳快照（`discuss/worker.py`）
 
-在 `Worker` 中维护受 `self.lock` 保护的原子宿主运行时快照 `self.host_runtime`（由 `heartbeat` 线程通过 `host_runtime_snapshot()` 一次性复制读取，与 `activity_snapshot()` 保持一致的锁保护模式）：
+执行器将宿主状态显式拆分为三层独立作用域，杜绝把已结束的 Claude 会话错误关联到后续等待、重试、预检、Codex 终审或新议题：
+
+1. **议题级宿主配置作用域（`hostScope="topic"`）**：绑定于讨论议题 `bind_model_config` 完成后至 `run_topic` 退出，承载本议题冻结/回退的 `hostModel`、`hostEffort`、`hostModelSource`、`defaultHostModel`、`active`。
+2. **单次 Claude 尝试运行会话作用域（`actualHostModel` / `actualHostTopic` / `actualHostStage`）**：仅在单次 `run_claude` 尝试存活期间有效；收到本次 `system.init` 且派生值 `normalize_init_model(raw)` 非空时在 `self.lock` 内原子写入；**在 `run_claude` 的 `finally` 块中，与清空 `self.proc`、`self.activity` 处于同一 `self.lock` 临界区内立即清空**（解除运行中会话关联），确保退出后进入额度等待、阶段重试、下一阶段预检或独立 Codex 终审期间不再把刚结束的 Claude 会话展示为当前会话。
+3. **独立的单次尝试阶段归档数据**：本次尝试的 `host_spec`、原始 `init_model`、`init_plugins`、`host_session` 与 `agent_pids` 独立于运行中心跳会话状态保存，专供本次尝试结束后调用 `record_stage_usage` 归档使用，并在下一次 `run_claude` 入口与 `run_topic` 退出时清空。
 
 | 生命周期节点 | `hostScope` | `hostModel` / `hostEffort` | `actualHostModel` / `actualHostTopic` / `actualHostStage` |
 | --- | --- | --- | --- |
 | 启动初始化 / 空闲 / `process_model_job` 后 | `"idle"` | `CLAUDE_MODEL` / `""`（同时通过 `defaultHostModel` 明确标识部署默认值） | `""` / `""` / `""` |
-| 进入 `run_topic`（绑配置前）或进入 `interpretation` | `"idle"` | 重置为部署默认 / `""` | **立即清空**（清除上个议题残留的 `self.init_model`） |
+| 进入 `run_topic`（绑配置前）或进入 `interpretation` | `"idle"` | 重置为部署默认 / `""` | **立即清空**运行会话与前次归档上下文 |
 | `bind_model_config` 完成后（讨论议题） | `"topic"` | 本议题解析后的 `requested_model` / `effort`（及 `hostModelSource`） | `""` / 议题 `publicId` / `""` |
-| `run_claude` 启动阶段尝试前 | `"topic"` | 本阶段 `host_spec` 的 `requested_model` / `effort` | 清空 `actualHostModel`（等待本阶段 `init` 事件），写入当前 `stage` |
-| 收到本阶段 `system.init` 非空 `model` | `"topic"` | 保持当前阶段 `host_spec` | 仅当运行时仍属于当前 `topic` 与 `stage` 时原子写入 `actualHostModel` |
-| `run_topic` / `run_interpretation_topic` `finally` | `"idle"` | 还原为部署默认 / `""` | **立即清空** `self.init_model` 与快照中的会话字段 |
+| `run_claude` 通过前置校验并进入启动尝试 | `"topic"` | 本阶段 `host_spec` 的 `requested_model` / `effort` | 清空 `actualHostModel`（等待本阶段 `init` 事件），写入当前 `stage` |
+| 收到本阶段 `system.init` 且派生值非空 | `"topic"` | 保持当前阶段 `host_spec` | 仅当运行时仍处于本次活跃 Claude 尝试（匹配 `topic` 与 `stage`）时原子写入派生值 |
+| `run_claude` 退出 `finally`（正常、超时、取消或异常） | `"topic"` | 保持本议题配置（独立归档数据暂留至本次 `record_stage_usage` 完成） | 与清空 `self.proc` / `self.activity` 同锁**立即清空**运行中会话关联 |
+| Claude 退出后的额度等待 / 重试 / 预检 / Codex 终审（`run_review_process`） | `"topic"` | 保持本议题配置（供运维识别议题冻结宿主） | 恒为 `""` / `""` / `""`（终审即使重发同议题同 `final` 阶段 `activity` 也不带回已结束的 Claude 会话） |
+| `run_topic` / `run_interpretation_topic` `finally` | `"idle"` | 还原为部署默认 / `""` | **立即清空**运行会话与独立归档上下文 |
 
-- **向旧站点兼容（新执行器 → 旧站点）**：心跳保留原有的 5 个顶层 `modelConfig` 字段（`protocol`、`hostModel`、`hostEffort`、`actualHostModel`、`active`）。旧站点忽略未知增量字段，但在讨论运行期间仍能直接获得正确的 `hostModel`（本次议题生效值）、`hostEffort`（本次思考强度）以及按阶段/议题及时清空的 `actualHostModel`，立刻消除运行中失真与跨题串连。
+- **单一原子心跳快照（`Worker.heartbeat_snapshot()`）与一致性保证**：
+  - `Worker.heartbeat()` 先在锁外完成耗时查询（`agent_versions()`、`discussion_version()`），再通过 `heartbeat_snapshot()` 在**单次 `self.lock` 临界区内**一次性采样 `state`、`message`、`activity`（拷贝 `_tools` 后在锁外计算 `elapsed_sec`）与 `modelConfig` 全部字段（含旧版 5 字段与新增作用域字段）；锁内强制执行不变式——当处于空闲或非活跃 Claude 尝试期间，`actualHostModel` 恒为 `""`。
+  - 所有关联状态转换（启动、切题、绑配置、`run_claude` 进入/收 `init`/退出、`run_review_process` 进入/退出、额度等待、解读任务、`process_model_job`、`run_topic` `finally`）均在 `self.lock` 内原子更新。
+- **向旧站点兼容（新执行器 → 旧站点）**：心跳保留原有的 5 个顶层 `modelConfig` 字段（`protocol`、`hostModel`、`hostEffort`、`actualHostModel`、`active`）。由于单次心跳内的 `state`、`activity` 与 `modelConfig` 均取自同一原子快照，即使旧站点忽略新增字段，也不会发生跨切题/跨阶段字段拼接，且在讨论运行期间获得准确的 `hostModel`/`hostEffort`，在 Claude 退出进入终审/等待/空闲时立刻见到清空后的 `actualHostModel`。
 
 #### 站点心跳接收与混部防护（`src/routes/topics.js`）
 
@@ -182,7 +194,7 @@ Relates to #328
 入库前执行防串题校验（同时兼容新/旧执行器）：
 
 1. **新版执行器（`hostScope` 非空）**：
-   - 当 `hostScope !== 'topic'` 或 `status.state === 'idle'` 时，强制清空 `actualHostModel`、`actualHostTopic`、`actualHostStage` 与 `hostEffort`。
+   - 当 `hostScope !== 'topic'`、`status.state === 'idle'` 或 `!status.activity?.topic` 时，强制清空 `actualHostModel`、`actualHostTopic`、`actualHostStage`（`hostScope !== 'topic'` 或空闲时同时清空 `hostEffort`）。
    - 当 `hostScope === 'topic'` 且 `status.activity?.topic` 与 `actualHostTopic` 均非空但不一致时，强制清空 `actualHostModel`，杜绝跨议题配对。
 2. **旧版执行器（`hostScope` 为空，新站点 ← 旧执行器混部）**：
    - 旧版执行器不会在空闲或切题时重置 `init_model`，且 `hostModel` 恒为全局默认值。
@@ -205,7 +217,12 @@ Relates to #328
 
 - **冻结路由缺失 / 版本漂移 / 未声明模型映射**：`get_host_route()` 在启动 `claude` 前继续抛出 `RuntimeError` 中断议题，不回退默认 Anthropic 端点，也不下发代理令牌。
 - **代理越权模型请求**：`LoopbackProxy` 仍按 `host_spec.requested_model` 校验实际请求模型，越权返回 403 拒绝，不因监控核对集合包含 `upstreamModel` 而放宽代理入站校验。
-- **阶段早期失败、超时或异常退出（无 `init` 或无 `result`）**：`record_stage_usage` 仍使用该阶段已解析的 `host_spec` 写出 `host.json`；若无 `init_model` 则如实记录 `init_model: null`、`model_verification: "unverified"` 并输出“无法核实”提示，绝不崩溃或阻塞阶段清理。
+- **阶段启动与执行异常的归档边界及单一记录路径**：
+  - **前置校验拒绝（未进入启动尝试）**：`run_claude` 入口先清空并初始化本次尝试的独立上下文（`host_spec=None`、`launch_entered=False`、`init_model=None`、`init_plugins=None`、`host_session=None`、`agent_pids=set()`），随后执行 `resolve_stage_host()`（含 `get_host_route()` 冻结路由与模型映射校验）及 `seat_isolation_available()` 校验。此阶段任何拒绝（无效绑定、路由缺失/版本漂移、缺少兼容席位隔离）均保持原有 `RuntimeError` 拒绝行为，**不进入启动尝试、不写入归档**。
+  - **已进入启动尝试后的单一归档路径**：通过前置校验后固化本次 `host_spec` 并置 `launch_entered=True`，再执行凭据/日志准备、`AgentScope.create()`、发布 `activity` 与拉起 `subprocess.Popen`。`run_stage` 中正常返回（含超时与非零退出）与可安全归档的启动/执行异常（如 `subprocess.Popen` 抛 `FileNotFoundError`/`OSError`/`SubprocessError`、日志/凭据准备失败等）**共用同一套带幂等防重标记（`usage_recorded`）的 `record_stage_usage` 记录路径**：
+    - **取消路径（`Cancelled` 或 `self.cancel.is_set()`）**：不归档，完成 `run_claude` `finally` 回收并原样抛出 `Cancelled`。
+    - **隔离失效路径（`IsolationBroken`，含 `scope.close()` 抛出或异常路径复核 `assert_contained()` 抛出）**：严禁归档、严禁调用 `claude_usage()`/`collect_usage()` 或读取工作区，直接向上传播 `IsolationBroken`，保持既有失效标记与隔离中断行为。
+    - **可安全归档的启动/执行失败**：先由 `run_claude` `finally` 完成子进程/cgroup/令牌/临时文件清理与运行中会话解除，再确认未取消且 `assert_contained()` 通过后，使用**本次尝试已解析的 `host_spec` 与本次尝试采集值**（启动失败未收到 `init` 时 `init_model` 必为 `None`，绝不复用前序阶段或前次尝试会话；传入最小错误结果 `is_error=True`、`exit_code=None`）执行一次 `record_stage_usage`，写出 `host.json`（含准确 `requested_model`、`init_model: null`、`model_verification: "unverified"`）并发出“无法核实”内部提示；归档自身失败仅记日志，**绝不掩盖并原样重新抛出原始异常**，随后由 `run_stage` `finally` 清理 `busy` 标记并交由 `run_topic` 按原异常上报失败。
 - **阶段记录写盘失败**：延续现有容错策略（记录日志，不影响主流程或阻塞 `finally` 释放状态），且 `run_topic` 的 `finally` 无条件清空宿主运行时状态。
 
 ---
@@ -217,8 +234,8 @@ Relates to #328
 | Issue 验收条件 | 核验类型 | 覆盖测试文件与核心场景 | 预期结果 |
 | --- | --- | --- | --- |
 | 1. 覆盖误报与反向漏报；默认值与冻结值不同且符合冻结值时不告警；偏离时（含等于部署默认值）明确展示预期与报告值；覆盖多阶段与续做 | **CI 自动测试项** | `discuss/test_usage.py`、`discuss/test_worker.py`、`test/worker.test.js`：设置合成 `CLAUDE_HOST_MODEL=claude-opus-5-5`、v2 冻结宿主 `deepseek-v4.1-flash`；(a) 模拟多阶段与重排续做且 `init=deepseek-v4.1-flash`；(b) 模拟会话偏离 `init=claude-opus-5-5` 与 `init=claude-sonnet-5-5` | (a) 全阶段与续做 0 次不一致告警，摘要标明议题冻结来源；(b) 两种偏离均 100% 触发告警，明确展示预期值与报告值 |
-| 2. 验证旧协议、未指定模型、会话未报告模型、已知 CLI 运行标记及显式路由映射；禁止前缀/子串模糊匹配；缺少报告标记无法核实且不从多模型用量推断；既有无效绑定或越权请求拒绝不变 | **CI 自动测试项** | `discuss/test_usage.py`、`discuss/test_compat_routes.py`、`discuss/test_worker.py`：(a) v1 协议固定/未固定 `CLAUDE_MODEL`；(b) `init` 缺失或空白但 `model_usage` 含多模型；(c) `route-deepseek-compat` 显式映射 `claude-opus-5-5 -> deepseek-v4-pro` 及 `[1m]` 标记；(d) 前缀/子串/邻近名（如 `deepseek-v4.1`、`deepseek-v4.1-flash-lite`、`claude-opus-5-5-20260101`）与通配路由；(e) 无效路由/版本漂移/代理模型越权回归 | (a) 按旧协议规则核对或标未固定；(b) 标记 `unverified` 并提示“无法核实”，不取 `model_usage` 顶替；(c) 精确命中 `requested_model`、`cli_model([1m])` 或显式 `upstreamModel` 不误报；(d) 全部模糊相近名均判定 `mismatch` 告警；(e) 既有 `RuntimeError` / HTTP 403 拒绝行为不变 |
-| 3. 新归档 `requested_model` 体现本次有效请求，保留 `init_model` 与 `model_usage` 原值；运行中心跳与后台展示符合本次配置；切换议题、空闲及新旧混部不串题；历史记录仍可读 | **CI 自动测试项** | `discuss/test_usage.py`、`discuss/test_worker.py`、`test/worker.test.js`、`test/discussion-models.test.js`：(a) 校验 `host.json` 字段与原值保留及旧格式反序列化；(b) 校验运行中 `heartbeat` 携带冻结 `hostModel`、`hostEffort`、`actualHostModel`；(c) 连续运行议题 A → 空闲 → 解读任务 → 议题 B 核对心跳与后台 HTML；(d) 新执行器→旧字段契约、旧执行器→新站点心跳混部 | (a) `requested_model` 为本次有效请求，`init_model`/`model_usage` 原样保留，无新字段的历史 JSON 正常读取；(b) 运行中心跳与 `/admin/topics`、`/admin/settings` 展示一致；(c) 切题/空闲/混部均不把议题 A 的会话配对给空闲态或议题 B |
+| 2. 验证旧协议、未指定模型、会话未报告模型、已知 CLI 运行标记及显式路由映射；禁止前缀/子串模糊匹配；缺少报告标记无法核实且不从多模型用量推断；既有无效绑定或越权请求拒绝不变 | **CI 自动测试项** | `discuss/test_usage.py`、`discuss/test_compat_routes.py`、`discuss/test_worker.py`：(a) v1 协议固定/未固定 `CLAUDE_MODEL`；(b) `init` 缺失、空串 `""`、纯空白 `"   "` 或带首尾空格（`" deepseek-v4.1-flash "`、`" claude-opus-5-5 "`），且 `model_usage` 含多模型；(c) `route-deepseek-compat` 显式映射 `claude-opus-5-5 -> deepseek-v4-pro` 及 `[1m]` 标记；(d) 前缀/子串/邻近名（如 `deepseek-v4.1`、`deepseek-v4.1-flash-lite`、`claude-opus-5-5-20260101`）与通配路由；(e) 无效路由/版本漂移/代理模型越权回归 | (a) 按旧协议规则核对或标未固定；(b) `host.json` 保留原始 `init_model`（含首尾空格/空串/纯空白及 100 字符边界），派生判定下缺失/空串/纯空白标记 `unverified` 并提示“无法核实”（心跳 `actualHostModel` 为 `""`），带首尾空格按去空白精确值判 `matched`/`mismatch`，均不取 `model_usage` 顶替；(c) 精确命中 `requested_model`、`cli_model([1m])` 或显式 `upstreamModel` 不误报；(d) 全部模糊相近名均判定 `mismatch` 告警；(e) 既有 `RuntimeError` / HTTP 403 拒绝行为不变 |
+| 3. 新归档 `requested_model` 体现本次有效请求，保留 `init_model` 与 `model_usage` 原值；运行中心跳与后台展示符合本次配置；切换议题、空闲及新旧混部不串题；历史记录仍可读 | **CI 自动测试项** | `discuss/test_usage.py`、`discuss/test_worker.py`、`test/worker.test.js`、`test/discussion-models.test.js`：(a) 校验 `host.json` 字段与原值保留（含带首尾空格/纯空白/缺失）及旧格式反序列化；(b) 校验运行中 `heartbeat` 携带冻结 `hostModel`、`hostEffort`、`actualHostModel`；(c) 连续运行议题 A → 额度等待/重试 → Claude 定稿转 Codex 终审（同议题同 `final` 阶段 `activity`）→ 空闲 → 解读任务 → 议题 B，并并发采样切题期 `heartbeat_snapshot`；(d) 模拟 `subprocess.Popen` 抛 `FileNotFoundError`/`OSError` 等启动异常，以及 `Cancelled`、`IsolationBroken` 和前置无效绑定/路由拒绝；(e) 新执行器→旧字段契约、旧执行器→新站点心跳混部 | (a) `requested_model` 为本次有效请求，`init_model`/`model_usage` 原样保留，无新字段的历史 JSON 正常读取；(b) 运行中心跳与 `/admin/topics`、`/admin/settings` 展示一致；(c) 额度等待/重试与 Codex 终审期间 `actualHostModel` 恒为 `""` 且 `final` 归档保留原值，切题并发采样中 `state`/`activity`/`modelConfig` 始终一致无拼接；(d) 已进入启动尝试的异常仅归档一次、不复用旧会话、原异常保留且 `host.json` 含 `init_model: null`/`unverified`，而取消、隔离失效与前置拒绝不写入错误归档并维持原有拒绝与清理行为；(e) 混部不把议题 A 会话配对给空闲态或议题 B |
 | 4. 新增回归测试，使用合成议题与模拟会话验证冻结与默认不同及真实偏离场景，核对运行中心跳、阶段信息和私有归档口径一致，无重复误报，不改生产路由 | **CI 自动测试项** | `test/worker.test.js` 端到端合成测试（真实站点 + 假 `claude` + 合成 v2 冻结配置与 `CLAUDE_HOST_MODEL` 差异）：串联检查 `worker_status` 心跳、`topic_events` 阶段内部动态与磁盘 `sota/usage/*/host.json` | 三处（运行中心跳、阶段动态、`host.json`）口径完全一致，符合冻结值时全流程无误报，偏离时精准告警，不触碰生产路由与真实凭据 |
 
 ### 5.2 CI 自动测试项
@@ -264,10 +281,10 @@ Relates to #328
 
 本需求改动集中且规模小（预计代码与测试净增约 300–500 行），适合在 **1 个独立小 Code PR** 内按以下顺序小步提交、逐步验证：
 
-1. **执行器统一解析与归档核对（`discuss/worker.py`）**：
-   - 抽取 `resolve_host_spec` / `verify_host_model`（复用 `get_host_route` 与 `claude_route_runtime`），贯通 `run_claude`、`host_usage_record`、`record_stage_usage` 及启动日志；补充 `discuss/test_usage.py` 与 `discuss/test_compat_routes.py` 单测。
-2. **执行器心跳运行时快照与生命周期隔离（`discuss/worker.py`）**：
-   - 增加 `self.lock` 保护的 `host_runtime` 状态切换与清理（覆盖启动、绑配置、各阶段 `run_claude`、收 `init`、切题、解读任务、空闲 `finally`）；补充 `discuss/test_worker.py` 单元测试。
+1. **执行器统一解析、原始采集保留与异常归档路径（`discuss/worker.py`）**：
+   - 抽取 `resolve_host_spec` / `normalize_init_model` / `verify_host_model`（复用 `get_host_route` 与 `claude_route_runtime`），贯通 `run_claude`、`host_usage_record`、`record_stage_usage`、共用幂等归档路径（区分前置拒绝、取消、`IsolationBroken` 与可安全归档的启动异常）及启动日志；补充 `discuss/test_usage.py` 与 `discuss/test_compat_routes.py` 单测（含首尾空格/纯空白/缺失及启动异常）。
+2. **执行器三层作用域与原子心跳快照（`discuss/worker.py`）**：
+   - 实现 `self.lock` 保护的 `heartbeat_snapshot()` 与原子状态切换清理（`run_claude` 退出 `finally` 立即解除运行中会话关联、保留独立归档数据，覆盖启动、绑配置、各阶段 `run_claude`、收 `init`、额度等待/重试、Codex 终审 `run_review_process`、解读任务、空闲 `finally`）；补充 `discuss/test_worker.py` 并发切题采样与阶段流转单元测试。
 3. **站点心跳接收、混部防护与最小后台展示（`src/routes/topics.js`、`src/services/discussion-models.js`、`src/views/admin-topics.js`、`src/views/discussion-models.js`）**：
    - 白名单接收增量字段与混部防串题逻辑，微调 `workerPanel` 与 `discussionModelsBlock` 展示；补充 `test/discussion-models.test.js` 与 `test/worker.test.js` 端到端合成回归测试。
 4. **版本、文档与自检同步**：
