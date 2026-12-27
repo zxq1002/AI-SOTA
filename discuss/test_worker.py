@@ -4446,7 +4446,8 @@ class HostRuntimeContract(unittest.TestCase):
             reports = []
 
             def progress_failure(kind, message=None, stage=None, progress=None, **kw):
-                if kind == "info" and message is None and progress is not None:
+                # 必须先收到本次 init 与 result 再注入异常，避免子进程尚未启动时提前触发报告。
+                if kind == "info" and message is None and progress is not None and w.init_model is not None and w.attempt_result:
                     raise OSError("progress stream failed")
                 reports.append((kind, message, stage, progress, kw))
 
