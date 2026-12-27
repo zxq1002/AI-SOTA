@@ -21,7 +21,7 @@ const HOST_SOURCE_LABELS = { topic_frozen: '议题冻结', deployment_default: '
 function hostRuntimeParts(state) {
   const host = state.host;
   const legacy = !host?.hostScope;
-  const defaultModel = host?.defaultHostModel || host?.hostModel || '';
+  const defaultModel = legacy ? (host?.hostModel || '') : (host?.defaultHostModel || '');
   const topicActive = Boolean(host && host.hostScope === 'topic' && state.workerState !== 'idle');
   const topic = state.workerTopic || '';
   const actual = host?.actualHostModel

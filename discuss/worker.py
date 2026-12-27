@@ -7897,6 +7897,7 @@ class Worker:
 
     def _reset_host_runtime_locked(self):
         default = CLAUDE_MODEL or ""
+        self.proc, self.activity = None, None
         self.host_scope = "idle"
         self.host_model = default
         self.host_effort = ""
@@ -11218,61 +11219,88 @@ class Worker:
                     terminate_process(p, TERMINATE_GRACE_SEC)
                     out.write("[worker] 已终止\n".encode())
         finally:
+            primary_error = sys.exc_info()[1]
+            cleanup_error = None
+
+            def cleanup_step(step):
+                nonlocal cleanup_error
+                try:
+                    step()
+                except BaseException as exc:  # noqa: BLE001 — 清理异常不得阻断运行状态解除
+                    if cleanup_error is None or isinstance(exc, IsolationBroken):
+                        cleanup_error = exc
+
             try:
                 # 包括进度上报发现取消、解析异常与服务退出，均不得把运行中的会话留在身后。
-                try:
-                    if p and p.returncode is None:
-                        terminate_process(p, TERMINATE_GRACE_SEC)
-                finally:
-                    if scope:
-                        scope.close()
-            finally:
+                cleanup_step(lambda: terminate_process(p, TERMINATE_GRACE_SEC)
+                             if p and p.returncode is None else None)
+                if scope:
+                    cleanup_step(scope.close)
                 if research:
-                    research.closed.set()
-                    with self.proxy.lock:
-                        self.proxy.research_sessions.pop(research_key, None)
-                    with research.lock:
-                        pass  # 等待已受理的抓取结束，避免本会话退出后才写入快照
-                    if research_key_file:
-                        try:
-                            research_key_file.unlink(missing_ok=True)
-                        except OSError:
-                            log("资料核验凭据文件清理失败，访问已撤销")
+                    def cleanup_research():
+                        research.closed.set()
+                        with self.proxy.lock:
+                            self.proxy.research_sessions.pop(research_key, None)
+                        with research.lock:
+                            pass  # 等待已受理的抓取结束，避免本会话退出后才写入快照
+                        if research_key_file:
+                            try:
+                                research_key_file.unlink(missing_ok=True)
+                            except OSError:
+                                log("资料核验凭据文件清理失败，访问已撤销")
+                    cleanup_step(cleanup_research)
                 if control:
-                    control.closed = True
-                    with self.proxy.lock:
-                        self.proxy.controls.pop(control_key, None)
-                    # 等待正在取消的席位 cgroup 完成回收，再允许领取下一阶段。
-                    with control.lock:
-                        pass
+                    def cleanup_control():
+                        control.closed = True
+                        with self.proxy.lock:
+                            self.proxy.controls.pop(control_key, None)
+                        # 等待正在取消的席位 cgroup 完成回收，再允许领取下一阶段。
+                        with control.lock:
+                            pass
+                    cleanup_step(cleanup_control)
                 if host_token:
-                    self.proxy.revoke_token(host_token)
+                    cleanup_step(lambda: self.proxy.revoke_token(host_token))
                 if host_key_file:
-                    host_key_file.unlink(missing_ok=True)
+                    cleanup_step(lambda: host_key_file.unlink(missing_ok=True))
                 if control_key_file:
-                    control_key_file.unlink(missing_ok=True)
+                    cleanup_step(lambda: control_key_file.unlink(missing_ok=True))
                 if self.active_balance_file:
-                    try:
-                        Path(self.active_balance_file).unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                    self.active_balance_file = None
+                    def cleanup_balance():
+                        try:
+                            Path(self.active_balance_file).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        self.active_balance_file = None
+                    cleanup_step(cleanup_balance)
                 if self.active_opencode_balance_file:
-                    try:
-                        Path(self.active_opencode_balance_file).unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                    self.active_opencode_balance_file = None
+                    def cleanup_opencode_balance():
+                        try:
+                            Path(self.active_opencode_balance_file).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        self.active_opencode_balance_file = None
+                    cleanup_step(cleanup_opencode_balance)
                 if p:
                     for pipe in (p.stdout, p.stderr):
                         if pipe:
-                            pipe.close()
+                            cleanup_step(pipe.close)
+            finally:
+                # 会话状态解除必须无条件执行：凭据删除或管道关闭失败也不得让心跳继续展示已结束会话。
                 with self._state_lock():
                     self.proc, self.activity = None, None
                     self.active_claude_attempt = None
                     self.actual_host_model = ""
                     self.actual_host_topic = ""
                     self.actual_host_stage = ""
+            if cleanup_error is not None:
+                if isinstance(cleanup_error, IsolationBroken):
+                    raise cleanup_error
+                if isinstance(primary_error, IsolationBroken):
+                    pass  # 原隔离异常优先原样传播
+                elif isinstance(cleanup_error, Cancelled) or primary_error is None:
+                    raise cleanup_error
+                else:
+                    log(f"阶段清理失败：{cleanup_error}")
         if self.cancel.is_set():
             raise Cancelled()
         if timed_out:
@@ -12054,24 +12082,42 @@ class Worker:
                     terminate_process(p, TERMINATE_GRACE_SEC)
                 ev.flush()
         finally:
-            try:
+            primary_error = sys.exc_info()[1]
+            cleanup_error = None
+
+            def cleanup_step(step):
+                nonlocal cleanup_error
                 try:
-                    if p and p.returncode is None:
-                        terminate_process(p, TERMINATE_GRACE_SEC)
-                finally:
-                    if scope:
-                        scope.close()
-            finally:
+                    step()
+                except BaseException as exc:  # noqa: BLE001 — 清理异常不得阻断运行状态解除
+                    if cleanup_error is None or isinstance(exc, IsolationBroken):
+                        cleanup_error = exc
+
+            try:
+                cleanup_step(lambda: terminate_process(p, TERMINATE_GRACE_SEC)
+                             if p and p.returncode is None else None)
+                if scope:
+                    cleanup_step(scope.close)
                 if p:
                     for pipe in (p.stdout, p.stderr):
                         if pipe:
-                            pipe.close()
+                            cleanup_step(pipe.close)
+            finally:
                 with self._state_lock():
                     self.proc, self.activity = None, None
                     self.active_claude_attempt = None
                     self.actual_host_model = ""
                     self.actual_host_topic = ""
                     self.actual_host_stage = ""
+            if cleanup_error is not None:
+                if isinstance(cleanup_error, IsolationBroken):
+                    raise cleanup_error
+                if isinstance(primary_error, IsolationBroken):
+                    pass
+                elif isinstance(cleanup_error, Cancelled) or primary_error is None:
+                    raise cleanup_error
+                else:
+                    log(f"终审清理失败：{cleanup_error}")
         if self.cancel.is_set():
             raise Cancelled()
         code = p.returncode if p.returncode is not None else -1
@@ -12248,8 +12294,12 @@ class Worker:
                     attempt_res = {**(getattr(self, "attempt_result", None) or {}), "is_error": True}
                     try:
                         archive_usage(attempt_res, None)
+                    except (IsolationBroken, Cancelled):
+                        raise
                     except Exception as archive_exc:  # noqa: BLE001 — 归档失败不得掩盖原始异常
                         log(f"记录阶段异常用量失败：{archive_exc}")
+                    if self.cancel.is_set():
+                        raise Cancelled()
                     raise
                 assert_contained()
                 archives = sorted(n for n in set(safe_subdirs(wd, "runs")) - runs_before if re.fullmatch(rf"{stage}-\d+", n))

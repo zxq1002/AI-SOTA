@@ -1876,3 +1876,54 @@ test('心跳宿主作用域白名单、预检保留、新旧混部防串题与�
     assert.ok(!legacyHtml.includes('legacy-v1-stale'));
   } finally { v1.db.close(); }
 });
+
+test('部署默认宿主模型留空时后台保留空值语义，不把议题冻结模型误标为部署默认', async () => {
+  const db = openDb(':memory:');
+  const app = buildApp({ db, config: { adminUser: 'admin', adminPassword: 'password-for-test', sessionSecret: 'secret', secureCookies: false,
+    dbPath: ':memory:', workerToken: 'model-worker-token', publicUrl: 'https://reports.test' } });
+  await app.ready();
+  const headers = { authorization: 'Bearer model-worker-token' };
+  const beat = async (payload) => {
+    const res = await app.inject({ method: 'POST', url: '/internal/worker/heartbeat', headers, payload });
+    assert.equal(res.statusCode, 200);
+    return JSON.parse(db.getMeta('worker_status'));
+  };
+  try {
+    db.setMeta('discussion_execution_settings_v2', JSON.stringify({
+      changeId: 'v2-empty-default', active: defaultsV2(), pending: null, inventory: null, refresh: null,
+    }));
+    await beat({
+      version: '1.18.1', state: 'running', message: '讨论中：第 1 轮研讨', activity: { topic: 'topic-a', stage: 'r1' },
+      modelConfig: { protocol: 2, hostModel: 'deepseek-v4.1-flash', hostEffort: 'high',
+        actualHostModel: 'deepseek-v4.1-flash', active: 'cfg-empty', defaultHostModel: '',
+        hostScope: 'topic', hostModelSource: 'topic_frozen', actualHostTopic: 'topic-a', actualHostStage: 'r1' },
+    });
+    const login = await app.inject({ method: 'POST', url: '/admin/login', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      payload: 'username=admin&password=password-for-test' });
+    const cookies = { rs_sess: login.cookies.find((c) => c.name === 'rs_sess').value };
+    const settings = await app.inject({ url: '/admin/settings', cookies });
+    assert.equal(settings.statusCode, 200);
+    assert.match(settings.body, /执行器部署默认宿主模型：未固定，沿用 CLI 默认/);
+    assert.doesNotMatch(settings.body, /执行器部署默认宿主模型：deepseek-v4\.1-flash/);
+    assert.match(settings.body, /运行中议题当前宿主：deepseek-v4\.1-flash（议题冻结） · 思考强度 high/);
+    assert.match(settings.body, /本次会话报告：deepseek-v4\.1-flash/);
+    const runningTopics = await app.inject({ url: '/admin/topics', cookies });
+    assert.match(runningTopics.body, /本次议题宿主模型：deepseek-v4\.1-flash（议题冻结）/);
+
+    // 预检早期：已绑定议题作用域但 state=idle、无 activity；仅展示部署默认，不能用冻结模型充当默认。
+    await beat({
+      version: '1.18.1', state: 'idle', message: '空闲，等待议题', activity: null,
+      modelConfig: { protocol: 2, hostModel: 'deepseek-v4.1-flash', hostEffort: 'high',
+        actualHostModel: 'deepseek-v4.1-flash', active: 'cfg-empty', defaultHostModel: '',
+        hostScope: 'topic', hostModelSource: 'topic_frozen', actualHostTopic: 'topic-a', actualHostStage: 'r1' },
+    });
+    const preflightTopics = await app.inject({ url: '/admin/topics', cookies });
+    assert.match(preflightTopics.body, /部署默认宿主模型：未固定，沿用 CLI 默认/);
+    assert.doesNotMatch(preflightTopics.body, /部署默认宿主模型：deepseek-v4\.1-flash/);
+    assert.ok(!preflightTopics.body.includes('本次议题宿主模型：deepseek-v4.1-flash'));
+    const preflightSettings = await app.inject({ url: '/admin/settings', cookies });
+    assert.match(preflightSettings.body, /执行器部署默认宿主模型：未固定，沿用 CLI 默认/);
+    assert.doesNotMatch(preflightSettings.body, /执行器部署默认宿主模型：deepseek-v4\.1-flash/);
+    assert.match(preflightSettings.body, /当前无运行中的讨论议题，空闲时不显示上次会话/);
+  } finally { await app.close(); db.close(); }
+});

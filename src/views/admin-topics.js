@@ -106,7 +106,7 @@ function hostRuntimeSummary(w) {
   const host = w.modelConfig;
   if (!host) return '';
   const scope = host.hostScope || '';
-  const defaultModel = host.defaultHostModel || host.hostModel || '';
+  const defaultModel = scope ? (host.defaultHostModel || '') : (host.defaultHostModel || host.hostModel || '');
   if (!scope) {
     return `部署默认宿主模型（旧版执行器）：${defaultModel || '未固定，沿用 CLI 默认'}`;
   }
