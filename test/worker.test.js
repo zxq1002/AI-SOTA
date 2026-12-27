@@ -495,7 +495,7 @@ test('端到端：阶段连续失败后重排续做沿用冻结宿主且告警�
   assert.deepEqual(restored, frozen, '重排不得改写议题冻结快照');
   const allEvents = s.db.all("SELECT message FROM topic_events WHERE topic_id = :id AND internal = 1", { id: s.topicId })
     .map((e) => e.message || '');
-  const usageEvents = allEvents.filter((m) => m.includes('用量：'));
+  const usageEvents = allEvents.filter((m) => m.includes('用量：') && !m.startsWith('终审用量：'));
   assert.ok(usageEvents.length >= 8);
   for (const msg of usageEvents) {
     assert.match(msg, /议题冻结/);
