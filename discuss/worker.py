@@ -1190,6 +1190,8 @@ def council_context_problem(command, cwd, r4_dir=None, pinned_path=None):
         return None
     total = len(command.encode("utf-8"))
     contents = {}
+    pre_research_targets = _pre_research_identity_targets(
+        _context_pre_research_wds(cwd, r4_dir), pinned_path)
     for i, arg in enumerate(args):
         if arg != "--context-file" or i + 1 >= len(args):
             continue
@@ -1204,6 +1206,13 @@ def council_context_problem(command, cwd, r4_dir=None, pinned_path=None):
                 if not path.is_relative_to(Path(r4_dir).resolve()) or not path.is_file():
                     return "第四轮材料须为当前议题内的普通文件。"
             with path.open("rb") as f:
+                try:
+                    fst = os.fstat(f.fileno())
+                except OSError:
+                    fst = None
+                if fst is not None and (fst.st_dev, fst.st_ino) in pre_research_targets:
+                    return ("Council 送审材料不得通过同 inode 别名引用预研底稿 input/pre-research.md；"
+                            "请宿主先独立核验并提炼到 sota/r*-brief.md 与 sota/r*-evidence.md，送审仍须遵守 32 KiB 上限")
                 data = f.read(COUNCIL_CONTEXT_BYTES + 1)
                 total += len(data)
                 if r4_dir and total <= COUNCIL_CONTEXT_BYTES:
@@ -5575,75 +5584,99 @@ def clear_pre_research_snapshots(topic, wd=None, *, remove_working_copy=False):
         safe_unlink(wd, "input", "pre-research.md")
 
 
+def _pre_research_absolute_base(value):
+    value = str(value)
+    if os.path.isabs(value):
+        return value
+    return os.path.join(os.getcwd(), value)
+
+
 def _pre_research_candidate_paths(wd, raw):
+    """返回未经词法折叠的绝对候选路径；符号链接与 .. 交由 realpath/stat 按实际顺序解析。"""
     candidates = set()
     value = str(raw)
     if "\0" in value:
         return candidates
     if os.path.isabs(value):
-        candidates.add(os.path.normpath(value))
+        candidates.add(value)
     else:
         bases = []
         if wd is not None and str(wd) not in ("", "."):
-            bases.append(os.path.abspath(str(wd)))
+            bases.append(_pre_research_absolute_base(wd))
         try:
             if str(HOME) not in ("", "."):
-                bases.append(os.path.abspath(str(HOME)))
+                bases.append(_pre_research_absolute_base(HOME))
         except TypeError:
             pass
         if not bases:
             bases.append(os.getcwd())
         for base in bases:
-            candidates.add(os.path.normpath(os.path.join(base, value)))
+            candidates.add(os.path.join(base, value))
     return candidates
+
+
+def _pre_research_identity_targets(wds, pinned_path=None):
+    targets = set()
+    paths = []
+    if pinned_path is not None:
+        paths.append(_pre_research_absolute_base(pinned_path))
+    for wd in wds:
+        if wd is None:
+            continue
+        paths.append(os.path.join(_pre_research_absolute_base(wd), "input", "pre-research.md"))
+    for path in paths:
+        for candidate in (path, os.path.realpath(path)):
+            try:
+                st = os.stat(candidate)
+            except OSError:
+                continue
+            targets.add((st.st_dev, st.st_ino))
+    return targets
 
 
 def _reject_pre_research_paths(wd, raw, label, pinned_path=None, *, reject_input=False):
     wd_abs = os.path.abspath(str(wd)) if wd is not None else None
     wd_input_abs = os.path.normpath(os.path.join(wd_abs, "input")) if wd_abs else None
+    wd_input_real = os.path.realpath(wd_input_abs) if wd_input_abs else None
     wd_pin_abs = os.path.normpath(os.path.join(wd_input_abs, "pre-research.md")) if wd_input_abs else None
+    wd_pin_real = os.path.realpath(wd_pin_abs) if wd_pin_abs else None
     model_root = os.path.normpath(os.path.join(os.path.abspath(str(MODEL_CONFIG_DIR)), "pre-research"))
+    model_root_real = os.path.realpath(model_root)
     pinned_abs = os.path.normpath(os.path.abspath(str(pinned_path))) if pinned_path is not None else None
-    targets = []
-    for target in (wd_pin_abs, pinned_abs):
-        if not target:
-            continue
-        try:
-            st = os.stat(target)
-            targets.append((st.st_dev, st.st_ino))
-        except OSError:
-            pass
+    pinned_real = os.path.realpath(pinned_abs) if pinned_abs is not None else None
+    targets = _pre_research_identity_targets([wd], pinned_path)
+    forbidden_exact = {p for p in (wd_pin_abs, wd_pin_real, pinned_abs, pinned_real) if p}
+    forbidden_roots = {p for p in (model_root, model_root_real) if p}
+    direct_message = (f"{label}不得直接引用预研底稿 input/pre-research.md；请宿主先独立核验并提炼到 "
+                      "sota/r*-brief.md 与 sota/r*-evidence.md，送审仍须遵守 32 KiB 上限")
+    alias_message = (f"{label}不得通过同 inode 别名引用预研底稿 input/pre-research.md；请宿主先独立核验并提炼到 "
+                     "sota/r*-brief.md 与 sota/r*-evidence.md，送审仍须遵守 32 KiB 上限")
     candidates = _pre_research_candidate_paths(wd, raw)
     for cand in candidates:
-        parts = Path(cand).parts
-        if cand == wd_pin_abs or (pinned_abs is not None and cand == pinned_abs):
-            raise RuntimeError(f"{label}不得直接引用预研底稿 input/pre-research.md；请宿主先独立核验并提炼到 sota/r*-brief.md 与 sota/r*-evidence.md，送审仍须遵守 32 KiB 上限")
-        if cand.startswith(model_root + os.sep) and (parts and parts[-1] == "pre-research.md"):
-            raise RuntimeError(f"{label}不得直接引用预研底稿 input/pre-research.md；请宿主先独立核验并提炼到 sota/r*-brief.md 与 sota/r*-evidence.md，送审仍须遵守 32 KiB 上限")
-        if len(parts) >= 2 and parts[-2] == "input" and parts[-1] == "pre-research.md":
-            raise RuntimeError(f"{label}不得直接引用预研底稿 input/pre-research.md；请宿主先独立核验并提炼到 sota/r*-brief.md 与 sota/r*-evidence.md，送审仍须遵守 32 KiB 上限")
-        if reject_input:
-            if wd_input_abs is not None and (cand == wd_input_abs or cand.startswith(wd_input_abs + os.sep)):
-                raise RuntimeError(f"{label}不得引用 input/ 下的预研输入或议题材料：{raw}")
-            if parts and parts[0] == "input":
-                raise RuntimeError(f"{label}不得引用 input/ 下的预研输入或议题材料：{raw}")
-        for path in (cand, os.path.realpath(cand)):
-            norm = os.path.normpath(path)
-            norm_parts = Path(norm).parts
-            if norm == wd_pin_abs or (pinned_abs is not None and norm == pinned_abs):
-                raise RuntimeError(f"{label}不得直接引用预研底稿 input/pre-research.md；请宿主先独立核验并提炼到 sota/r*-brief.md 与 sota/r*-evidence.md，送审仍须遵守 32 KiB 上限")
-            if len(norm_parts) >= 2 and norm_parts[-2:] == ("input", "pre-research.md"):
-                raise RuntimeError(f"{label}不得直接引用预研底稿 input/pre-research.md；请宿主先独立核验并提炼到 sota/r*-brief.md 与 sota/r*-evidence.md，送审仍须遵守 32 KiB 上限")
-            if norm.startswith(model_root + os.sep) and os.path.basename(norm) == "pre-research.md":
-                raise RuntimeError(f"{label}不得直接引用预研底稿 input/pre-research.md；请宿主先独立核验并提炼到 sota/r*-brief.md 与 sota/r*-evidence.md，送审仍须遵守 32 KiB 上限")
-            if reject_input and wd_input_abs is not None and (norm == wd_input_abs or norm.startswith(wd_input_abs + os.sep)):
-                raise RuntimeError(f"{label}不得引用 input/ 下的预研输入或议题材料：{raw}")
+        real = os.path.realpath(cand)
+        for path in (cand, os.path.normpath(cand), real):
+            parts = Path(path).parts
+            if path in forbidden_exact:
+                raise RuntimeError(direct_message)
+            if len(parts) >= 2 and parts[-2:] == ("input", "pre-research.md"):
+                raise RuntimeError(direct_message)
+            if parts and parts[-1] == "pre-research.md" and any(
+                    path.startswith(root + os.sep) for root in forbidden_roots):
+                raise RuntimeError(direct_message)
+            if reject_input:
+                if wd_input_abs is not None and (path == wd_input_abs or path.startswith(wd_input_abs + os.sep)):
+                    raise RuntimeError(f"{label}不得引用 input/ 下的预研输入或议题材料：{raw}")
+                if wd_input_real is not None and (path == wd_input_real or path.startswith(wd_input_real + os.sep)):
+                    raise RuntimeError(f"{label}不得引用 input/ 下的预研输入或议题材料：{raw}")
+                if parts and parts[0] == "input":
+                    raise RuntimeError(f"{label}不得引用 input/ 下的预研输入或议题材料：{raw}")
+        for path in (cand, real):
             try:
-                st = os.stat(cand)
+                st = os.stat(path)
             except OSError:
                 continue
             if (st.st_dev, st.st_ino) in targets:
-                raise RuntimeError(f"{label}不得通过同 inode 别名引用预研底稿 input/pre-research.md；请宿主先独立核验并提炼到 sota/r*-brief.md 与 sota/r*-evidence.md，送审仍须遵守 32 KiB 上限")
+                raise RuntimeError(alias_message)
 
 
 def reject_pre_research_artifact(wd, rel, label, pinned_path=None, *, reject_input=False):

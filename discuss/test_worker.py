@@ -12,6 +12,7 @@ import signal
 import shlex
 import socket
 import socketserver
+import stat
 import threading
 import subprocess
 from unittest.mock import patch
@@ -4576,6 +4577,9 @@ class PreResearchInputContract(unittest.TestCase):
     def _prepare_multiuser_model_dir(self):
         self.model.mkdir(parents=True, exist_ok=True)
         self.model.chmod(0o2750)
+        # 模拟生产共享目录：临时根目录默认 0700 会让模型组身份无法遍历，无法验证真实可访问性
+        Path(self.tmp.name).chmod(0o711)
+        self.home.chmod(0o755)
 
     def _multiuser_patches(self, *, uid=None, gid=None, gids=None):
         gid = os.getegid() if gid is None else gid
@@ -4587,6 +4591,105 @@ class PreResearchInputContract(unittest.TestCase):
             patch.object(worker.pwd, "getpwnam", return_value=agent),
             patch.object(worker.os, "getgrouplist", return_value=list(gids if gids is not None else [gid])),
         ]
+
+    @staticmethod
+    def _posix_allows(st, uid, gids, mask):
+        """按 POSIX owner/group/other 优先级判定独立模型身份是否具备 mask 权限位。"""
+        if st.st_uid == uid:
+            bits = (st.st_mode >> 6) & 0o7
+        elif st.st_gid in gids:
+            bits = (st.st_mode >> 3) & 0o7
+        else:
+            bits = st.st_mode & 0o7
+        return (bits & mask) == mask
+
+    def _assert_model_traverse(self, path, uid, gids):
+        path = Path(path)
+        self.assertTrue(path.is_absolute(), path)
+        cur = Path(path.anchor)
+        for part in path.parts[1:-1]:
+            cur = cur / part
+            st = os.lstat(cur)
+            self.assertFalse(stat.S_ISLNK(st.st_mode), f"模型固定入口路径含符号链接：{cur}")
+            self.assertTrue(stat.S_ISDIR(st.st_mode), f"{cur} 不是目录")
+            self.assertTrue(self._posix_allows(st, uid, gids, 0o1),
+                            f"模型身份无法遍历目录 {cur}（mode={oct(st.st_mode & 0o7777)} uid={st.st_uid} gid={st.st_gid}）")
+
+    def _model_can_replace_in_dir(self, directory, name, uid, gids):
+        directory = Path(directory)
+        dst = os.lstat(directory)
+        entry = os.lstat(directory / name)
+        if not self._posix_allows(dst, uid, gids, 0o3):
+            return False
+        if dst.st_mode & stat.S_ISVTX and uid not in (dst.st_uid, entry.st_uid):
+            return False
+        return True
+
+    def _probe_model_access_as_identity(self, uid, gid, gids, pinned, wd, model_root, artifact_dirs):
+        """以独立 UID/GID 子进程实际验证只读入口与产物目录访问；仅在可切换身份（root）时调用。"""
+        rfd, wfd = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            os.close(rfd)
+            results = {}
+            try:
+                os.setgroups(sorted(gids))
+                os.setgid(gid)
+                os.setuid(uid)
+                try:
+                    with open(pinned, "rb") as f:
+                        results["read"] = f.read().decode("utf-8")
+                except OSError as exc:
+                    results["read_error"] = type(exc).__name__
+                try:
+                    os.close(os.open(pinned, os.O_WRONLY | os.O_APPEND))
+                    results["write"] = True
+                except OSError:
+                    results["write"] = False
+                try:
+                    os.close(os.open(Path(pinned).parent / "created.md", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+                    results["input_create"] = True
+                except OSError:
+                    results["input_create"] = False
+                try:
+                    os.rename(Path(wd) / "input", Path(wd) / "input-replaced")
+                    results["input_rename"] = True
+                except OSError:
+                    results["input_rename"] = False
+                for name in artifact_dirs:
+                    try:
+                        target = Path(wd) / name / "probe.txt"
+                        with open(target, "wb") as f:
+                            f.write(b"ok")
+                        results[f"write_{name}"] = target.read_bytes() == b"ok"
+                        target.unlink()
+                    except OSError:
+                        results[f"write_{name}"] = False
+                try:
+                    os.listdir(model_root)
+                    results["model_root_list"] = True
+                except OSError:
+                    results["model_root_list"] = False
+            except BaseException as exc:  # noqa: BLE001
+                results["fatal"] = f"{type(exc).__name__}: {exc}"
+            finally:
+                try:
+                    os.write(wfd, json.dumps(results).encode("utf-8"))
+                finally:
+                    os.close(wfd)
+                    os._exit(0)
+        os.close(wfd)
+        chunks = []
+        while True:
+            chunk = os.read(rfd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        os.close(rfd)
+        _, status = os.waitpid(pid, 0)
+        self.assertTrue(os.WIFEXITED(status), status)
+        self.assertEqual(os.WEXITSTATUS(status), 0)
+        return json.loads(b"".join(chunks).decode("utf-8"))
 
     def test_multiuser_model_entry_controls_and_ownership(self):
         self._prepare_multiuser_model_dir()
@@ -4653,7 +4756,7 @@ class PreResearchInputContract(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     worker.ensure_pre_research(wd, topic)
             finally:
-                base.chmod(0o700)
+                base.chmod(0o711)
 
             # 错误属主：调度器身份与目录/文件属主不一致时 Fail-Closed（root 下用真实 chown，否则切换 euid 复核）
             real_euid = os.geteuid()
@@ -4759,6 +4862,74 @@ class PreResearchInputContract(unittest.TestCase):
             self.assertIn("r1", w.invalid)
             self.assertTrue((wd / "sota" / "stages" / "r1.json").is_file())
             assert_fixed_entry("stage-abort", check_inode=False)
+
+    def test_multiuser_model_identity_access_semantics(self):
+        self._prepare_multiuser_model_dir()
+        model_uid, model_gid = os.geteuid() + 4242, os.getegid()
+        model_gids = {model_gid}
+        topic = self.make_topic("多用户模型身份访问底稿", topic_id=303, public_id="identity")
+        with contextlib.ExitStack() as stack:
+            for p in self._multiuser_patches(uid=model_uid, gid=model_gid, gids=model_gids):
+                stack.enter_context(p)
+            old_umask = os.umask(0o007)
+            try:
+                wd = worker.ensure_workdir(topic)
+                for name in ("runs", "report", "final"):
+                    worker.safe_mkdirs(wd, name)
+            finally:
+                os.umask(old_umask)
+            pinned = worker.pre_research_pinned_path(topic)
+            model_root = self.model / "pre-research"
+            content = topic["preResearch"]["content"]
+            artifact_dirs = ("sota", "runs", "report", "final")
+
+            # 临时根目录与 home 应由模型组可遍历，能一路到达固定入口与工作副本
+            self._assert_model_traverse(pinned, model_uid, model_gids)
+            self._assert_model_traverse(wd / "input" / "pre-research.md", model_uid, model_gids)
+            # 固定入口可读、不可写；pre-research 根目录组仅可遍历不可枚举
+            st = pinned.stat()
+            self.assertEqual((st.st_uid, st.st_gid), (os.geteuid(), model_gid))
+            self.assertEqual(self.mode(pinned), 0o440)
+            self.assertTrue(self._posix_allows(st, model_uid, model_gids, 0o4))
+            self.assertFalse(self._posix_allows(st, model_uid, model_gids, 0o2))
+            root_st = model_root.stat()
+            self.assertTrue(self._posix_allows(root_st, model_uid, model_gids, 0o1))
+            self.assertFalse(self._posix_allows(root_st, model_uid, model_gids, 0o5))
+            # input 目录组不可写；wd 为 sticky+组可写，模型组可写产物但不能替换 input
+            input_st = (wd / "input").stat()
+            self.assertEqual((input_st.st_uid, input_st.st_gid), (os.geteuid(), model_gid))
+            self.assertEqual(self.mode(wd / "input"), 0o2750)
+            self.assertFalse(self._posix_allows(input_st, model_uid, model_gids, 0o2))
+            wd_st = wd.stat()
+            self.assertEqual(self.mode(wd), 0o3770)
+            self.assertTrue(self._posix_allows(wd_st, model_uid, model_gids, 0o3))
+            self.assertTrue(wd_st.st_mode & stat.S_ISVTX)
+            self.assertFalse(self._model_can_replace_in_dir(wd, "input", model_uid, model_gids))
+            # 模型组可在 sota / runs / report / final 写入产物
+            for name in artifact_dirs:
+                self._assert_model_traverse(wd / name, model_uid, model_gids)
+                dst = (wd / name).stat()
+                self.assertEqual((dst.st_uid, dst.st_gid), (os.geteuid(), model_gid), name)
+                self.assertTrue(self._posix_allows(dst, model_uid, model_gids, 0o3),
+                                f"{name} 应允许模型组写入产物（mode={oct(dst.st_mode & 0o7777)}）")
+
+            # 运行在 root 且可切换身份时，再以真实独立 UID/GID 子进程执行内核访问复核
+            if os.geteuid() == 0:
+                probed = self._probe_model_access_as_identity(
+                    model_uid, model_gid, model_gids, pinned, wd, model_root, artifact_dirs)
+                self.assertNotIn("fatal", probed)
+                self.assertNotIn("read_error", probed)
+                self.assertEqual(probed["read"], content)
+                self.assertFalse(probed["write"])
+                self.assertFalse(probed["input_create"])
+                self.assertFalse(probed["input_rename"])
+                self.assertFalse(probed["model_root_list"])
+                for name in artifact_dirs:
+                    self.assertTrue(probed[f"write_{name}"], name)
+                self.assertFalse((Path(pinned).parent / "created.md").exists())
+                self.assertTrue((wd / "input").is_dir())
+                self.assertFalse((wd / "input-replaced").exists())
+            worker.verify_workdir_identity(wd)
 
     def test_workdir_identity_replacement_and_model_root_checks(self):
         topic = self.make_topic()
@@ -4885,6 +5056,40 @@ class PreResearchInputContract(unittest.TestCase):
                     r4_dir=None, pinned_path=str(pinned))["hookSpecificOutput"]
             self.assertEqual(decision.get("permissionDecision"), "deny", (cwd, target))
             self.assertIn("预研", decision["permissionDecisionReason"])
+
+    def test_symlink_parent_combination_blocks_pre_research_context(self):
+        topic = self.make_topic("组合路径预研底稿 PRERESEARCH_COMBO_MARKER", topic_id=304, public_id="combo")
+        wd = worker.ensure_workdir(topic)
+        pinned = worker.pre_research_pinned_path(topic)
+        work_copy = wd / "input" / "pre-research.md"
+        self.assertTrue(work_copy.is_file())
+        (wd / "link").symlink_to(wd / "sota" / "stages", target_is_directory=True)
+        (wd / "sota" / "alias.md").symlink_to("../input/pre-research.md")
+        combo = "link/../alias.md"
+        resolved = wd / combo
+        self.assertEqual(os.path.realpath(resolved), os.path.realpath(work_copy))
+        self.assertEqual(os.stat(resolved).st_ino, os.stat(work_copy).st_ino)
+        with self.assertRaises(RuntimeError):
+            worker.reject_pre_research_artifact(wd, combo, "测试边界", pinned_path=pinned)
+        command = f"scripts/council-run.sh --context-file {combo} '任务'"
+        problem = worker.council_context_problem(command, str(wd), pinned_path=str(pinned))
+        self.assertIsNotNone(problem)
+        self.assertIn("预研", problem)
+        # 即使绕过路径预检，最终实际打开对象的 inode 复核也必须拒绝
+        with patch.object(worker, "_reject_context_pre_research", return_value=None):
+            problem = worker.council_context_problem(command, str(wd), pinned_path=str(pinned))
+            self.assertIsNotNone(problem)
+            self.assertIn("预研", problem)
+        rel_wd = wd.relative_to(self.home)
+        for cwd, target in ((str(wd), combo), (str(self.home), f"{rel_wd}/{combo}"),
+                            (str(wd), str(wd / combo))):
+            decision = worker.guard_bash_input(
+                {"tool_name": "Bash", "cwd": cwd,
+                 "tool_input": {"command": f"scripts/council-run.sh --context-file {target} '任务'", "timeout": 900000}},
+                pinned_path=str(pinned))["hookSpecificOutput"]
+            self.assertEqual(decision.get("permissionDecision"), "deny", (cwd, target))
+            self.assertIn("预研", decision["permissionDecisionReason"])
+            self.assertNotIn("PRERESEARCH_COMBO_MARKER", json.dumps(decision, ensure_ascii=False))
 
     def test_run_stage_rejects_pre_research_stage_result(self):
         topic = self.make_topic()
