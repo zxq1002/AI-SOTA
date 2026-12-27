@@ -3258,22 +3258,40 @@ test('四份真实提示词均内联规则，首轮为 0，自动修订收到对
     if (name.endsWith('design')) {
       assert.match(prompt, /方案 PR 只交付方案 Markdown.*版本和文档更新写入实施计划.*方案头部沿用当前项目版本/);
     }
-    if (name === 'design') assert.match(prompt, /文件路径、关键函数或路由名及对应测试文件路径/);
+    if (name === 'design') {
+      assert.match(prompt, /文件路径、关键函数或路由名及对应测试文件路径/);
+      assert.match(prompt, /程序负责确定性执行边界与安全底线.*复杂解析、状态机或专用隔离设施.*先对比更简单方案/);
+    }
+    if (name === 'dev') {
+      assert.match(prompt, /程序约束.*以确定性自动化测试验证.*模型语义目标以代表性样例、反例和实际产物核对/);
+      assert.match(prompt, /显著扩大系统边界.*提出最小替代方案并回到需求或设计确认/);
+    }
     if (name === 'dev' || name === 'design') {
       assert.match(prompt, /自动修订轮次.*为 0/);
       assert.match(prompt, /ROUND > 0.*跳过全局文档通读/);
       renderPrompt({ ...args, revision });
-      assert.match(rendered(), /自动修订轮次.*为 2/);
-      assert.match(rendered(), /聚焦的修订意见/);
+      const revised = rendered();
+      assert.doesNotMatch(revised, /\{\{(?!LITERAL\}\})[A-Z0-9_]+\}\}/);
+      assert.match(revised, /自动修订轮次.*为 2/);
+      assert.match(revised, /聚焦的修订意见/);
+      if (name === 'design') assert.match(revised, /复杂解析、状态机或专用隔离设施.*先对比更简单方案/);
+      if (name === 'dev') assert.match(revised, /显著扩大系统边界.*提出最小替代方案/);
     } else {
       assert.match(prompt, /方案正文测试资料/);
       assert.match(prompt, /具体触发路径.*最小修正方式/);
       assert.match(prompt, /自动修订后的复审优先核实上轮阻塞/);
       assert.match(prompt, /维护者手动修复提交同样适用/);
       assert.match(prompt, /此前漏审的 Issue 核心验收或项目硬性交付缺口/);
+      assert.match(prompt, /同时检查\*\*控制不足\*\*与\*\*过度实现\*\*（首审与复审均适用）/);
+      assert.match(prompt, /若将缺少程序硬约束列为 `blocking`，必须写明契约依据、触发路径、实际后果和最小修正/);
+      if (name === 'review-design') {
+        assert.match(prompt, /租约、幂等、授权、凭据隔离等确定性要求或真正的禁止外传边界转交模型或只靠提示词保障/);
+      }
       if (name === 'review-code') {
         assert.match(prompt, /已合并方案在符合 Issue 已确认范围的前提下.*架构路线、范围与非目标视为既定基线/);
         assert.match(prompt, /要求维护者明确验收范围后再放行/);
+        assert.match(prompt, /不得要求用关键词\/正则\/冻结清单等机械门禁替代模型语义核对/);
+        assert.match(prompt, /仅凭关键词命中冒充语义核对通过的伪测试/);
       }
     }
   }
