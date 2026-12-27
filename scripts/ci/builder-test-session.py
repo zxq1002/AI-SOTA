@@ -1725,6 +1725,7 @@ def _run_with_session(
     stats_lock = threading.Lock()
     stats: dict[str, Any] = {
         "calls": 0,
+        "timeout_count": 0,
         "pass_count": 0,
         "test_failed_count": 0,
         "busy_count": 0,
@@ -1737,6 +1738,7 @@ def _run_with_session(
         "last_exit": "-",
         "last_test_snapshot_sha256": "-",
     }
+    pending: dict[tuple[str, str], str] = {}
     stats_written = False
     stop_event = threading.Event()
     proc_state: dict[str, Any] = {"proc": None}
@@ -1862,6 +1864,14 @@ def _run_with_session(
                 op_sanitized = _sanitize_field(forwarded["op"])
                 op_key = op_sanitized if op_sanitized in KNOWN_OPS else "other"
                 with stats_lock:
+                    # 语法检查和行为测试分开计。同项复测通过才解除提示。
+                    target = (op_key, path_val or "")
+                    if cat == "PASS":
+                        pending.pop(target, None)
+                    else:
+                        pending[target] = cat
+                    if cat == "TIMEOUT":
+                        stats["timeout_count"] += 1
                     stats["calls"] += 1
                     stats["total_duration_ms"] += call_dur_ms
                     if call_qw_ms is not None:
@@ -2003,6 +2013,8 @@ def _run_with_session(
                 "run_id": int(run_id) if isinstance(run_id, int) and run_id > 0 else None,
                 "run_attempt": int(run_attempt) if isinstance(run_attempt, int) and run_attempt > 0 else None,
                 "status": "ok" if stats["calls"] > 0 else "no_calls",
+                "timeout_count": stats["timeout_count"],
+                "pending_count": len(pending),
                 "calls": stats["calls"],
                 "total_duration_ms": stats["total_duration_ms"],
                 "queue_wait_ms": stats["queue_wait_ms"],
@@ -2025,6 +2037,11 @@ def _run_with_session(
                 f"verify_snapshot={verify_status} final_snapshot_sha256={final_snapshot_sha256}",
                 file=sys.stderr,
             )
+            # 不把路径写入统计事件。注解仅展示受限的测试文件名，不输出工具原文。
+            for (op, path), category in list(pending.items())[:8]:
+                name = path if re.fullmatch(r"(test/[a-zA-Z0-9_-]+[.]test[.]js|discuss/test_[a-zA-Z0-9_]+[.]py)", path) else ""
+                reason = category if category in {"TIMEOUT", "TEST_FAILED", "BUSY", "CANCELLED"} else "未完成"
+                print(f"::warning::Builder 自测待复核 {op} {name} ({reason})，以正式 CI 为准", file=sys.stderr)
         _write_stats_best_effort(stats_out, stats_payload)
         stats_written = True
         return exit_code
@@ -2038,6 +2055,8 @@ def _run_with_session(
                     "run_id": int(run_id) if isinstance(run_id, int) and run_id > 0 else None,
                     "run_attempt": int(run_attempt) if isinstance(run_attempt, int) and run_attempt > 0 else None,
                     "status": "ok" if stats["calls"] > 0 else "no_calls",
+                    "timeout_count": stats["timeout_count"],
+                    "pending_count": len(pending),
                     "calls": stats["calls"],
                     "total_duration_ms": stats["total_duration_ms"],
                     "queue_wait_ms": stats["queue_wait_ms"],

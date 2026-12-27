@@ -405,7 +405,7 @@ CI 按信任边界拆分为 `detect`（只读判定）→ `test`（无 Token/无
 
 - **顶层字段白名单**（`scripts/ci/tri-agent-lib.mjs` 的 `EVENT_FIELDS`）：`schema`、`ts_utc`、`event`、`issue`、`pr`、`head_sha`、`phase`（`design`/`code`/`deploy`）、`stage`（`build`/`revise`/`review`/`archive`/`ci_wait`/`ci_fix`/`auto_merge`/`precheck`/`deploy`/`close`）、`actor_type`（`bot`/`human`）、`builder`、`reviewer`、`trigger_type`、`run_id`、`run_attempt`、`ci_run_id`、`duration_ms`、`outcome`、`detail`。
 - **严禁内容**：`detail` 严格受 `DETAIL_WHITELIST` 限制，拒绝并剥离 `source`、`code`、`diff`、`patch`、`prompt`、`body`、`token`、`secret`、`stdout`、`stderr` 等字段；短字符串通过零依赖 `sanitizeEventString` 复用与 13 类内置敏感信息规则一致的掩码脱敏。
-- **Builder 自测统计**：`scripts/ci/builder-test-session.py` 按 `op`（`js-check`/`py-check`/`test-file`/`test-all`/`other`）统计调用次数、`PASS`/`TEST_FAILED`/`BUSY`/其他计数、累计耗时，并记录会话级轻量快检有界排队（`js-check`/`py-check`，≤15 秒上限）产生的 `queue_wait_ms`；通过 `stats_status` 明确区分有调用（`ok`）、零调用（`no_calls`）、回退原路径（`fallback_plain`）与采集失败（`collection_failed`），经 `--builder-test-stats-out` 旁路落盘供 `tri-agent-dev.yml` 生成 `builder_selftest_summary` 事件。
+- **Builder 自测统计**：`scripts/ci/builder-test-session.py` 按 `op`（`js-check`/`py-check`/`test-file`/`test-all`/`other`）统计调用次数、`PASS`/`TEST_FAILED`/`BUSY`/其他计数、累计耗时，另列超时调用数（属于其他计数）和待复核目标数，并记录会话级轻量快检有界排队（`js-check`/`py-check`，≤15 秒上限）产生的 `queue_wait_ms`；通过 `stats_status` 明确区分有调用（`ok`）、零调用（`no_calls`）、回退原路径（`fallback_plain`）与采集失败（`collection_failed`），经 `--builder-test-stats-out` 旁路落盘供 `tri-agent-dev.yml` 生成 `builder_selftest_summary` 事件。
 
 ### 产物上传与定期归档
 

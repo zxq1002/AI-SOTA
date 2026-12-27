@@ -14,6 +14,7 @@ import {
   appendEventsStepSummaryBestEffort,
   buildEvent,
   buildSelftestEventFromFile,
+  formatEventSummaryMarkdown,
   sanitizeEventString,
   validateEvent,
 } from '../scripts/ci/tri-agent-lib.mjs';
@@ -399,8 +400,13 @@ def serve(sock_path, deny=False):
                     conn.sendall((json.dumps({"type": "handshake", "ok": True}) + "\\n").encode())
                 elif msg["type"] == "run":
                     op = msg["op"]
-                    if op == "js-check":
+                    if msg["request_id"] in ("r4", "r5"):
+                        passed = msg["request_id"] == "r5"
+                        resp = {"type": "run", "ok": passed, "category": "PASS" if passed else "TIMEOUT", "duration_ms": 10}
+                    elif op == "js-check":
                         resp = {"type": "run", "ok": True, "category": "PASS", "exit_code": 0, "duration_ms": 120, "queue_wait_ms": 40, "snapshot_sha256": "a"*64}
+                    elif op == "test-file" and msg.get("path") == "test/worker.test.js":
+                        resp = {"type": "run", "ok": False, "category": "TIMEOUT", "duration_ms": 1000}
                     elif op == "test-file":
                         resp = {"type": "run", "ok": False, "category": "TEST_FAILED", "exit_code": 1, "duration_ms": 300, "queue_wait_ms": 20, "snapshot_sha256": "a"*64}
                     else:
@@ -419,10 +425,10 @@ s1 = os.path.join(${JSON.stringify(dir)}, "s1.sock")
 serve(s1)
 def run_multi(bsock, tok_file, py_exec, set_proc):
     tok = open(tok_file).read().strip()
-    for i, op in enumerate(["js-check", "test-file", "test-all"]):
+    for i, op in enumerate(["test-file", "test-all", "test-file", "js-check", "test-file", "test-file"]):
         c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         c.connect(bsock)
-        c.sendall((json.dumps({"token": tok, "type": "run", "request_id": f"r{i}", "op": op}) + "\\n").encode())
+        c.sendall((json.dumps({"token": tok, "type": "run", "request_id": f"r{i}", "op": op, "path": "test/retry.test.js" if i >= 4 else "test/worker.test.js" if i >= 2 else None}) + "\\n").encode())
         c.recv(4096)
         c.close()
     return 0
@@ -454,11 +460,17 @@ assert rc4 == 0
   const evOk = buildSelftestEventFromFile(statsOk, { stage: 'build', issue: 304, builder: 'opencode', run_id: 10, run_attempt: 1 }, { expected: true });
   assert.equal(validateEvent(evOk).ok, true);
   assert.equal(evOk.detail.stats_status, 'ok');
-  assert.equal(evOk.detail.calls, 3);
-  assert.equal(evOk.detail.pass_count, 1);
+  assert.equal(evOk.detail.calls, 6);
+  assert.equal(evOk.detail.timeout_count, 2);
+  assert.equal(evOk.detail.pending_count, 3);
+  assert.match(run.stderr, /待复核 test-file test\/worker.test.js \(TIMEOUT\)/);
+  assert.doesNotMatch(run.stderr, /retry[.]test[.]js/);
+  assert.doesNotMatch(JSON.stringify(evOk), /worker[.]test[.]js/);
+  assert.match(formatEventSummaryMarkdown([evOk]), /超时 2 次.*待复核 3 项.*末次快照=匹配/);
+  assert.equal(evOk.detail.pass_count, 2);
   assert.equal(evOk.detail.test_failed_count, 1);
   assert.equal(evOk.detail.busy_count, 1);
-  assert.equal(evOk.detail.total_duration_ms, 425);
+  assert.equal(evOk.detail.total_duration_ms, 1445);
   assert.equal(evOk.detail.queue_wait_ms, 60);
   assert.equal(evOk.detail.by_op['js-check'].pass, 1);
   assert.equal(evOk.detail.by_op['test-file'].test_failed, 1);
@@ -841,4 +853,19 @@ test('CLI record-agent-events：正常写入自测/阶段/暂停事件，损坏�
   ], { encoding: 'utf8' });
   assert.equal(degraded.status, 0, degraded.stderr);
   assert.match(degraded.stderr, /降级忽略/);
+});
+
+test('自测摘要区分准入降级、零调用和超时后的末次成功，不回显任意降级原文', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'selftest-feedback-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'stats.json');
+  function render(stats) {
+    writeFileSync(file, JSON.stringify(stats));
+    return formatEventSummaryMarkdown([buildSelftestEventFromFile(file, { stage: 'revise' })]);
+  }
+  assert.match(render({ status: 'fallback_plain', fallback_reason: 'WORKFLOW_DIGEST_MISMATCH' }), /未执行自测.*工作流摘要不匹配/);
+  assert.doesNotMatch(render({ status: 'fallback_plain', fallback_reason: 'untrusted_input' }), /untrusted_input/);
+  assert.match(render({ status: 'no_calls' }), /未执行自测/);
+  assert.match(render({ status: 'ok', calls: 8, pass_count: 7, timeout_count: 1, pending_count: 1,
+    verify_snapshot: 'MATCH', last_category: 'PASS' }), /超时 1 次.*待复核 1 项.*末次快照=匹配.*pass=7/);
 });
