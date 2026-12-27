@@ -927,12 +927,20 @@ def check_r4_inputs(wd, paths):
             raise ValueError(f"第四轮材料为空：sota/{name}")
 
 
+def council_program(args):
+    program = list(args)
+    while program and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", program[0], re.S):
+        program.pop(0)
+    if program and program[0] in ("bash", "/bin/bash", "sh", "/bin/sh"):
+        program.pop(0)
+    return program[0] if program else ""
+
+
 def council_context_problem(command, cwd, r4_dir=None):
     """在席位启动前检查内联输入体量，避免插件摘要不可用时静默截掉尾部证据。"""
     try:
         if r4_dir and COUNCIL_ENTRY in command:
-            lexer = shlex.shlex(command.strip(), posix=True, punctuation_chars=";&|\n")
-            lexer.commenters = ""
+            lexer = shlex.shlex(command.strip(), posix=True, punctuation_chars=";&|()<>\n")
             lexer.whitespace = " \t\r"
             lexer.whitespace_split = True
             args = list(lexer)
@@ -944,17 +952,30 @@ def council_context_problem(command, cwd, r4_dir=None):
     if len(args) > 3 and args[0] == "cd" and args[2] == "&&":
         cwd = str(Path(cwd) / args[1])
         args = args[3:]
-    if r4_dir and any(arg == COUNCIL_ENTRY or arg.endswith("/" + COUNCIL_ENTRY) for arg in args):
-        if any(re.fullmatch(r"[;&|\n]+", arg) for arg in args):
-            return "第四轮请将预检和正式派发拆开执行，每次单独调用讨论组入口。"
-    program = list(args)
-    while program and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", program[0], re.S):
-        program.pop(0)
-    if program and program[0] in ("bash", "/bin/bash", "sh", "/bin/sh"):
-        program.pop(0)
-    if not program or not (program[0] == COUNCIL_ENTRY or program[0].endswith("/" + COUNCIL_ENTRY)):
+    if r4_dir and COUNCIL_ENTRY in command:
+        # 只核对直接、字面量派发；不尝试求值 shell 表达式。
+        segments = [[]]
+        for arg in args:
+            if re.fullmatch(r"[;&|()\n]+", arg):
+                segments.append([])
+            else:
+                segments[-1].append(arg)
+        for segment in segments:
+            prog = council_program(segment)
+            direct = prog == COUNCIL_ENTRY or prog.endswith("/" + COUNCIL_ENTRY)
+            if not direct and not ((Path(prog).name in _COMMAND_WRAPPERS | {"timeout"} or prog.startswith("-")) and
+                                   any(COUNCIL_ENTRY in token for token in segment)):
+                continue
+            if len(segments) > 1:
+                return "第四轮请将预检和正式派发拆开执行，每次单独调用讨论组入口。"
+            if not direct:
+                return "第四轮请直接调用讨论组入口，不要使用 env 或其他包装命令。"
+            if any("$" in token or "`" in token for token in segment):
+                return "第四轮请使用字面量任务和显式 --context-file，不使用动态展开。"
+    program = council_program(args)
+    if program != COUNCIL_ENTRY and not program.endswith("/" + COUNCIL_ENTRY):
         return None
-    if "--check" in args or "--plan-only" in args:
+    if ("--check" in args or "--plan-only" in args) and not (r4_dir and "--collect" in args):
         return None
     total = len(command.encode("utf-8"))
     contents = {}

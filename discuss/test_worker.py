@@ -2233,6 +2233,16 @@ class CouncilContextDelivery(unittest.TestCase):
             large = dispatch + " --context-file large.md"
             (Path(tmp) / "large.md").write_bytes(b"x" * 32768)
             self.assertIn("32 KiB", guard(large)["permissionDecisionReason"])
+            (Path(tmp) / "sota").mkdir()
+            for name in worker.R4_MATERIALS:
+                (Path(tmp) / "sota" / name).write_text("材料")
+            full = dispatch + " " + " ".join("--context-file sota/" + n for n in worker.R4_MATERIALS)
+            for cmd in (check + " 2>&1", full + " '核对正文' 2>&1", "grep -n scripts/council-run.sh CLAUDE.md | head -5"):
+                self.assertNotIn("permissionDecision", guard(cmd))
+            commented = full.replace("--context-file sota/r4-evidence.md", "# --context-file sota/r4-evidence.md")
+            self.assertIn("r4-evidence", guard(commented)["permissionDecisionReason"])
+            self.assertIn("直接调用", guard("env " + dispatch)["permissionDecisionReason"])
+            self.assertIn("字面量", guard(full + ' "$(cat large.md)"')["permissionDecisionReason"])
             for sep in (" && ", ";", "\n"):
                 for cmd in (dispatch, large):
                     result = guard(check + sep + cmd)
