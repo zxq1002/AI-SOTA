@@ -980,7 +980,6 @@ def _scan_r4_shell(command):
         elif ch == "\\":
             stripped.append(ch)
             escaped = True
-            at_word_start = False
         elif ch in ("'", '"'):
             stripped.append(ch)
             quote = ch

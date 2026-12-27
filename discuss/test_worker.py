@@ -2245,12 +2245,21 @@ class CouncilContextDelivery(unittest.TestCase):
                 full + r' "核对 \$100 与 \`code\`"',
                 full + " '核对' # $100",
                 dispatch + " \\\n  --context-file sota/r4-brief.md \\\n  --context-file sota/r4-body.md \\\n  --context-file sota/r4-evidence.md '核对正文'",
+                full + " topic#1",
+                full + " topic\\\n#1",
+                full + r" \#1",
                 "grep -n scripts/council-run.sh CLAUDE.md | head -5",
                 'grep -n "$PAT" scripts/council-run.sh | head -5',
             ):
                 self.assertNotIn("permissionDecision", guard(cmd), cmd)
-            commented = full.replace("--context-file sota/r4-evidence.md", "# --context-file sota/r4-evidence.md")
-            self.assertIn("r4-evidence", guard(commented)["permissionDecisionReason"])
+            for commented in (
+                full.replace("--context-file sota/r4-evidence.md", "# --context-file sota/r4-evidence.md"),
+                full.replace("--context-file sota/r4-evidence.md", "\\\n# --context-file sota/r4-evidence.md"),
+                full.replace("--context-file sota/r4-evidence.md", "\\\n\\\n# --context-file sota/r4-evidence.md"),
+            ):
+                result = guard(commented)
+                self.assertEqual(result["permissionDecision"], "deny", commented)
+                self.assertIn("r4-evidence", result["permissionDecisionReason"], commented)
             self.assertIn("直接调用", guard("env " + dispatch)["permissionDecisionReason"])
             for expanded in (
                 full + ' "$(cat large.md)"',
