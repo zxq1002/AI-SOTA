@@ -41,7 +41,9 @@ function hostRuntimeNote(state) {
     lines.push('尚未收到执行器心跳，执行器部署默认宿主模型未知（仅 v1 或未指定宿主模型时回退）；运行中议题当前宿主与会话报告不可用。');
     return lines.join(' ');
   }
-  lines.push(`执行器部署默认宿主模型：${parts.defaultModel || '未固定，沿用 CLI 默认'}${parts.legacy ? '（旧版执行器）' : ''}（仅 v1 或未指定宿主模型时回退）。`);
+  lines.push(parts.legacy
+    ? `部署默认宿主模型（旧版执行器）：${parts.defaultModel || '未固定，沿用 CLI 默认'}（仅 v1 或未指定宿主模型时回退）。`
+    : `执行器部署默认宿主模型：${parts.defaultModel || '未固定，沿用 CLI 默认'}（仅 v1 或未指定宿主模型时回退）。`);
   if (parts.legacy) {
     lines.push('旧版执行器未上报宿主作用域，不显示未绑定作用域的最近会话模型。');
   } else if (parts.topicActive) {
