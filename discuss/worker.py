@@ -5291,6 +5291,7 @@ def _open_workdir_identity_chain(wd):
         except ValueError:
             rel = None
         if rel is not None and len(rel.parts) == 2 and rel.parts[0] == "debates":
+            base_fd = None
             try:
                 if HOME_FD is not None:
                     base_fd = os.dup(HOME_FD)
@@ -5299,11 +5300,18 @@ def _open_workdir_identity_chain(wd):
                 cur = base_fd
                 for label, name in (("debates", "debates"), ("wd", rel.parts[1]), ("input", "input")):
                     nfd = os.open(name, _DIR_FLAGS, dir_fd=cur)
-                    os.close(cur)
+                    if base_fd is not None:
+                        os.close(base_fd)
+                        base_fd = None
+                    chain.append((label, nfd))
                     cur = nfd
-                    chain.append((label, cur))
                 return chain
             except OSError as e:
+                if base_fd is not None:
+                    try:
+                        os.close(base_fd)
+                    except OSError:
+                        pass
                 for _, fd in chain:
                     try:
                         os.close(fd)
