@@ -1102,9 +1102,17 @@ def _context_pre_research_wds(cwd, r4_dir=None):
         candidates.append(cwd)
         try:
             cwd_path = Path(cwd)
+            debates_dir = None
             if HOME.is_absolute() and cwd_path.resolve() == Path(HOME).resolve():
-                for name in safe_subdirs(HOME, "debates"):
-                    candidates.append(str(Path(HOME) / "debates" / name))
+                debates_dir = Path(HOME) / "debates"
+            elif cwd_path.is_absolute():
+                # 生产 hook 经 sudo 启动时可能不继承 DISCUSS_HOME（HOME 为空）：
+                # 仍把 cwd/debates/* 的工作副本纳入 inode 目标，避免符号链接逃逸。
+                debates_dir = cwd_path / "debates"
+            if debates_dir is not None and debates_dir.is_dir():
+                for entry in os.scandir(debates_dir):
+                    if entry.is_dir(follow_symlinks=False):
+                        candidates.append(entry.path)
         except (OSError, RuntimeError):
             pass
     seen, result = set(), []
@@ -4628,11 +4636,18 @@ def pre_research_mode(t):
 
 
 def validate_claimed_pre_research(t):
-    """校验 Worker 领取载荷中的预研模式与人工底稿；缺失字段兼容旧站点（none）。"""
+    """校验 Worker 领取载荷中的预研模式与人工底稿；缺失字段兼容旧站点（none）。
+    仅常规讨论议题可携预研材料；非讨论任务携带任何模式或正文载荷均 Fail-Closed。"""
+    if not isinstance(t, dict):
+        raise RuntimeError("议题领取数据无效")
     mode = pre_research_mode(t)
+    if t.get("kind") not in (None, "", "discussion"):
+        if mode != "none" or t.get("preResearch") is not None:
+            raise RuntimeError("仅常规讨论议题支持人工预研材料，非讨论任务不得携带预研载荷")
+        return None
     if mode == "none":
         return None
-    payload = t.get("preResearch") if isinstance(t, dict) else None
+    payload = t.get("preResearch")
     if not isinstance(payload, dict):
         raise RuntimeError("人工预研领取载荷缺失或格式错误")
     if payload.get("mode") not in (None, "manual"):
@@ -5614,7 +5629,10 @@ def _reject_pre_research_paths(wd, raw, label, pinned_path=None, *, reject_input
                 raise RuntimeError(f"{label}不得引用 input/ 下的预研输入或议题材料：{raw}")
         for path in (cand, os.path.realpath(cand)):
             norm = os.path.normpath(path)
+            norm_parts = Path(norm).parts
             if norm == wd_pin_abs or (pinned_abs is not None and norm == pinned_abs):
+                raise RuntimeError(f"{label}不得直接引用预研底稿 input/pre-research.md；请宿主先独立核验并提炼到 sota/r*-brief.md 与 sota/r*-evidence.md，送审仍须遵守 32 KiB 上限")
+            if len(norm_parts) >= 2 and norm_parts[-2:] == ("input", "pre-research.md"):
                 raise RuntimeError(f"{label}不得直接引用预研底稿 input/pre-research.md；请宿主先独立核验并提炼到 sota/r*-brief.md 与 sota/r*-evidence.md，送审仍须遵守 32 KiB 上限")
             if norm.startswith(model_root + os.sep) and os.path.basename(norm) == "pre-research.md":
                 raise RuntimeError(f"{label}不得直接引用预研底稿 input/pre-research.md；请宿主先独立核验并提炼到 sota/r*-brief.md 与 sota/r*-evidence.md，送审仍须遵守 32 KiB 上限")
@@ -6160,24 +6178,60 @@ def _install_locked_clause_dir_existing(new_dir, expected_files):
         os.close(nfd)
 
 
+def _cleanup_publish_temp_links(pfd, target_name, label):
+    """清理本函数崩溃残留的本目标临时链接；未知硬链接与非普通文件仍拒绝。"""
+    pattern = re.compile(rf"^\.{re.escape(target_name)}\.\d+\.[0-9a-f]{{12}}\.tmp$")
+    try:
+        with os.scandir(pfd) as it:
+            names = sorted(entry.name for entry in it if pattern.fullmatch(entry.name))
+    except OSError as e:
+        raise RuntimeError(f"{label}发布临时文件无法检查：{e}") from None
+    try:
+        tst = os.stat(target_name, dir_fd=pfd, follow_symlinks=False)
+    except FileNotFoundError:
+        tst = None
+    target_info = None
+    if tst is not None:
+        if not stat.S_ISREG(tst.st_mode):
+            raise RuntimeError(f"{label}目标不是普通文件")
+        target_info = (tst.st_dev, tst.st_ino)
+    for name in names:
+        try:
+            st = os.stat(name, dir_fd=pfd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"{label}发布临时文件不是普通文件")
+        same_target = target_info is not None and (st.st_dev, st.st_ino) == target_info
+        if not same_target and st.st_nlink != 1:
+            raise RuntimeError(f"{label}发布临时文件存在无法识别的多重链接")
+        try:
+            os.unlink(name, dir_fd=pfd)
+        except FileNotFoundError:
+            pass
+    return target_info
+
+
 def _publish_json_no_clobber(path, expected, label):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if os.path.lexists(path):
-        actual = _read_private_json_path(path, label)
-        if actual != expected:
-            raise RuntimeError(f"{label}目标已存在且内容冲突")
-        return
-    payload = json.dumps(expected, ensure_ascii=False).encode("utf-8")
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
     # 直接用父目录 fd 写临时文件，避免路径二次解析。
     pfd = os.open(path.parent, _DIR_FLAGS)
     try:
+        if _cleanup_publish_temp_links(pfd, path.name, label) is not None:
+            actual = _read_private_json_path(path, label)
+            if actual != expected:
+                raise RuntimeError(f"{label}目标已存在且内容冲突")
+            return
+        payload = json.dumps(expected, ensure_ascii=False).encode("utf-8")
         _write_stage_file(pfd, tmp.name, payload)
         try:
             try:
                 os.link(tmp.name, path.name, src_dir_fd=pfd, dst_dir_fd=pfd, follow_symlinks=False)
             except FileExistsError:
+                # 并发发布者可能已成功写入目标；先清理其崩溃残留的临时链接再核验内容。
+                _cleanup_publish_temp_links(pfd, path.name, label)
                 actual = _read_private_json_path(path, label)
                 if actual != expected:
                     raise RuntimeError(f"{label}目标已存在且内容冲突") from None
@@ -6222,25 +6276,77 @@ def _validate_checkpoint_shape(data, label):
     return data
 
 
-def _migrate_keyed_index(path, legacy_key, new_key, label, *, marker=False):
+def _json_state_digest(value):
+    payload = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _legacy_migration_marker_path(new_hash):
+    return STATE_DIR / "legacy-resubmit-migrations" / f"{new_hash}.json"
+
+
+def _read_legacy_migration_marker(new_hash):
+    path = _legacy_migration_marker_path(new_hash)
+    if not os.path.lexists(path):
+        return None
+    return _read_private_json_path(path, "存量重提迁移进度记录")
+
+
+def _write_legacy_migration_marker(marker):
+    directory = _legacy_migration_marker_path(marker["newHash"]).parent
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(directory, 0o700)
+    except OSError:
+        pass
+    path = _legacy_migration_marker_path(marker["newHash"])
+    _write_private_file_atomic(path, json.dumps(marker, ensure_ascii=False).encode("utf-8"), 0o600)
+
+
+def _clear_legacy_migration_marker(new_hash):
+    path = _legacy_migration_marker_path(new_hash)
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        return
+    try:
+        pfd = os.open(path.parent, _DIR_FLAGS)
+        try:
+            os.fsync(pfd)
+        finally:
+            os.close(pfd)
+    except OSError:
+        pass
+
+
+def _validate_digest_map(value, label, *, digest_keys=False):
+    if not isinstance(value, dict):
+        raise RuntimeError(f"{label}格式错误")
+    for key, digest in value.items():
+        if not isinstance(key, str) or not key:
+            raise RuntimeError(f"{label}键名无效")
+        if digest_keys and not re.fullmatch(r"[0-9a-f]{64}", key):
+            raise RuntimeError(f"{label}键摘要无效")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise RuntimeError(f"{label}摘要无效")
+    return value
+
+
+def _migrate_keyed_index(path, legacy_key, new_key, label):
     path = Path(path)
     if not os.path.lexists(path):
-        return
+        return False, None
     data = _read_private_json_path(path, label)
     if not isinstance(data, dict):
         raise RuntimeError(f"{label}格式错误")
-    if marker:
-        if legacy_key in data:
-            if new_key not in data or data[new_key] != data[legacy_key]:
-                raise RuntimeError(f"{label}缺少已迁移目标键或内容冲突")
-        return
     if legacy_key not in data:
-        return
+        return False, None
     value = json.loads(json.dumps(data[legacy_key]))
     if new_key in data and data[new_key] != value:
         raise RuntimeError(f"{label}目标键已存在且内容冲突")
     data[new_key] = value
     _write_private_file_atomic(path, json.dumps(data, ensure_ascii=False).encode("utf-8"), 0o600)
+    return True, value
 
 
 def _cleanup_keyed_index(path, legacy_key, label):
@@ -6268,20 +6374,12 @@ def _file_state_paths(topic, legacy_key, new_key):
     ]
 
 
-def _migrate_file_state(old_path, new_path, label, *, marker=False):
+def _migrate_file_state(old_path, new_path, label):
     if not os.path.lexists(old_path):
-        if marker and os.path.lexists(new_path):
-            _read_private_json_path(new_path, label)
-        return
+        return False, None
     old = _read_private_json_path(old_path, label)
-    if marker:
-        if not os.path.lexists(new_path):
-            raise RuntimeError(f"{label}缺少已迁移目标文件")
-        actual = _read_private_json_path(new_path, label)
-        if actual != old:
-            raise RuntimeError(f"{label}目标文件内容冲突")
-        return
     _publish_json_no_clobber(new_path, old, label)
+    return True, old
 
 
 def _cleanup_file_state(old_path):
@@ -6305,6 +6403,68 @@ def _cleanup_locked_clause_dir(directory):
         os.close(pfd)
 
 
+def _derived_legacy_sha_map(new_files, legacy_key):
+    """从新键目标固定条文记录反推旧键摘要映射；用于旧目录部分清理后的续完校验。"""
+    derived = {}
+    for name, value in new_files.items():
+        if not re.fullmatch(r"[1-9]\d*\.json", name):
+            continue
+        record = json.loads(json.dumps(value))
+        record["topic"] = legacy_key
+        record["sha256"] = locked_clause_digest(record)
+        derived[record["sha256"]] = value["sha256"]
+    return derived
+
+
+def _verify_legacy_cleanup_remnants(old_locked, legacy_key, new_key, new_files, locked_digests):
+    """崩溃续完清理前核对旧目录仍存在的条目：与目标一致才可删除，真实冲突 Fail-Closed。"""
+    old_locked = Path(old_locked)
+    if not os.path.lexists(old_locked):
+        return
+    try:
+        dfd = os.open(old_locked, _DIR_FLAGS)
+    except OSError as e:
+        raise RuntimeError(f"待清理旧固定条文目录无法安全打开：{e}") from None
+    try:
+        with os.scandir(dfd) as it:
+            names = sorted(entry.name for entry in it)
+        for name in names:
+            try:
+                value = _read_private_json_fd(dfd, name, f"待清理旧固定条文 {name}")
+            except RuntimeError as e:
+                raise RuntimeError(f"待清理旧固定条文损坏或不可读：{name}（{e}）") from None
+            if name in ("claim.json", "strategy-switch.json"):
+                if new_files is None or new_files.get(name) != value:
+                    raise RuntimeError(f"待清理旧固定条文 {name} 与迁移目标冲突")
+                continue
+            match = re.fullmatch(r"([1-9]\d*)\.json", name)
+            if not match or str(int(match.group(1))) != match.group(1):
+                raise RuntimeError(f"待清理旧固定条文目录包含未知条目：{name}")
+            version = int(match.group(1))
+            _validate_locked_clause_record(value, legacy_key, version)
+            converted = json.loads(json.dumps(value))
+            converted["topic"] = new_key
+            converted["sha256"] = locked_clause_digest(converted)
+            digest = _json_state_digest(converted)
+            if (new_files is None or name not in new_files
+                    or _json_state_digest(new_files[name]) != digest
+                    or locked_digests.get(name) != digest):
+                raise RuntimeError(f"待清理旧固定条文 {name} 与迁移目标冲突")
+    finally:
+        os.close(dfd)
+
+
+def _migrate_cleanup_legacy(t, legacy_key, new_key, old_locked, old_checkpoint, index_files, file_states, new_hash):
+    _cleanup_locked_clause_dir(old_locked)
+    if os.path.lexists(old_checkpoint):
+        os.unlink(old_checkpoint)
+    for path, label in index_files:
+        _cleanup_keyed_index(path, legacy_key, label)
+    for old_path, _, _ in file_states:
+        _cleanup_file_state(old_path)
+    _clear_legacy_migration_marker(new_hash)
+
+
 def migrate_legacy_resubmit_state(t):
     """存量已绑定执行目录且 resubmits>0 的议题一次性迁移旧键私有状态；新版重提清空 workdir，不触发。"""
     resubmits = _topic_resubmits(t)
@@ -6326,17 +6486,21 @@ def migrate_legacy_resubmit_state(t):
         return False
     if (not isinstance(meta, dict) or meta.get("id") != t.get("id") or meta.get("publicId") != t.get("publicId")):
         return False
-    if "resubmits" in meta:
-        if type(meta.get("resubmits")) is int and meta.get("resubmits") == resubmits:
-            marker = True
-        else:
-            return False
-    else:
-        marker = False
     legacy_key = f"{t['id']}:{t['publicId']}"
     new_key = f"{t['id']}:{t['publicId']}:r{resubmits}"
     legacy_hash = hashlib.sha256(legacy_key.encode()).hexdigest()
     new_hash = hashlib.sha256(new_key.encode()).hexdigest()
+    marker_path = _legacy_migration_marker_path(new_hash)
+    marker_exists = os.path.lexists(marker_path)
+    has_resubmits = "resubmits" in meta
+    if has_resubmits:
+        if type(meta.get("resubmits")) is not int or meta.get("resubmits") != resubmits:
+            return False
+        # 无私有迁移进度标记的已标记同代目录属于新版重提后的正常重领；
+        # 不得据此把旧代残留状态当成未完成迁移去比对或清理。
+        if not marker_exists:
+            return False
+    marker = _read_legacy_migration_marker(new_hash) if marker_exists else None
     old_locked = STATE_DIR / "locked-clauses" / legacy_hash
     new_locked = STATE_DIR / "locked-clauses" / new_hash
     old_checkpoint = STATE_DIR / "council-checkpoints" / f"{legacy_hash}.json"
@@ -6347,72 +6511,134 @@ def migrate_legacy_resubmit_state(t):
         (_snapshot_index(), "送审快照记录"),
     ]
     file_states = _file_state_paths(t, legacy_key, new_key)
-    if not marker:
-        expected_locked = None
+    if marker is None:
         sha_map = {}
+        locked_digests = {}
+        had_locked = False
         old_files = _scan_locked_clause_dir(old_locked, legacy_key)
         if old_files is not None:
+            had_locked = True
             expected_locked, sha_map = _convert_locked_clause_files(old_files, legacy_key, new_key)
             if not _publish_locked_clause_dir(new_locked, expected_locked):
                 _install_locked_clause_dir_existing(new_locked, expected_locked)
             installed = _scan_locked_clause_dir(new_locked, new_key)
             if installed is None or any(installed.get(k) != v for k, v in expected_locked.items()):
                 raise RuntimeError("固定条文目标目录迁移后复核不一致")
+            locked_digests = {name: _json_state_digest(value) for name, value in expected_locked.items()}
+        checkpoint_digest = None
         if os.path.lexists(old_checkpoint):
             old_cp = _validate_checkpoint_shape(_read_private_json_path(old_checkpoint, "Council 断点记录"), "Council 断点记录")
             expected_cp = _convert_council_checkpoints(old_cp, sha_map)
             _publish_json_no_clobber(new_checkpoint, expected_cp, "Council 断点记录")
+            actual_cp = _validate_checkpoint_shape(_read_private_json_path(new_checkpoint, "Council 断点记录"), "Council 断点记录")
+            if actual_cp != expected_cp:
+                raise RuntimeError("Council 断点记录迁移后复核不一致")
+            checkpoint_digest = _json_state_digest(expected_cp)
+        elif os.path.lexists(new_checkpoint):
+            _validate_checkpoint_shape(_read_private_json_path(new_checkpoint, "Council 断点记录"), "Council 断点记录")
+        index_digests = {}
         for path, label in index_files:
-            _migrate_keyed_index(path, legacy_key, new_key, label)
+            migrated, value = _migrate_keyed_index(path, legacy_key, new_key, label)
+            if migrated:
+                index_digests[label] = _json_state_digest(value)
+        file_digests = {}
         for old_path, new_path, label in file_states:
-            _migrate_file_state(old_path, new_path, label)
-        updated = dict(meta)
-        updated["resubmits"] = resubmits
-        _safe_replace_write(wd, "sota", "topic.json", data=json.dumps(updated, ensure_ascii=False))
+            migrated, value = _migrate_file_state(old_path, new_path, label)
+            if migrated:
+                file_digests[label] = _json_state_digest(value)
+        marker = {
+            "version": 1,
+            "topicId": t["id"],
+            "publicId": t["publicId"],
+            "resubmits": resubmits,
+            "legacyKey": legacy_key,
+            "newKey": new_key,
+            "newHash": new_hash,
+            "hadLocked": had_locked,
+            "lockedDigests": locked_digests,
+            "lockedShaMap": sha_map,
+            "checkpointDigest": checkpoint_digest,
+            "indexDigests": index_digests,
+            "fileDigests": file_digests,
+        }
+        # 第 1 步全部目标写入并复核完成后才登记私有迁移进度标记，再进入第 2 步。
+        _write_legacy_migration_marker(marker)
     else:
-        # 第 2 步后崩溃续完：目标必须自洽完整；旧数据仍可核对时须一致，随后幂等清理残留旧键。
-        old_files = None
-        try:
-            old_files = _scan_locked_clause_dir(old_locked, legacy_key)
-        except RuntimeError:
-            old_files = None  # 第 3 步清理中途可能已删去部分旧文件
+        if (not isinstance(marker, dict) or marker.get("version") != 1
+                or marker.get("topicId") != t.get("id") or marker.get("publicId") != t.get("publicId")
+                or marker.get("resubmits") != resubmits or marker.get("legacyKey") != legacy_key
+                or marker.get("newKey") != new_key or marker.get("newHash") != new_hash
+                or type(marker.get("hadLocked")) is not bool):
+            raise RuntimeError("存量重提迁移进度记录损坏或与议题不一致")
+        had_locked = marker["hadLocked"]
+        locked_digests = _validate_digest_map(marker.get("lockedDigests"), "存量重提迁移进度固定条文摘要")
+        sha_map = _validate_digest_map(marker.get("lockedShaMap"), "存量重提迁移进度固定条文映射", digest_keys=True)
+        index_digests = _validate_digest_map(marker.get("indexDigests"), "存量重提迁移进度索引摘要")
+        file_digests = _validate_digest_map(marker.get("fileDigests"), "存量重提迁移进度状态摘要")
+        checkpoint_digest = marker.get("checkpointDigest")
+        if checkpoint_digest is not None and (not isinstance(checkpoint_digest, str)
+                                               or not re.fullmatch(r"[0-9a-f]{64}", checkpoint_digest)):
+            raise RuntimeError("存量重提迁移进度断点摘要无效")
+        if not had_locked and locked_digests:
+            raise RuntimeError("存量重提迁移进度固定条文摘要与状态不一致")
         new_files = _scan_locked_clause_dir(new_locked, new_key)
-        if os.path.lexists(old_locked) and new_files is None:
+        if had_locked and new_files is None:
             raise RuntimeError("固定条文已迁移目标目录缺失")
-        sha_map = {}
-        if old_files is not None:
-            expected_locked, sha_map = _convert_locked_clause_files(old_files, legacy_key, new_key)
-            if new_files is None:
-                raise RuntimeError("固定条文已迁移目标目录缺失")
-            if any(new_files.get(k) != v for k, v in expected_locked.items()):
-                raise RuntimeError("固定条文已迁移目标内容不一致")
         if new_files is not None:
-            _scan_locked_clause_dir(new_locked, new_key)
-        if os.path.lexists(old_checkpoint):
-            old_cp = _validate_checkpoint_shape(_read_private_json_path(old_checkpoint, "Council 断点记录"), "Council 断点记录")
+            if any(new_files.get(name) is None or _json_state_digest(new_files[name]) != digest
+                   for name, digest in locked_digests.items()):
+                raise RuntimeError("固定条文已迁移目标内容冲突")
+            derived = _derived_legacy_sha_map(new_files, legacy_key)
+            for old_sha, new_sha in sha_map.items():
+                if derived.get(old_sha) != new_sha:
+                    raise RuntimeError("固定条文目标目录与迁移进度摘要映射不一致")
+        elif locked_digests:
+            raise RuntimeError("固定条文已迁移目标目录缺失")
+        _verify_legacy_cleanup_remnants(old_locked, legacy_key, new_key, new_files, locked_digests)
+        if checkpoint_digest is not None:
             if not os.path.lexists(new_checkpoint):
                 raise RuntimeError("Council 断点目标文件缺失")
-            if sha_map:
-                expected_cp = _convert_council_checkpoints(old_cp, sha_map)
-                actual_cp = _validate_checkpoint_shape(_read_private_json_path(new_checkpoint, "Council 断点记录"), "Council 断点记录")
-                if actual_cp != expected_cp:
+            actual_cp = _validate_checkpoint_shape(_read_private_json_path(new_checkpoint, "Council 断点记录"), "Council 断点记录")
+            if _json_state_digest(actual_cp) != checkpoint_digest:
+                raise RuntimeError("Council 断点目标内容冲突")
+            if os.path.lexists(old_checkpoint):
+                old_cp = _validate_checkpoint_shape(_read_private_json_path(old_checkpoint, "Council 断点记录"), "Council 断点记录")
+                if actual_cp != _convert_council_checkpoints(old_cp, sha_map):
                     raise RuntimeError("Council 断点目标内容冲突")
-            else:
-                _validate_checkpoint_shape(_read_private_json_path(new_checkpoint, "Council 断点记录"), "Council 断点记录")
         elif os.path.lexists(new_checkpoint):
             _validate_checkpoint_shape(_read_private_json_path(new_checkpoint, "Council 断点记录"), "Council 断点记录")
         for path, label in index_files:
-            _migrate_keyed_index(path, legacy_key, new_key, label, marker=True)
+            digest = index_digests.get(label)
+            if digest is None:
+                continue
+            if not os.path.lexists(path):
+                raise RuntimeError(f"{label}缺少已迁移目标键")
+            data = _read_private_json_path(path, label)
+            if (not isinstance(data, dict) or new_key not in data
+                    or _json_state_digest(data[new_key]) != digest):
+                raise RuntimeError(f"{label}目标键缺失或内容冲突")
+            if legacy_key in data and _json_state_digest(data[legacy_key]) != digest:
+                raise RuntimeError(f"{label}旧键与目标键内容冲突")
         for old_path, new_path, label in file_states:
-            _migrate_file_state(old_path, new_path, label, marker=True)
-    # 只有前两步全部成功（或崩溃续完复核通过）后才清理旧键。
-    _cleanup_locked_clause_dir(old_locked)
-    if os.path.lexists(old_checkpoint):
-        os.unlink(old_checkpoint)
-    for path, label in index_files:
-        _cleanup_keyed_index(path, legacy_key, label)
-    for old_path, _, _ in file_states:
-        _cleanup_file_state(old_path)
+            digest = file_digests.get(label)
+            if digest is None:
+                continue
+            if not os.path.lexists(new_path):
+                raise RuntimeError(f"{label}缺少已迁移目标文件")
+            actual = _read_private_json_path(new_path, label)
+            if _json_state_digest(actual) != digest:
+                raise RuntimeError(f"{label}目标文件内容冲突")
+            if os.path.lexists(old_path):
+                old = _read_private_json_path(old_path, label)
+                if old != actual:
+                    raise RuntimeError(f"{label}旧文件与目标文件内容冲突")
+    # 第 2 步：仅在目标全部核验通过后原子标记 topic.json。
+    if "resubmits" not in meta:
+        updated = dict(meta)
+        updated["resubmits"] = resubmits
+        _safe_replace_write(wd, "sota", "topic.json", data=json.dumps(updated, ensure_ascii=False))
+    # 第 3 步：幂等清理旧键，全部完成后清除私有迁移进度标记。
+    _migrate_cleanup_legacy(t, legacy_key, new_key, old_locked, old_checkpoint, index_files, file_states, new_hash)
     return True
 
 
@@ -11126,8 +11352,11 @@ class Worker:
         data = t.get("interpretation") or {}
         self.interpretation = data
         self.reset_host_runtime()
-        runner = self.interpretation_runner()
         try:
+            self.pre_research_mode = pre_research_mode(t)
+            self.pre_research = validate_claimed_pre_research(t)
+            _topic_resubmits(t)
+            runner = self.interpretation_runner()
             if not isinstance(runner, dict):
                 raise RuntimeError("站点未提供冻结的翻译解读执行器绑定")
             wd = ensure_workdir(t)
@@ -11244,6 +11473,7 @@ class Worker:
             with self._state_lock():
                 self.interpretation = None
                 self.model_config, self.seats_file = None, None
+                self.pre_research, self.pre_research_mode = None, "none"
                 self.topic = None
                 self.state, self.message = "idle", "空闲，等待议题"
                 self._reset_host_runtime_locked()
