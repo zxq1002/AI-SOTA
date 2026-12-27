@@ -396,6 +396,20 @@ jobs:
           include-hidden-files: true
           retention-days: 30
 
+      - name: 上传 Builder 失败诊断日志
+        if: failure()
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tri-agent-builder-diagnostics-${{ github.run_attempt }}
+          path: |
+            .tri-agent/builder.out.log
+            .tri-agent/builder.out
+            .tri-agent/prompt.md
+          if-no-files-found: ignore
+          include-hidden-files: true
+          retention-days: 30
+
   publish:
     name: publish PR
     needs: [prepare, build]
@@ -714,6 +728,20 @@ jobs:
             .tri-agent/no-changes-reason.txt
             .tri-agent/prompt.md
           if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 30
+
+      - name: 上传 CI 自修 Builder 失败诊断日志
+        if: failure()
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tri-agent-ci-fix-diagnostics-${{ github.run_attempt }}
+          path: |
+            .tri-agent/cifix.out.log
+            .tri-agent/cifix.out
+            .tri-agent/prompt.md
+          if-no-files-found: ignore
           include-hidden-files: true
           retention-days: 30
 
@@ -1403,6 +1431,20 @@ jobs:
             .tri-agent/no-changes-reason.txt
             .tri-agent/prompt.md
           if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 30
+
+      - name: 上传修订 Builder 失败诊断日志
+        if: failure()
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tri-agent-revision-diagnostics-${{ github.run_attempt }}
+          path: |
+            .tri-agent/revise.out.log
+            .tri-agent/revise.out
+            .tri-agent/prompt.md
+          if-no-files-found: ignore
           include-hidden-files: true
           retention-days: 30
 

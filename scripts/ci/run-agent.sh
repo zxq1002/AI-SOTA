@@ -123,6 +123,19 @@ LOG="${OUT}.log"
 mkdir -p "$(dirname "$OUT")"
 : > "$LOG"
 
+print_log_excerpt() {
+  local max_lines="$1"
+  if [ ! -f "$LOG" ]; then
+    echo "日志不存在：${LOG}" >&2
+    return 0
+  fi
+  local bytes lines
+  bytes=$(wc -c < "$LOG" 2>/dev/null | tr -d '[:space:]')
+  lines=$(wc -l < "$LOG" 2>/dev/null | tr -d '[:space:]')
+  echo "日志：${LOG}（${lines:-0} 行，${bytes:-0} 字节），末尾 ${max_lines} 行：" >&2
+  tail -n "$max_lines" "$LOG" >&2 || true
+}
+
 resolve_builder_test_session_script() {
   local script_dir session_script=""
   script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -400,13 +413,13 @@ PY
     fi
   fi
   echo "${AGENT}（${BIN}）执行失败（退出码 ${code}），日志：${LOG}" >&2
-  tail -n 40 "$LOG" >&2 || true
+  print_log_excerpt 120
   exit "$code"
 fi
 
 if [ ! -s "$OUT" ]; then
-  echo "${AGENT}（${BIN}）未产生输出，日志：${LOG}" >&2
-  tail -n 40 "$LOG" >&2 || true
+  echo "EMPTY_OUTPUT：${AGENT}（${BIN}）退出码 0 但未产生最终输出（输出文件为空或不存在：${OUT}），日志：${LOG}" >&2
+  print_log_excerpt 120
   exit 1
 fi
 echo "${AGENT}（${ROLE}）执行完成：${OUT}"
