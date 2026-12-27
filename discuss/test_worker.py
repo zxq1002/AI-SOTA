@@ -2809,8 +2809,15 @@ class UnattendedExecution(unittest.TestCase):
             wd = worker.ensure_workdir({"id": 1, "publicId": "cleanup-error", "title": "t", "body": "b"})
             w = worker.Worker()
             w.topic = {"id": 1, "publicId": "cleanup-error"}
+            real_safe_unlink = worker.safe_unlink
+
+            def fail_result_unlink(path, *parts):
+                if parts == ("sota", "stages", "rev2.json"):
+                    raise OSError("unsafe directory")
+                return real_safe_unlink(path, *parts)
+
             with patch.object(w, "run_preflight"), patch.object(w, "report"), patch.object(w, "set_busy") as busy, \
-                 patch.object(worker, "safe_unlink", side_effect=OSError("unsafe directory")):
+                 patch.object(worker, "safe_unlink", side_effect=fail_result_unlink):
                 with self.assertRaises(OSError):
                     w.run_stage(wd, "rev2")
             self.assertEqual(busy.call_args_list[-1].args, (None,))
