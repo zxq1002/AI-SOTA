@@ -1881,6 +1881,21 @@ _STUCK_SCOPES = []
 _STUCK_LOCK = threading.Lock()
 
 
+def _is_process_control_exception(exc):
+    """SystemExit、KeyboardInterrupt 等进程控制异常必须原样传播，不得被普通清理异常吞掉。"""
+    return isinstance(exc, BaseException) and not isinstance(exc, Exception)
+
+
+def close_agent_scope(scope):
+    """关闭模型 cgroup；除进程控制异常和 IsolationBroken 外，回收异常按隔离未确认处理。"""
+    try:
+        scope.close()
+    except BaseException as exc:
+        if _is_process_control_exception(exc) or isinstance(exc, IsolationBroken):
+            raise
+        raise IsolationBroken(f"模型进程未能全部回收（cgroup {getattr(scope, 'name', '未知')}）：{exc}") from exc
+
+
 def assert_contained():
     """采用模型产物前确认没有未回收的模型进程（包括心跳线程等其他运行留下的）"""
     with _STUCK_LOCK:
@@ -11227,7 +11242,9 @@ class Worker:
                 try:
                     step()
                 except BaseException as exc:  # noqa: BLE001 — 清理异常不得阻断运行状态解除
-                    if cleanup_error is None or isinstance(exc, IsolationBroken):
+                    if (cleanup_error is None
+                            or (isinstance(exc, IsolationBroken) and not _is_process_control_exception(cleanup_error))
+                            or (_is_process_control_exception(exc) and not _is_process_control_exception(cleanup_error))):
                         cleanup_error = exc
 
             try:
@@ -11235,7 +11252,7 @@ class Worker:
                 cleanup_step(lambda: terminate_process(p, TERMINATE_GRACE_SEC)
                              if p and p.returncode is None else None)
                 if scope:
-                    cleanup_step(scope.close)
+                    cleanup_step(lambda: close_agent_scope(scope))
                 if research:
                     def cleanup_research():
                         research.closed.set()
@@ -11292,6 +11309,10 @@ class Worker:
                     self.actual_host_model = ""
                     self.actual_host_topic = ""
                     self.actual_host_stage = ""
+            if _is_process_control_exception(cleanup_error):
+                raise cleanup_error
+            if _is_process_control_exception(primary_error):
+                raise primary_error
             if cleanup_error is not None:
                 if isinstance(cleanup_error, IsolationBroken):
                     raise cleanup_error
@@ -11501,6 +11522,8 @@ class Worker:
                 seats = self.seat_usage_record(wd, stage, tag, started, ended, pre, post, res, code, archives)
             except (OSError, ValueError, KeyError, TypeError) as e:  # 采集失败不影响讨论
                 log(f"席位用量归属失败：{e}")
+        if self.cancel.is_set():
+            raise Cancelled()  # 取消路径不归档：席位采集若等到取消信号，首次写盘前即终止
         try:
             for name, data in (("preflight.txt", self.preflight_out), ("claude-usage-pre.json", pre),
                                ("claude-usage-post.json", post), ("host.json", json.dumps(host, ensure_ascii=False, indent=1)),
@@ -12090,14 +12113,16 @@ class Worker:
                 try:
                     step()
                 except BaseException as exc:  # noqa: BLE001 — 清理异常不得阻断运行状态解除
-                    if cleanup_error is None or isinstance(exc, IsolationBroken):
+                    if (cleanup_error is None
+                            or (isinstance(exc, IsolationBroken) and not _is_process_control_exception(cleanup_error))
+                            or (_is_process_control_exception(exc) and not _is_process_control_exception(cleanup_error))):
                         cleanup_error = exc
 
             try:
                 cleanup_step(lambda: terminate_process(p, TERMINATE_GRACE_SEC)
                              if p and p.returncode is None else None)
                 if scope:
-                    cleanup_step(scope.close)
+                    cleanup_step(lambda: close_agent_scope(scope))
                 if p:
                     for pipe in (p.stdout, p.stderr):
                         if pipe:
@@ -12109,6 +12134,10 @@ class Worker:
                     self.actual_host_model = ""
                     self.actual_host_topic = ""
                     self.actual_host_stage = ""
+            if _is_process_control_exception(cleanup_error):
+                raise cleanup_error
+            if _is_process_control_exception(primary_error):
+                raise primary_error
             if cleanup_error is not None:
                 if isinstance(cleanup_error, IsolationBroken):
                     raise cleanup_error

@@ -4763,18 +4763,23 @@ class HostRuntimeContract(unittest.TestCase):
             self.assertIsNone(w.activity)
 
             w = self.make_worker()
+            reports = []
 
             def cancel_during_archive(*args, **kwargs):
                 w.cancel.set()
                 return None
 
             with patch.object(w, "run_preflight"), patch.object(w, "claude_usage", return_value=None), \
-                    patch.object(w, "report"), \
+                    patch.object(w, "report", side_effect=lambda *a, **k: reports.append((a, k))), \
                     patch.object(worker.subprocess, "Popen", side_effect=FileNotFoundError("claude missing")), \
                     patch.object(worker, "USAGE_SNAPSHOTS", True), \
-                    patch.object(w, "seat_usage_record", side_effect=cancel_during_archive):
+                    patch.object(w, "seat_usage_record", side_effect=cancel_during_archive) as seat:
                 with self.assertRaises(worker.Cancelled):
                     w.run_stage(self.wd, "draft")
+            self.assertTrue(seat.called, "取消发生在席位采集期间，仍须在首次写盘前被拦截")
+            self.assertFalse((self.wd / "sota/usage").exists(), "取消后的尝试不得写出任何归档文件")
+            self.assertFalse(any("用量：" in str(a[1]) for a, _ in reports if len(a) > 1),
+                             "取消后的尝试不得发出阶段用量摘要")
             self.assertFalse((self.state / "busy.json").exists())
             self.assertEqual(w.heartbeat_snapshot()["modelConfig"]["actualHostModel"], "")
 
@@ -4841,6 +4846,75 @@ class HostRuntimeContract(unittest.TestCase):
             self.assertIsNone(w.activity)
             mc = w.heartbeat_snapshot()["modelConfig"]
             self.assertEqual((mc["hostScope"], mc["hostModel"], mc["actualHostModel"]), ("topic", "deepseek-v4.1-flash", ""))
+
+    def test_cleanup_process_control_exception_propagates_without_archive(self):
+        class TerminatingScope:
+            def enter(self):
+                return None
+
+            def pids(self):
+                return []
+
+            def close(self):
+                raise SystemExit("service stop")
+
+        with patch.object(worker, "CLAUDE_MODEL", "claude-opus-5-5"):
+            w = self.make_worker()
+            reports = []
+            with patch.object(w, "run_preflight"), patch.object(w, "claude_usage", return_value=None), \
+                    patch.object(w, "report", side_effect=lambda *a, **k: reports.append((a, k))), \
+                    patch.object(worker, "AgentScope") as agent_scope, \
+                    patch.object(worker.subprocess, "Popen", side_effect=FileNotFoundError("claude missing")):
+                agent_scope.create.return_value = TerminatingScope()
+                with self.assertRaises(SystemExit) as exit:
+                    w.run_stage(self.wd, "draft")
+            self.assertEqual(str(exit.exception), "service stop")
+            self.assertFalse((self.state / "busy.json").exists())
+            self.assertIsNone(w.proc)
+            self.assertIsNone(w.activity)
+            self.assertIsNone(w.active_claude_attempt)
+            mc = w.heartbeat_snapshot()["modelConfig"]
+            self.assertEqual((mc["actualHostModel"], mc["actualHostTopic"], mc["actualHostStage"]), ("", "", ""))
+            self.assertFalse((self.wd / "sota/usage").exists(), "回收未确认的服务退出不得写出异常归档")
+            self.assertFalse(any("用量：" in str(a[1]) for a, _ in reports if len(a) > 1),
+                             "回收未确认的服务退出不得发出用量摘要")
+
+        w = self.make_worker()
+        events, errs = self.state / "review-control.events.jsonl", self.state / "review-control.stderr.log"
+        with patch.object(worker, "AgentScope") as agent_scope, \
+                patch.object(worker.subprocess, "Popen", side_effect=FileNotFoundError("review missing")):
+            agent_scope.create.return_value = TerminatingScope()
+            with self.assertRaises(SystemExit) as exit:
+                w.run_review_process(["true"], self.wd, events, errs)
+        self.assertEqual(str(exit.exception), "service stop")
+        self.assertIsNone(w.proc)
+        self.assertIsNone(w.activity)
+        mc = w.heartbeat_snapshot()["modelConfig"]
+        self.assertEqual((mc["actualHostModel"], mc["actualHostTopic"], mc["actualHostStage"]), ("", "", ""))
+        self.assertFalse((self.wd / "sota/usage").exists())
+
+        class FakePipe:
+            def close(self):
+                return None
+
+        class FakeProc:
+            returncode = None
+            stdout = FakePipe()
+            stderr = FakePipe()
+
+        w = self.make_worker()
+        events, errs = self.state / "review-prior-error.events.jsonl", self.state / "review-prior-error.stderr.log"
+        with patch.object(worker, "AgentScope") as agent_scope, \
+                patch.object(worker.subprocess, "Popen", return_value=FakeProc()), \
+                patch.object(worker.selectors, "DefaultSelector", side_effect=OSError("selector unavailable")), \
+                patch.object(worker, "terminate_process", side_effect=OSError("reap failed")):
+            agent_scope.create.return_value = TerminatingScope()
+            with self.assertRaises(SystemExit) as exit:
+                w.run_review_process(["true"], self.wd, events, errs)
+        self.assertEqual(str(exit.exception), "service stop")
+        self.assertIsNone(w.proc)
+        self.assertIsNone(w.activity)
+        self.assertEqual(w.heartbeat_snapshot()["modelConfig"]["actualHostModel"], "")
 
 
 if __name__ == "__main__":
