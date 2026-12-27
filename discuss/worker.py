@@ -914,7 +914,9 @@ SUSPECT_LONG_TASK_RE = re.compile(r"(?<![A-Za-z0-9_])(?:council-run\.sh|orchestr
 
 def check_r4_inputs(wd, paths):
     """只检查实际内联的第四轮材料，具体论据和处置由各席判断。"""
-    root = Path(wd) / "sota"
+    root = Path(wd).resolve() / "sota"
+    if root.is_symlink():
+        raise ValueError("第四轮材料目录不能是符号链接")
     for path in paths:
         if path.parent == root and re.fullmatch(r"r[123]-(brief|body|evidence)\.md", path.name):
             raise ValueError(f"第四轮混入旧轮次材料：{path.name}")
@@ -928,13 +930,23 @@ def check_r4_inputs(wd, paths):
 def council_context_problem(command, cwd, r4_dir=None):
     """在席位启动前检查内联输入体量，避免插件摘要不可用时静默截掉尾部证据。"""
     try:
-        args = shlex.split(command)
+        if r4_dir and COUNCIL_ENTRY in command:
+            lexer = shlex.shlex(command.strip(), posix=True, punctuation_chars=";&|\n")
+            lexer.commenters = ""
+            lexer.whitespace = " \t\r"
+            lexer.whitespace_split = True
+            args = list(lexer)
+        else:
+            args = shlex.split(command)
     except ValueError:
         return None
     # 兼容已有会话常用的 cd <项目目录> && <入口>，不把 echo/grep 中的入口文字当作调用。
     if len(args) > 3 and args[0] == "cd" and args[2] == "&&":
         cwd = str(Path(cwd) / args[1])
         args = args[3:]
+    if r4_dir and any(arg == COUNCIL_ENTRY or arg.endswith("/" + COUNCIL_ENTRY) for arg in args):
+        if any(re.fullmatch(r"[;&|\n]+", arg) for arg in args):
+            return "第四轮请将预检和正式派发拆开执行，每次单独调用讨论组入口。"
     program = list(args)
     while program and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", program[0], re.S):
         program.pop(0)
@@ -953,12 +965,18 @@ def council_context_problem(command, cwd, r4_dir=None):
         if not path.is_absolute():
             path = Path(cwd) / path
         try:
+            if r4_dir:
+                if path.is_symlink():
+                    return "第四轮材料不能是符号链接，请直接指定实际文件。"
+                path = path.resolve(strict=True)
+                if not path.is_relative_to(Path(r4_dir).resolve()) or not path.is_file():
+                    return "第四轮材料须为当前议题内的普通文件。"
             with path.open("rb") as f:
                 data = f.read(COUNCIL_CONTEXT_BYTES + 1)
                 total += len(data)
                 if r4_dir and total <= COUNCIL_CONTEXT_BYTES:
                     contents[path] = data.decode("utf-8")
-        except (OSError, UnicodeError):
+        except (OSError, UnicodeError, RuntimeError, ValueError):
             return "Council 内联材料无法读取，请核对 --context-file 后再发起；不能假定隔离席位可以另行读盘。"
     if total > COUNCIL_CONTEXT_BYTES:
         return ("Council 任务及 --context-file 材料合计超过 32 KiB，尚未启动席位。"
@@ -7282,7 +7300,7 @@ class CouncilDispatch:
                 check_locked_clauses(text, record, rel)
             context_hashes[rel] = hashlib.sha256(text.encode()).hexdigest()
             if self.stage == "r4":
-                r4_inputs[absolute] = text
+                r4_inputs[absolute.resolve()] = text
         if self.stage == "r4":
             check_r4_inputs(self.wd, r4_inputs)
         if record and clause_file not in context_hashes:

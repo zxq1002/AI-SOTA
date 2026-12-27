@@ -1726,6 +1726,17 @@ class Stages(unittest.TestCase):
             self.assertIn("r4-brief", check(cmd.replace("--context-file sota/r4-brief.md", ""), tmp))
             (folder / "r3-body.md").write_text("旧稿")
             self.assertIn("旧轮次", check(cmd + " --context-file sota/r3-body.md", tmp))
+            (Path(tmp) / "report").mkdir()
+            self.assertIsNone(check("cd report && " + cmd.replace("sota/", "../sota/"), tmp))
+            self.assertIn("旧轮次", check(cmd + " --context-file sota/../sota/r3-body.md", tmp))
+            alias = Path(tmp) / "alias"
+            alias.symlink_to(tmp, target_is_directory=True)
+            self.assertIsNone(worker.council_context_problem(cmd, str(Path(tmp).resolve()), alias))
+            paths[1].unlink()
+            paths[1].symlink_to("r3-body.md")
+            self.assertIn("符号链接", check(cmd, tmp))
+            paths[1].unlink()
+            paths[1].write_text("正文")
             paths[0].write_text("  ")
             self.assertIn("为空", check(cmd, tmp))
             paths[0].write_text("字" * 12000)
@@ -2210,6 +2221,24 @@ class PromptsAndParsing(unittest.TestCase):
 
 
 class CouncilContextDelivery(unittest.TestCase):
+    def test_r4_preflight_cannot_exempt_dispatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def guard(command):
+                payload = {"cwd": tmp, "tool_name": "Bash", "tool_input": {"command": command, "timeout": 60000}}
+                return worker.guard_bash_input(payload, tmp)["hookSpecificOutput"]
+            check = "scripts/council-run.sh --check"
+            dispatch = "scripts/council-run.sh --collect"
+            self.assertNotIn("permissionDecision", guard(check))
+            self.assertIn("r4-brief", guard(dispatch)["permissionDecisionReason"])
+            large = dispatch + " --context-file large.md"
+            (Path(tmp) / "large.md").write_bytes(b"x" * 32768)
+            self.assertIn("32 KiB", guard(large)["permissionDecisionReason"])
+            for sep in (" && ", ";", "\n"):
+                for cmd in (dispatch, large):
+                    result = guard(check + sep + cmd)
+                    self.assertEqual(result["permissionDecision"], "deny")
+                    self.assertIn("拆开", result["permissionDecisionReason"])
+
     def test_oversize_live_shape_is_rejected_before_launch_and_compact_sources_survive(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
