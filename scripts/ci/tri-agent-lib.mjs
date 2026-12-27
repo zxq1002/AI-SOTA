@@ -2545,6 +2545,8 @@ export const DETAIL_WHITELIST = {
   queue_wait_ms: nonNegIntOrNull,
   pass_count: nonNegIntOrNull,
   test_failed_count: nonNegIntOrNull,
+  timeout_count: nonNegIntOrNull,
+  pending_count: nonNegIntOrNull,
   busy_count: nonNegIntOrNull,
   other_count: nonNegIntOrNull,
   by_op: sanitizeByOp,
@@ -2778,6 +2780,8 @@ export function buildSelftestEventFromFile(statsPath, baseFields = {}, { expecte
         queue_wait_ms: nonNegIntOrNull(parsed.queue_wait_ms),
         pass_count: nonNegIntOrNull(parsed.pass_count) ?? 0,
         test_failed_count: nonNegIntOrNull(parsed.test_failed_count) ?? 0,
+        timeout_count: nonNegIntOrNull(parsed.timeout_count),
+        pending_count: nonNegIntOrNull(parsed.pending_count),
         busy_count: nonNegIntOrNull(parsed.busy_count) ?? 0,
         other_count: nonNegIntOrNull(parsed.other_count) ?? 0,
         by_op: parsed.by_op || {},
@@ -2893,7 +2897,15 @@ export function formatEventSummaryMarkdown(events, { title = '三工具运行事
     if (ev.ci_run_id) refParts.push(`CI#${ev.ci_run_id}`);
     const detailParts = [];
     const d = ev.detail || {};
-    if (d.stats_status) detailParts.push(`stats=${d.stats_status}`);
+    if (d.stats_status) {
+      detailParts.push(`stats=${d.stats_status}`);
+      if (d.stats_status === 'fallback_plain' || d.stats_status === 'no_calls') detailParts.push('未执行自测');
+      if (d.stats_status === 'collection_failed') detailParts.push('自测结果未知');
+      if (d.fallback_reason === 'WORKFLOW_DIGEST_MISMATCH') detailParts.push('工作流摘要不匹配，请核对可信主干与宿主配置');
+      if (d.timeout_count) detailParts.push(`超时 ${d.timeout_count} 次`);
+      if (d.pending_count) detailParts.push(`待复核 ${d.pending_count} 项（见注解）`);
+      if (d.verify_snapshot) detailParts.push(`末次快照=${d.verify_snapshot === 'MATCH' ? '匹配' : '未确认一致'}`);
+    }
     if (d.calls !== undefined && d.calls !== null) detailParts.push(`calls=${d.calls}`);
     if (d.pass_count) detailParts.push(`pass=${d.pass_count}`);
     if (d.test_failed_count) detailParts.push(`fail=${d.test_failed_count}`);
@@ -3183,6 +3195,9 @@ async function main() {
           run_id: args['run-id'],
           run_attempt: args['run-attempt'],
         }, { expected });
+        if (ev.detail.fallback_reason === 'WORKFLOW_DIGEST_MISMATCH') {
+          console.warn('::warning::Builder 自测未执行，工作流摘要不匹配。请核对可信主干与宿主准入配置，本次由正式 CI 验证。');
+        }
         const stRes = appendEventBestEffort(eventsFile, ev);
         if (!stRes.ok && !stRes.skipped && !bestEffort) throw new Error(stRes.error || '写入自测事件失败');
       }

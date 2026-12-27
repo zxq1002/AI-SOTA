@@ -1,4 +1,4 @@
-// 讨论执行器：Python 单元测试 + 端到端（真实站点接口 + 假 claude 命令走完全部阶段）
+// 讨论执行器：端到端（真实站点接口 + 假 claude 命令走完全部阶段）
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
@@ -26,11 +26,6 @@ after(async () => {
 const deployGate = !!process.env.DISCUSSION_GROUP_DIR;
 test('部署门槛：指定讨论组目录时必须具备 python3', { skip: !deployGate && '未指定 DISCUSSION_GROUP_DIR' }, () => {
   assert.ok(hasPython, '已指定 DISCUSSION_GROUP_DIR，但找不到可用的 python3：执行器测试与兼容测试无法运行，不能作为部署依据');
-});
-
-test('执行器纯逻辑（Python unittest）', { skip: !hasPython && '未安装 python3' }, () => {
-  const r = spawnSync(pythonBin, ['-m', 'unittest', 'discuss/test_worker.py', 'discuss/test_final_review.py', 'discuss/test_usage.py', 'discuss/test_preflight_scope.py', 'discuss/test_model_capabilities.py', 'discuss/test_compat_routes.py', 'discuss/test_research_exa.py', 'discuss/test_interpretation.py', 'discuss/test_strategy_voting.py'], { cwd: ROOT, encoding: 'utf8', env: { ...process.env, WORKER_STATE_DIR: join(tmp, 'ut-state') } });
-  assert.equal(r.status, 0, r.stderr);
 });
 
 // 翻译解读回传：400 禁图必须直接失败，422 格式错误才允许返工并消耗模型调用次数。

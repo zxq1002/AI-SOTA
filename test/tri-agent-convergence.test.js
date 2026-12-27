@@ -673,3 +673,63 @@ test('B1 publish --ci-fix 真实仓库端到端：推送 CI 自修提交、不�
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('CI 失败摘要忽略成功噪声，保留 Node 与 Python 诊断并跨任务去重', () => {
+  const noise = '2026-12-27T12:52:22.95Z ✔ Fail-Closed 发送 failed 消息\n'.repeat(25)
+    + 'ok 12 - ERROR: 测试成功\n' + '- 模拟评审记录\n'.repeat(20);
+  const logs = noise + [
+    '✖ 宿主用量 (125.3ms)', 'test at test/worker.test.js:472:1',
+    'AssertionError [ERR_ASSERTION]: expected frozen', "actual: '终审用量'", "expected: '议题冻结'",
+    'FAIL: test_init (discuss.test_worker.HostRuntimeContract.test_init)',
+    'File "discuss/test_worker.py", line 123, in test_init',
+    "KeyError: 'model'", 'AssertionError: 1 != 0',
+  ].join('\n');
+  const summary = extractCiFailureSummary({
+    jobs: ['test', 'cross-repo-test'].map((name) => ({ name, conclusion: 'failure' })),
+    logsByJob: { test: logs, 'cross-repo-test': logs.replace('125.3ms', '230ms') + '\nERROR: test_compat' },
+  });
+  for (const detail of ['worker.test.js:472', 'actual:', 'expected:', 'test_init', 'line 123', 'KeyError', '1 != 0', 'cross-repo-test', 'test_compat']) {
+    assert.ok(summary.includes(detail), summary);
+  }
+  assert.equal(summary.split('宿主用量').length, 2);
+  assert.doesNotMatch(summary, /Fail-Closed|测试成功|模拟评审/);
+});
+
+test('CI 无明确失败标记时提供脱敏尾部，保留任务、链接和长度限制', () => {
+  const summary = extractCiFailureSummary({
+    jobs: [{ name: 'test', conclusion: 'failure', steps: [{ name: '回归', conclusion: 'failure' }] }],
+    logsByJob: { test: '✔ failed\n联系 user@example.org\n异常退出\n' + 'x'.repeat(1000) },
+    runUrl: 'https://example.org/run/123', maxChars: 200,
+  });
+  assert.match(summary, /run\/123.*回归.*日志尾部.*异常退出/s);
+  assert.doesNotMatch(summary, /user@|✔/);
+  assert.ok(summary.length <= 200);
+});
+
+test('CI 摘要为定位与断言保留空间，忽略 Node 内部帧', () => {
+  const summary = extractCiFailureSummary({
+    jobs: [{ name: 'test', conclusion: 'failure' }],
+    logsByJob: { test: [
+      ...Array.from({ length: 14 }, (_, i) => '✖ case ' + i),
+      ...Array.from({ length: 8 }, (_, i) => 'at run (node:internal/test_runner/test:' + i + ':1)'),
+      'at Test.runInAsyncScope (node:async_hooks:214:14)',
+      ...Array.from({ length: 10 }, (_, i) => 'at helper (test/helpers.js:' + i + ':2)'),
+      'test at test/first.test.js:42:1', 'actual: 1', 'expected: 2',
+      'test at test/second.test.js:55:1', 'actual: 3', 'expected: 4',
+    ].join('\n') },
+  });
+  assert.match(summary, /✖ case 0.*first.test.js:42.*actual: 1.*expected: 2.*second.test.js:55.*expected: 4/s);
+  assert.doesNotMatch(summary, /node:internal|node:async_hooks|helpers.js/);
+  assert.equal(summary.split('  > ').length - 1, 12);
+});
+
+test('CI 摘要优先保留合并自检与设计文档检查的真实报错', () => {
+  const noise = Array.from({ length: 16 }, (_, i) => 'TypeError: simulated ENOENT ' + i).join('\n');
+  for (const failure of ['❌ 合并前自检未通过：\n项目版本号未更新', 'Design PR 方案文档检查未通过：\n  ✗ 版本头缺失']) {
+    const summary = extractCiFailureSummary({
+      jobs: [{ name: 'test', conclusion: 'failure' }],
+      logsByJob: { test: noise + '\n' + failure },
+    });
+    for (const line of failure.split('\n')) assert.ok(summary.includes(line.trim()), summary);
+  }
+});

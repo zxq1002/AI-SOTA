@@ -1725,6 +1725,7 @@ def _run_with_session(
     stats_lock = threading.Lock()
     stats: dict[str, Any] = {
         "calls": 0,
+        "timeout_count": 0,
         "pass_count": 0,
         "test_failed_count": 0,
         "busy_count": 0,
@@ -1737,7 +1738,8 @@ def _run_with_session(
         "last_exit": "-",
         "last_test_snapshot_sha256": "-",
     }
-    stats_written = False
+    pending: dict[tuple[str, str], str] = {}
+    verify_status, final_snapshot_sha256 = "SKIPPED", "-"
     stop_event = threading.Event()
     proc_state: dict[str, Any] = {"proc": None}
 
@@ -1862,6 +1864,14 @@ def _run_with_session(
                 op_sanitized = _sanitize_field(forwarded["op"])
                 op_key = op_sanitized if op_sanitized in KNOWN_OPS else "other"
                 with stats_lock:
+                    # 语法检查和行为测试分开计。同项复测通过才解除提示。
+                    target = (op_key, path_val or "")
+                    if cat == "PASS":
+                        pending.pop(target, None)
+                    elif cat != "INVALID_REQUEST":
+                        pending[target] = cat
+                    if cat == "TIMEOUT":
+                        stats["timeout_count"] += 1
                     stats["calls"] += 1
                     stats["total_duration_ms"] += call_dur_ms
                     if call_qw_ms is not None:
@@ -1986,8 +1996,6 @@ def _run_with_session(
             pass
         accept_thread.join(timeout=2.0)
 
-        verify_status = "SKIPPED"
-        final_snapshot_sha256 = "-"
         if not client._closed:
             vresp = client.request({"type": "verify_snapshot"}, timeout=VERIFY_TIMEOUT_SEC)
             verify_status = _sanitize_field(vresp.get("status") or vresp.get("category"), "ERROR")
@@ -1995,6 +2003,22 @@ def _run_with_session(
             if isinstance(vsha, str) and HEX64_RE.match(vsha):
                 final_snapshot_sha256 = vsha
 
+        return exit_code
+    finally:
+        stop_event.set()
+        run_queue.close()
+        if is_main_thread and old_sigterm is not None:
+            signal.signal(signal.SIGTERM, old_sigterm)
+        if is_main_thread and old_sigint is not None:
+            signal.signal(signal.SIGINT, old_sigint)
+        if server_sock is not None:
+            try:
+                server_sock.close()
+            except OSError:
+                pass
+        client.close()
+        shutil.rmtree(bridge_dir, ignore_errors=True)
+        # 正常与异常退出使用同一份待复核记录生成统计和注解。
         with stats_lock:
             stats_payload = {
                 "schema": 1,
@@ -2003,6 +2027,8 @@ def _run_with_session(
                 "run_id": int(run_id) if isinstance(run_id, int) and run_id > 0 else None,
                 "run_attempt": int(run_attempt) if isinstance(run_attempt, int) and run_attempt > 0 else None,
                 "status": "ok" if stats["calls"] > 0 else "no_calls",
+                "timeout_count": stats["timeout_count"],
+                "pending_count": len(pending),
                 "calls": stats["calls"],
                 "total_duration_ms": stats["total_duration_ms"],
                 "queue_wait_ms": stats["queue_wait_ms"],
@@ -2025,47 +2051,13 @@ def _run_with_session(
                 f"verify_snapshot={verify_status} final_snapshot_sha256={final_snapshot_sha256}",
                 file=sys.stderr,
             )
+            # 不把路径写入统计事件。注解仅展示受限的测试文件名，不输出工具原文。
+            for (op, path), category in list(pending.items())[:8]:
+                name = path if re.fullmatch(r"(test/[a-zA-Z0-9_-]+[.]test[.]js|discuss/test_[a-zA-Z0-9_]+[.]py)", path) else ""
+                reason = category if category in {"TIMEOUT", "TEST_FAILED", "BUSY", "CANCELLED"} else "未完成"
+                label = " ".join(filter(None, (op, name)))
+                print(f"::warning::Builder 自测待复核 {label} ({reason})，以正式 CI 为准", file=sys.stderr)
         _write_stats_best_effort(stats_out, stats_payload)
-        stats_written = True
-        return exit_code
-    finally:
-        if not stats_written and stats_out:
-            with stats_lock:
-                _write_stats_best_effort(stats_out, {
-                    "schema": 1,
-                    "stage": _sanitize_field(stage),
-                    "phase": _sanitize_field(phase),
-                    "run_id": int(run_id) if isinstance(run_id, int) and run_id > 0 else None,
-                    "run_attempt": int(run_attempt) if isinstance(run_attempt, int) and run_attempt > 0 else None,
-                    "status": "ok" if stats["calls"] > 0 else "no_calls",
-                    "calls": stats["calls"],
-                    "total_duration_ms": stats["total_duration_ms"],
-                    "queue_wait_ms": stats["queue_wait_ms"],
-                    "pass_count": stats["pass_count"],
-                    "test_failed_count": stats["test_failed_count"],
-                    "busy_count": stats["busy_count"],
-                    "other_count": stats["other_count"],
-                    "by_op": stats["by_op"],
-                    "last_op": stats["last_op"],
-                    "last_category": stats["last_category"],
-                    "last_exit": stats["last_exit"],
-                    "verify_snapshot": "SKIPPED",
-                    "last_test_snapshot_sha256": stats["last_test_snapshot_sha256"],
-                    "final_snapshot_sha256": "-",
-                })
-        stop_event.set()
-        run_queue.close()
-        if is_main_thread and old_sigterm is not None:
-            signal.signal(signal.SIGTERM, old_sigterm)
-        if is_main_thread and old_sigint is not None:
-            signal.signal(signal.SIGINT, old_sigint)
-        if server_sock is not None:
-            try:
-                server_sock.close()
-            except OSError:
-                pass
-        client.close()
-        shutil.rmtree(bridge_dir, ignore_errors=True)
 
 
 def run_opencode_with_session(
