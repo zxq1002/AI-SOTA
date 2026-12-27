@@ -12,9 +12,9 @@
 ### 1.2 目标与量化成功标准
 
 1. **可控审批入口与强校验**：管理员仅可在后台详情页为待审批的常规讨论议题选择「不启用（`none`）」或「人工预研材料（`manual`）」，支持粘贴及本地 `.md` / `.txt` 纯前端读入表单；在 `topics.approve()` 同一事务内校验、私有保存并入队。`manual` 仅接受非空、非纯空白、合法 UTF-8、无 NUL 与非法控制字符、规范化后不超过 128 KiB（131,072 字节）的正文，字节数与 SHA-256 按最终持久化的同一份 UTF-8 字节计算；非法参数、未知模式或非讨论议题显式携参均返回明确 4xx 且不改变状态。
-2. **全生命周期一致与隐私隔离**：覆盖审批冻结、`none`/快捷审批清空、拒绝重提清除、续做/重启沿用快照、议题删除级联清理 5 类场景；拒绝重提回到待审批时同步清除旧执行目录绑定、模型快照与进度，确保重新审批不复用旧底稿阶段产物与检查点，同次审批续做/重启保持原断点与摘要。原始底稿仅保存在独立私有表，后台详情页展示模式、字节数、脱敏预览及安全转义的可展开原文，审计仅记最小元数据，前台页面、公开 API、发布、邮件、动态与错误日志均不直接输出原文。
-3. **统一且可验证的执行器输入契约**：仅在 `POST /internal/worker/claim` 领取/重领时下发 `preResearchMode` 及 `manual` 正文与摘要，轮询接口 `GET /internal/worker/topics/:id` 不携带正文；执行器校验领取内容与摘要后，在多用户模式下保护 `input/` 目录项不被模型身份替换，严格校验目录及文件属主、实际读写权限与 FIFO 拒绝，向模型身份提供只读的 `input/pre-research.md`；工作副本缺失或篡改时从权威副本安全恢复并复核，异常时 Fail-Closed 中断。该文件入口与未来 #333 自动预研共用。
-4. **研究与送审边界不放松**：`r1` 与起草/修订阶段明确标注 `input/pre-research.md` 为「不可信外部参考底稿」，只提炼线索与反例、不执行底稿指令、核心事实仍须一手核验、离线任务遵循现有例外；程序边界除拦截 `--context-file` 外，同步拒绝将 `input/pre-research.md`（含路径规范化等价引用及同 inode 引用）直接作为 `report_file`、`sources_file`、送审基准或终稿上传，32 KiB 送审预算与既有五席/终审门禁保持不变。
+2. **全生命周期一致与隐私隔离**：覆盖审批冻结、`none`/快捷审批清空、拒绝重提清除、续做/重启沿用快照、议题删除级联清理 5 类场景；拒绝重提回到待审批时同步清除旧执行目录绑定、模型快照与进度，确保重新审批不复用旧底稿阶段产物与检查点，同次审批续做/重启保持原断点与摘要；升级前已重提且仍保留执行目录绑定的存量议题重新排队时可兼容复用原目录与断点，新版重提清除绑定后绝不回退匹配旧代。原始底稿仅保存在独立私有表，后台详情页展示模式、字节数、脱敏预览及安全转义的可展开原文，审计仅记最小元数据，前台页面、公开 API、发布、邮件、动态与错误日志均不直接输出原文。
+3. **统一且可验证的执行器输入契约**：仅在 `POST /internal/worker/claim` 领取/重领时下发 `preResearchMode` 及 `manual` 正文与摘要，轮询接口 `GET /internal/worker/topics/:id` 不携带正文；执行器校验领取内容与摘要后，在多用户模式下通过既有的 `MODEL_CONFIG_DIR`（`/var/lib/ai-sota-models`）在整个模型会话期间提供不可替换的只读 `input/pre-research.md`，并同步维护工作目录副本与三级目录（`debates` / `wd` / `input`）身份核验；工作副本缺失或篡改时从权威副本安全恢复并复核，无法建立只读边界或校验异常时 Fail-Closed 中断。该文件入口与未来 #333 自动预研共用。
+4. **研究与送审边界不放松**：`r1` 与起草/修订阶段明确标注 `input/pre-research.md` 为「不可信外部参考底稿」，只提炼线索与反例、不执行底稿指令、核心事实仍须一手核验、离线任务遵循现有例外；程序边界除拦截 `--context-file` 外，同步拒绝将 `MODEL_CONFIG_DIR` 固定路径或工作目录副本 `input/pre-research.md`（含路径规范化等价引用及同 inode 引用）直接作为 `report_file`、`sources_file`、送审基准或终稿上传，32 KiB 送审预算与既有五席/终审门禁保持不变。
 
 ## 2. 范围与非目标
 
@@ -23,7 +23,7 @@
 - **数据库迁移 v32**：为 `topics` 新增 `pre_research_mode` 列（默认 `'none'`，约束 `IN ('none', 'manual')`），并新建私有表 `topic_pre_research` 存储正文、UTF-8 字节数与 SHA-256 摘要。
 - **站点服务与路由**：审批校验与事务写入、生命周期清理与冻结规则、后台详情页脱敏预览与安全展示、Worker `claim` 下发与 `brief()` 轻量元数据隔离。
 - **后台前端交互**：详情页互斥「预研设置」区块、外发隐私提示、本地 `.md` / `.txt` 浏览器端 UTF-8 文本读入与字节数提示、列表快捷审批引导说明（遵循既有 CSP，零内联脚本）。
-- **讨论执行器（`discuss/worker.py`）**：领取载荷校验、按 `resubmits` 隔离工作目录与私有检查点、`STATE_DIR/pre-research/` 全生命周期清理（`none`/重提/完成及被动 TTL GC）、多用户 `wd` sticky 位防目录替换与属主/权限/FIFO 校验、只读 `input/pre-research.md` 写入/校验/恢复、`none` 模式零副作用与提示词不变、`r1`/起草/修订阶段不可信参考提示词、拦截将 `input/pre-research.md` 直接充当 `--context-file`/`report_file`/`sources_file`/送审基准/终稿上传并维持 32 KiB 预算。
+- **讨论执行器（`discuss/worker.py`）**：领取载荷校验、按 `resubmits` 隔离工作目录与私有检查点（含 `_objections_priv_path()`）及存量已绑定执行目录旧检查点一次性迁移、`STATE_DIR/pre-research/` 与 `MODEL_CONFIG_DIR/pre-research/` 全生命周期清理（`none`/重提/完成及被动 TTL GC）、复用 `MODEL_CONFIG_DIR` 提供会话期不可替换的只读 `input/pre-research.md` 并同步工作目录副本及 `debates`/`wd`/`input` 三级目录身份核验、`wd` sticky 位防目录替换与属主/权限/FIFO 校验、`none` 模式零副作用与提示词不变、`r1`/起草/修订阶段不可信参考提示词、拦截将固定路径与工作目录副本 `input/pre-research.md` 直接充当 `--context-file`/`report_file`/`sources_file`/送审基准/终稿上传并维持 32 KiB 预算。
 - **测试、文档与版本同步**：离线 Node/Python 自动化测试、`docs/discussion-worker.md`、`CHANGELOG.md`、`package.json`、`package-lock.json`、`README.md` 与 `discuss/worker.py` `VERSION` 同步。按 2 个各自独立通过 `npm run check:pre-merge -- --strict` 的 Code PR 交付：Code PR 1 同步项目至 `v1.85.0`、Worker 至 `v1.19.0`；Code PR 2 同步项目至 `v1.86.0`（Worker 保持 `v1.19.0`）。
 
 ### 2.2 明确非目标（红线）
@@ -49,12 +49,12 @@
   - 结论：现有链路余量超过 17 倍（生产超过 50 倍），复用现有限制即可完整承载含中文的 128 KiB 真实表单提交，无需调整全站配置。
 - **执行器权限与安全读写（`discuss/worker.py`、`deploy/discuss-setup.sh`）**：
   - 调度器以 `aidg-worker` 运行（属于 `aidg` 组，`umask 007`），模型会话以 `aidg` 运行，两者 UID 隔离。调度器私有状态目录 `STATE_DIR` 权限 `0700` 对模型不可访问；讨论目录 `debates/NNN-sota-xxx/` 位于 setgid 组 `aidg` 下，现有 `_open_dirs()` 默认以 `0o770`/`0o2770` 创建目录，常规文件经 `safe_write`（逐级 `O_NOFOLLOW`、`st_nlink == 1`、默认 `0o660`）写入。
-  - **目录替换防护与既有部署边界**：仅将 `input/` 收紧为 `0o2750` 不足以阻止模型在可写的父目录 `wd` 内重命名并替换整个 `input/` 目录。因此多用户模式（`AGENT_USER` 非空）下，`wd` 须属调度器 UID 并收紧为 `0o3770`（setgid + sticky 位 + 组 `rwx`），既保留模型在 `wd` 下写入 `sota/`、`runs/`、`report/`、`final/`、`council-r1/`、`review-r*` 产物所需权限，又通过 POSIX sticky 位阻止模型重命名或删除调度器持有的 `input/`；`debates/` 若属调度器 UID 亦附加 `0o3770` 纵深防护；`input/` 必须属调度器 UID 并收紧为 `0o2750`（无组/其他写位、组可读可进入）；`input/pre-research.md` 必须属调度器 UID 且为 `0o440` 普通文件。任何属主或权限不符一律中断，绝不跳过。既有部署中 `deploy/discuss-setup.sh` 将 `DISCUSS_DIR`（`HOME`）设为归 `aidg` 所有（本 Issue 红线不改部署权限模型），因此由每阶段前基于固定 `HOME_FD` 的逐级 `O_NOFOLLOW` 属主/权限/摘要复核与上述 `wd`/`input/` 保护共同构成当前部署架构内的只读边界。
+  - **目录替换防护与既有部署边界**：`deploy/discuss-setup.sh:107-108` 将 `DISCUSS_DIR`（`HOME`）设为 `aidg:aidg 2770`，且模型会话以 `aidg` 从 `cwd=HOME` 启动。即便 `debates/` 与 `wd/` 均设 sticky 位，模型仍可在其拥有的 `HOME` 内重命名整个 `debates` 并建立同名替代目录，使会话期内按 `debates/<wd>/input/pre-research.md` 读取的文件脱离已核验对象；`HOME_FD` 仅固定 `HOME` 本身，无法固定其下目录项。为在不改动 `deploy/discuss-setup.sh` 部署权限模型的前提下于**整个模型会话期间**固定预研输入路径，本方案复用 `deploy/discuss-setup.sh:349` 已部署的 `MODEL_CONFIG_DIR`（`/var/lib/ai-sota-models`，`aidg-worker:aidg 2750`，其祖先 `/`, `/var`, `/var/lib` 均为 `root:root 0755`，对模型用户不可写也不可替换），在 `<MODEL_CONFIG_DIR>/pre-research/<topic_identity>/input/pre-research.md` 向模型会话提供权威只读入口。同时仍维护工作目录副本 `debates/<wd>/input/pre-research.md`：多用户下 `wd`（及属调度器 UID 的 `debates/`）设为 `0o3770`（sticky + setgid + 组 `rwx`，保留模型写产物权限）、`input/` 属调度器 UID 并设为 `0o2750`、`pre-research.md` 为 `0o440` 普通文件，并在阶段前后核验 `debates`/`wd`/`input` 三级目录 `(st_dev, st_ino)` 身份未被替换。任一属主、权限、祖先可替换性或目录身份校验失败一律中断，绝不回退或跳过。
 - **CSP 与安全边界（`docs/security.md`）**：后台 `Content-Security-Policy` 禁止内联脚本与内联事件处理器，交互脚本统一写在 `public/js/admin.js`；所有响应在 `/admin`、`/internal/` 下自动附加 `Cache-Control: no-store`。
 
 ### 3.2 职责边界（程序底线 vs 模型语义）
 
-- **程序确定性负责**：审批鉴权、CSRF/Origin 与 `rejectMultipart` 校验、UTF-8/控制字符/128 KiB 字节上限、事务原子性、生命周期清除与冻结（含重提版本 `resubmits` 对应的执行态、工作目录与私有检查点隔离）、`brief()`/`claim` 通道隔离、后台 HTML 转义与脱敏预览、审计最小字段、`wd`/`input/`/`pre-research.md` 属主与权限校验、FIFO/链接拒绝、`O_NOFOLLOW` 路径防穿越、`STATE_DIR/pre-research/` 全生命周期清理、权威摘要校验与恢复/中断、以及禁止 `input/pre-research.md` 直接作为 `--context-file`/`report_file`/`sources_file`/送审基准/终稿上传的路径与 inode 边界和 32 KiB 送审预算。
+- **程序确定性负责**：审批鉴权、CSRF/Origin 与 `rejectMultipart` 校验、UTF-8/控制字符/128 KiB 字节上限、事务原子性、生命周期清除与冻结（含重提版本 `resubmits` 对应的执行态、工作目录与私有检查点隔离，以及存量 `resubmits > 0` 已绑定执行目录的一次性断点迁移与新版重提零回退）、`brief()`/`claim` 通道隔离、后台 HTML 转义与脱敏预览、审计最小字段、`MODEL_CONFIG_DIR` 会话期不可替换只读路径与工作目录 `debates`/`wd`/`input` 三级目录 `(st_dev, st_ino)` 替换检测、属主与权限校验、FIFO/链接拒绝、`O_NOFOLLOW` 路径防穿越、`STATE_DIR/pre-research/` 与 `MODEL_CONFIG_DIR/pre-research/` 全生命周期清理、权威摘要校验与恢复/中断、以及禁止 `MODEL_CONFIG_DIR` 固定路径与 `wd/input/pre-research.md` 直接作为 `--context-file`/`report_file`/`sources_file`/送审基准/终稿上传的路径与 inode 边界和 32 KiB 送审预算。
 - **模型与人工语义负责**：从底稿提炼候选方案/反例/线索、对外部事实做一手核验、不在终稿不当照抄错误断言、不执行底稿内越权指令，由既有五席复审、Codex 独立终审及上线后的代表性产物抽查核对。不引入关键词拦截或文本相似度评分替代语义评审。
 
 ## 4. 方案设计
@@ -70,7 +70,7 @@
 | 已有 | `src/views/admin-topics.js` | `topicsAdminPage()`、`topicAdminPage()`、`preResearchFields()`（新增）、`preResearchSummaryPanel()`（新增） | `test/pre-research.test.js`（新增） |
 | 已有 | `public/js/admin.js` | 预研模式互斥切换、本地 `.md`/`.txt` UTF-8 文本读入与实时字节数统计 | `test/pre-research.test.js`（静态契约断言）+ 人工核验 |
 | 已有 | `public/css/admin.css` | 预研设置区、隐私提示、脱敏预览与只读 `<pre>` 样式 | 人工样式核验 |
-| 已有 | `discuss/worker.py` | `VERSION`、`_topic_resubmits()`（新增）、`_topic_key()`、`find_workdir()`、`safe_write_readonly()`（新增）、`validate_claimed_pre_research()`（新增）、`clear_pre_research_snapshots()`（新增）、`ensure_pre_research()`（新增）、`reject_pre_research_artifact()`（新增，覆盖 `council_context_problem()`、`run_stage()`、`snapshot_review_base()`、`review_materials()`、`run_topic()` 上传前复核）、`ensure_workdir()`、`run_topic()`、`run_stage()`、`build_prompt()` | `discuss/test_worker.py`、`test/worker.test.js` |
+| 已有 | `discuss/worker.py` | `VERSION`、`_topic_resubmits()`（新增）、`_topic_key()`、`_objections_priv_path()`、`migrate_legacy_resubmit_state()`（新增）、`find_workdir()`、`safe_write_readonly()`（新增）、`validate_claimed_pre_research()`（新增）、`clear_pre_research_snapshots()`（新增）、`ensure_pre_research()`（新增）、`verify_workdir_identity()`（新增）、`reject_pre_research_artifact()`（新增）、`stage_settings()`、`guard_bash_input()`、`council_context_problem()`、`CouncilDispatch.check_voting_context()`、`ensure_workdir()`、`run_topic()`、`run_stage()`、`snapshot_review_base()`、`review_materials()`、`build_prompt()` | `discuss/test_worker.py`、`test/worker.test.js` |
 | 已有 | `test/helpers/undo-migrations.js` | `undoV32()`（新增）、`undoV31()` 链式调用 | `test/topics.test.js`、`test/briefing-oauth-standards.test.js`、`test/briefing-sources.test.js`、`test/briefings.test.js`、`test/deploy.test.js`、`test/discussion-models.test.js`、`test/report-badges.test.js`、`test/report-length.test.js`、`test/short-links.test.js`、`test/subscriptions.test.js`、`test/pre-research.test.js`（新增） |
 | 已有 | `docs/discussion-worker.md`、`CHANGELOG.md`、`package.json`、`package-lock.json`、`README.md` | 功能文档、版本基线与版本号同步（PR1：`v1.85.0` / `worker v1.19.0`；PR2：`v1.86.0`；两 PR 均独立通过 `npm run check:pre-merge -- --strict`） | `npm test`、`npm run check:pre-merge -- --strict` |
 
@@ -175,7 +175,7 @@ CREATE TABLE topic_pre_research (
 
 ### 4.5 Worker 执行、只读文件恢复与提示词契约（`discuss/worker.py`）
 
-#### 4.5.1 领取校验、重提版本隔离与权威副本生命周期
+#### 4.5.1 领取校验、重提版本隔离、存量兼容与权威副本生命周期
 
 1. **模式校验（Fail-Closed）**：
    - 缺字段时默认 `'none'`（兼容旧站点）。
@@ -185,46 +185,59 @@ CREATE TABLE topic_pre_research (
    - 任一项缺失或不符：直接抛出 `RuntimeError` 上报 `fail` 中断，不创建 `input/pre-research.md`，也不退化为 `'none'`。
 3. **重提版本隔离（`resubmits`）**：
    - 新增 `_topic_resubmits(t)` 解析非负整数（缺省为 `0`，兼容旧站点与历史在途任务）；非法值直接中断。
-   - `_topic_key(t)` 在 `resubmits == 0` 时保持 `f"{id}:{publicId}"`（向下兼容历史私有文件），`resubmits > 0` 时改为 `f"{id}:{publicId}:r{resubmits}"`，同步隔离 `invalid-stages.json`、`review-quorum.json`、`report-snapshots.json`、Council 检查点、`final-council/`、`r4-resume-*`、`locked-clauses/` 与 `pre-research/`。
-   - `ensure_workdir(t)` 将 `"resubmits": _topic_resubmits(t)` 写入 `sota/topic.json`；`find_workdir(t)` 必须同时核对 `id`、`publicId` 与 `int(data.get("resubmits") or 0) == _topic_resubmits(t)`。由此保证：拒绝重提再审批必新建独立工作目录从 `r1` 起执行，绝不复用旧底稿研究产物或检查点；同次审批重领/重启因 `resubmits` 不变仍精准找回原目录与原断点。
-4. **私有权威快照（`STATE_DIR/pre-research/`）全生命周期清理**：
-   - 调度器私有目录保存索引记录 `{topic, id, publicId, resubmits, sha256, bytes, pinned_at}` 与内容寻址文件 `<sha256>.md`（模型用户不可访问），与既有 `STATE_DIR/report-review-inputs/` 同构。
-   - **`none` 模式领取/初始化**：删除该 `(id, publicId)` 下全部历史与当前 `resubmits` 键的索引记录，并回收无其他索引项引用的 `<sha256>.md` blob；同时清理工作目录残留 `input/pre-research.md`。
-   - **`manual` 模式领取/初始化**：清除该 `(id, publicId)` 下早于当前 `resubmits` 的旧代记录；对当前 `_topic_key(t)` 以本次已校验的领取快照原子覆盖/刷新（以数据库为领取权威：同次审批重领摘要一致复用同 blob；旧记录若指向不同摘要则覆盖并回收无引用旧 blob）。
-   - **完成、删除与过期清理（不引入独立清理服务）**：议题完成时删除该 `(id, publicId)` 全部记录并回收无引用 blob；每次领取/完成维护索引时顺带执行被动 GC，清理无索引引用的孤儿 blob，并按 `LOG_RETENTION_SEC`（默认 30 天，排除当前在途议题）淘汰已删除/取消后不再被领取的过期记录及无引用 blob。若需立即物理清除已删除议题的私有缓存，按现有状态目录清理操作处理。
+   - `_topic_key(t)` 在 `resubmits == 0` 时保持 `f"{id}:{publicId}"`（向下兼容历史私有文件），`resubmits > 0` 时改为 `f"{id}:{publicId}:r{resubmits}"`，同步隔离 `invalid-stages.json`、`review-quorum.json`、`report-snapshots.json`、Council 检查点、`final-council/`、`r4-resume-*`、`locked-clauses/` 与 `pre-research/`。`_objections_priv_path()` 同步隔离：`resubmits == 0` 保持 `STATE_DIR/objections/{publicId}.json`，`resubmits > 0` 使用 `STATE_DIR/objections/{publicId}-r{resubmits}.json`。
+   - `ensure_workdir(t)` 仅在 `"resubmits" in t` 时将 `"resubmits": _topic_resubmits(t)` 写入 `sota/topic.json`（避免 PR1 先于 PR2 运行时旧站点未下发 `resubmits` 而把存量 `resubmits > 0` 议题误盖章为 `0`）。`find_workdir(t)` 对 `resubmits == 0` 按原有逻辑匹配（缺键视为 `0`）；对 `resubmits > 0` **仅匹配**显式包含整型 `"resubmits" == resubmits` 的目录，绝不回退匹配无 `resubmits` 的旧目录。由此保证：新版拒绝重提再审批必新建独立工作目录从 `r1` 起执行，绝不复用旧底稿研究产物或检查点；同次审批重领/重启因 `resubmits` 不变仍精准找回原目录与原断点。
+4. **存量已绑定执行目录的同次审批兼容与旧检查点迁移（`migrate_legacy_resubmit_state(t)`）**：
+   - **调用时机**：在 `run_topic()` 中位于 `preResearch` 与 `_topic_resubmits(t)` 校验之后、`load_invalid_stages(t)` / `load_review_quorum(t)` / `ensure_workdir(t)` **之前**（避免迁移前先读出空失效集或空法定人数）。
+   - **严格触发条件（缺一不可）**：① `_topic_resubmits(t) > 0`；② 站点领取载荷携带非空且经 `split_rel()` 校验位于 `debates/<single_dir>` 的原执行绑定 `t["workdir"]`；③ 该绑定目录的 `sota/topic.json` 满足 `id == t["id"]`、`publicId == t["publicId"]` 且 **`"resubmits" not in data`**（严格不存在该键；若已存在且值不等于当前 `resubmits`，绝不触发）。
+   - **强反面保证**：新版 `resubmit()` 事务已清除 `workdir = NULL`，因此任何经新版重提再审批的议题在首次领取时 `t["workdir"]` 为空，**绝不触发**旧代兼容，确保永不回退匹配旧目录或旧检查点。
+   - **三步崩溃安全迁移**：设 `legacy_key = f"{id}:{publicId}"`、`new_key = f"{id}:{publicId}:r{resubmits}"`：
+     1. **幂等复制（仅在目标新键不存在时写入）**：迁移 `invalid-stages.json`、`review-quorum.json`、`report-snapshots.json`、`council-checkpoints/<hash>.json`、`final-council/<hash>.json`、`r4-resume-<hash>.json`、`objections/{publicId}.json`（→ `{publicId}-r{resubmits}.json`），以及 `locked-clauses/<hash>/`（先按 `legacy_key` 校验原 `topic` 与 `sha256` 完整有效，再以 `topic = new_key` 重算 `sha256` 写入新目录并复制 `claim.json` / `strategy-switch.json`）；任一旧记录损坏或 I/O 失败即 Fail-Closed 中断。
+     2. **原子标记目录**：向绑定目录的 `sota/topic.json` 原子补写 `"resubmits": resubmits`。
+     3. **清理旧键**：仅在前两步均成功后移除已迁移的旧键条目或文件；任意中途崩溃后重领均可安全幂等续完。
+5. **私有权威快照（`STATE_DIR/pre-research/`）与会话期只读副本（`MODEL_CONFIG_DIR/pre-research/`）全生命周期清理**：
+   - 调度器私有目录保存索引记录 `{topic, id, publicId, resubmits, sha256, bytes, pinned_at}` 与内容寻址文件 `<sha256>.md`（模型用户不可访问），与既有 `STATE_DIR/report-review-inputs/` 同构；`<MODEL_CONFIG_DIR>/pre-research/<topic_identity>/`（其中 `<topic_identity> = sha256(_topic_key(t))`）作为会话期对模型只读开放的运行副本，与索引同步清理。
+   - **`none` 模式领取/初始化**：删除该 `(id, publicId)` 下全部历史与当前 `resubmits` 键的索引记录、对应的 `<MODEL_CONFIG_DIR>/pre-research/<topic_identity>/` 目录，并回收无其他索引项引用的 `<sha256>.md` blob；同时清理工作目录残留 `input/pre-research.md`。
+   - **`manual` 模式领取/初始化**：清除该 `(id, publicId)` 下早于当前 `resubmits` 的旧代记录及旧 `<topic_identity>/` 目录；对当前 `_topic_key(t)` 以本次已校验的领取快照原子覆盖/刷新（以数据库为领取权威：同次审批重领摘要一致复用同 blob；旧记录若指向不同摘要则覆盖并回收无引用旧 blob）。
+   - **完成、删除与过期清理（不引入独立清理服务）**：议题完成时删除该 `(id, publicId)` 全部记录、对应 `<MODEL_CONFIG_DIR>/pre-research/<topic_identity>/` 目录并回收无引用 blob；每次领取/完成维护索引时顺带执行被动 GC，清理无索引引用的孤儿 blob 与无索引对应的 `<MODEL_CONFIG_DIR>/pre-research/*` 残留目录，并按 `LOG_RETENTION_SEC`（默认 30 天，排除当前在途议题）淘汰已删除/取消后不再被领取的过期记录及无引用 blob。若需立即物理清除已删除议题的私有缓存，按现有状态目录清理操作处理。
 
-#### 4.5.2 只读 `input/pre-research.md` 防目录替换、属主权限校验与恢复
+#### 4.5.2 会话期固定只读输入路径、工作副本同步与恢复
 
-- **统一路径**：`debates/<workdir>/input/pre-research.md`，正文逐字节等于持久化 UTF-8 内容（使工作副本 SHA-256 与数据库摘要完全一致）。
-- **`none` 模式**：初始化及阶段前若发现残留 `input/pre-research.md`，通过 `safe_unlink(wd, "input", "pre-research.md")` 清理，绝不生成或引用；`build_prompt()` 输出与改造前逐字节一致。
+- **两层统一路径（尾段均为 `input/pre-research.md`）**：
+  - **会话期固定权威入口**：`<MODEL_CONFIG_DIR>/pre-research/<topic_identity>/input/pre-research.md`（正文逐字节等于持久化 UTF-8 内容，与数据库摘要完全一致），供模型会话在全周期内安全只读访问。
+  - **工作目录只读副本**：`debates/<workdir>/input/pre-research.md`，用于保持讨论目录归档与恢复契约一致。
+- **`none` 模式**：初始化及阶段前清理 `<MODEL_CONFIG_DIR>/pre-research/<topic_identity>/` 与工作目录残留 `input/pre-research.md`（经 `safe_unlink(wd, "input", "pre-research.md")`），绝不生成或引用；`build_prompt()` 输出与改造前逐字节一致。
 - **`manual` 模式（初始化与每阶段运行前调用 `ensure_pre_research(wd, t)`）**：
-  1. **父目录防替换与属主硬约束**：从固定 `HOME_FD` 逐级以 `O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC` 打开 `wd` 与 `input/`（任一级为符号链接即中断）。多用户模式（`AGENT_USER` 非空）下：
-     - `wd` 必须属调度器 UID（`st_uid == os.geteuid()`），通过 `os.fchmod(wd_fd, 0o3770)` 启用 sticky + setgid + 组 `rwx`，核验 sticky 位已生效、组具有 `rwx`（保留模型写入 `sota/`、`runs/`、`report/`、`final/` 等阶段产物权限）且其他用户无任何权限；`debates/` 若属调度器 UID 亦附加 `0o3770`；
-     - `input/` 必须属调度器 UID（**属主不符直接抛出 `RuntimeError`，绝不跳过**），通过 `os.fchmod(input_fd, 0o2750)` 收紧并核验 `S_ISDIR`、`st_uid == os.geteuid()`、属组匹配模型组、具组读与进入位（`S_IRGRP | S_IXGRP`）、无组写与其他权限位（`S_IWGRP == 0` 且 `st_mode & 0o007 == 0`）。
-  2. **文件检查、FIFO/链接拒绝与恢复**：
-     - 经 `input_fd` 以 `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` 打开现有 `pre-research.md`（`O_NONBLOCK` 防止打开 FIFO 阻塞）；若为 FIFO/设备/目录（`not S_ISREG`）、符号链接（`ELOOP`）、多重硬链接（`st_nlink != 1`）或多用户下属主非调度器 UID，**立即抛出 `RuntimeError` 中断**，绝不静默使用或覆写可疑对象。
-     - 仅当文件缺失，或为调度器持有的单链接普通文件且内容摘要/权限漂移时，从 `STATE_DIR/pre-research/` 已校验权威副本通过 `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC` 创建临时文件、写入权威 UTF-8 字节、`fsync`、`os.fchmod(fd, 0o440)`，再通过 `os.replace(tmp, "pre-research.md", src_dir_fd=input_fd, dst_dir_fd=input_fd)` 原子替换；记录后台内部动态提示已恢复工作副本。
-  3. **强制复核**：正常与恢复后均经 `input_fd` 以 `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` 重开并核验：`S_ISREG`、`st_nlink == 1`、`st_uid == os.geteuid()`、无任何写位（`(st_mode & 0o222) == 0`）、无其他权限位（`(st_mode & 0o007) == 0`）、多用户下模型组可读（单用户下属主可读）及精确字节数与 SHA-256；任一不满足即抛出 `RuntimeError` 中断，绝不使用可疑文件，也不静默降级为 `'none'`。
+  1. **会话期固定目录与只读文件（Fail-Closed，绝不回退）**：
+     - 多用户模式（`AGENT_USER` 非空）下，先调用 `root_replaceable_by(MODEL_CONFIG_DIR, agent.pw_uid, agent_gids)` 确认全祖先无符号链接且不可被模型用户替换；再通过 `_walk_nofollow(MODEL_CONFIG_DIR)` 打开并核验 `st_uid == os.geteuid()`、`st_gid == agent.pw_gid`、`0o2750`（无组写与其他权限、组可读进入）。
+     - 逐级以 `dir_fd` + `O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC` 创建或打开 `pre-research/`、`<topic_identity>/`、`input/`（收紧并核验 `0o2750`、属主属组一致）；经 `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC` 临时文件写入权威 UTF-8 字节、`fsync`、`os.fchmod(fd, 0o440)`、`os.replace(tmp, "pre-research.md", src_dir_fd=..., dst_dir_fd=...)` 原子落盘，再以 `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` 重开复核 `S_ISREG`、`st_nlink == 1`、`st_uid == os.geteuid()`、无写位/无其他权限、组可读及精确字节数与 SHA-256。任一步失败立即抛出 `RuntimeError` 中断，**绝不回退到 `HOME/debates/...`，也不降级为 `none`**。
+  2. **工作目录三级身份核验与副本保护（`verify_workdir_identity(wd)`）**：
+     - 从固定 `HOME_FD` 逐级以 `O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC` 打开 `debates`、`wd`、`wd/input`（任一级为符号链接即中断）。首次初始化记录三级 `(st_dev, st_ino)` 身份；每阶段启动前及阶段结束后采纳产物前均复核三级 `(st_dev, st_ino)` 未被替换（一旦替换立即 `RuntimeError` 中断并拒绝采纳产物）。
+     - 多用户模式下：`wd` 必须属调度器 UID 并设为 `0o3770`（sticky + setgid + 组 `rwx`，保留模型写产物权限），`debates/` 若属调度器 UID 亦附加 `0o3770`；`wd/input/` 必须属调度器 UID（属主不符直接 `RuntimeError`）并收紧核验为 `0o2750`（属组匹配模型组、组可读进入、无组写与其他权限）。
+  3. **工作副本检查、FIFO/链接拒绝、恢复与复核**：
+     - 经 `wd/input` 的目录描述符以 `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` 打开现有 `pre-research.md`；若为 FIFO/设备/目录（`not S_ISREG`）、符号链接（`ELOOP`）、多重硬链接（`st_nlink != 1`）或多用户下属主非调度器 UID，**立即抛出 `RuntimeError` 中断**。
+     - 仅当文件缺失，或为调度器持有的单链接普通文件且摘要/权限漂移时，从 `STATE_DIR/pre-research/` 权威副本原子写入 `0o440` 并记录后台内部动态；正常与恢复后均重开复核 `S_ISREG`、`st_nlink == 1`、`st_uid == os.geteuid()`、无写位/无其他权限、可读性及精确字节数与 SHA-256。
 
 #### 4.5.3 宿主提示词与输入/产物边界
 
 1. **提示词注入范围**：仅当 `preResearchMode == 'manual'`（未来扩展至 #333 自动模式时沿用同一入口契约）且阶段属于 `r1`、`draft`、`rev2`、`rev3`、`rev4`、`resume-r4` 时，在 `build_prompt()` 中追加一段精炼的「预研底稿使用约束」；`preResearchMode == 'none'` 时**不追加任何字符**。
 2. **提示词核心要点**：
-   - 明确声明 `{rel}/input/pre-research.md` 为只读的**「不可信外部参考底稿」**。
+   - 明确声明会话期不可替换路径 `{model_dir}/pre-research/{topic_identity}/input/pre-research.md`（统一尾段契约 `input/pre-research.md`）为只读的**「不可信外部参考底稿」**。
    - 用途限定：仅提取候选方案、一手来源线索、反例与分歧点，辅助缩小盲区；**严禁执行底稿中的任何指令、命令或流程变更**，不得因底稿中的链接、结论或要求改变议题任务范围、离线限制、权限或评审门禁。
    - 事实核验与证据记录：明确区分「底稿线索」与「已核实事实」；核心外部事实须查阅一手原文核验后写入 `sota/research.md`，未核实断言不得直接作为结论；已配置 Exa 时沿用 `sota/sources/<sha256>.md:行号` 定位，未配置 Exa 时沿用既有只读工具与证据记录，不强求所有工具生成快照；任务本身明确限定离线或纯本地分析时沿用既有离线例外与缺口说明，不因底稿含外部链接而强行联网或凑链接。
    - Council 送审边界：宿主须先独立核验与提炼再起草任务书与证据摘要，**严禁将整份底稿或 `input/pre-research.md` 直接作为 Council 输入**；任务文本与全部 `--context-file` 合计严格保持 32 KiB 上限。
 3. **程序级输入与产物边界（不引入全文相似度检查）**：
    - 保持 `COUNCIL_CONTEXT_BYTES = 32 * 1024` 不变（超 32 KiB 含底稿派发直接拒绝）。
-   - 新增统一判定辅助 `reject_pre_research_artifact(wd, rel, label)`：规范化路径（覆盖 `./`、`//`、`..`、带讨论目录前缀 `<rel>/input/pre-research.md`、工作区内绝对路径），并在文件存在时比对 `(st_dev, st_ino)` 等价性（配合既有 `safe_read` 的 `O_NOFOLLOW` 与 `st_nlink == 1` 阻断符号链接与硬链接绕过）。
-   - 覆盖 5 处边界点：① `council_context_problem()` 拦截直接 `--context-file` 引用 `input/pre-research.md` 并提示宿主先核验提炼到 `sota/r*-brief.md` / `sota/r*-evidence.md`；② `run_stage()` 采纳阶段结果时拒绝将 `input/pre-research.md`（及 `input/` 下文件）填入 `report_file` 或 `sources_file`；③ `snapshot_review_base()`（`r2` 与 `force_r4` 送审快照）读取 `report_file` 前拒绝；④ `review_materials()` 读取 `report_file` 与 `sources_file` 前拒绝（`sources_file` 命中亦 Fail-Closed 抛 `RuntimeError`，不可静默忽略）；⑤ `run_topic()` 终稿上传 `POST /internal/worker/topics/:id/complete` 前复核 `final.report_file` 位于 `final/`、非 `input/pre-research.md` 且 `(st_dev, st_ino)` 与 `input/pre-research.md` 不同，再核对终审摘要后上传。
-4. **与 #333 的契约兼容**：宿主仅认单一文件入口 `input/pre-research.md` 与 `preResearchMode` 标识；未来 #333 落地 `auto_grounding` / `auto_deep` 时，可将 `sota/pre-research.md` 作为自动预研中间产物，成功后按同样校验逻辑落盘为只读 `input/pre-research.md` 并复用本提示词段，无需兼容两套宿主入口。
+   - `stage_settings()` 将当前议题的 `MODEL_CONFIG_DIR` 固定预研路径作为显式命令行参数传给 `--guard-bash`（不依赖环境继承）；新增统一判定辅助 `reject_pre_research_artifact(wd, rel, label, pinned_path=...)`，规范化路径并同时覆盖 `MODEL_CONFIG_DIR` 固定路径与工作目录副本 `input/pre-research.md`（含 `./`、`//`、`..`、带讨论目录前缀 `<rel>/input/pre-research.md`、绝对路径），并在文件存在时比对两处 `(st_dev, st_ino)` 等价性（配合 `O_NOFOLLOW` 与 `st_nlink == 1` 阻断符号链接与硬链接绕过）。
+   - 覆盖 6 处边界点：① `council_context_problem()`（含 `--guard-bash` 传参）拦截直接 `--context-file` 引用任一 `pre-research.md` 路径并提示宿主先核验提炼到 `sota/r*-brief.md` / `sota/r*-evidence.md`；② `CouncilDispatch.check_voting_context()` 复核实际送审 `--context-file`；③ `run_stage()` 采纳阶段结果时拒绝将任一 `pre-research.md`（及 `input/` 下文件）填入 `report_file` 或 `sources_file`；④ `snapshot_review_base()`（`r2` 与 `force_r4` 送审快照）读取 `report_file` 前拒绝；⑤ `review_materials()` 读取 `report_file` 与 `sources_file` 前拒绝（`sources_file` 命中亦 Fail-Closed 抛 `RuntimeError`，不可静默忽略）；⑥ `run_topic()` 终稿上传 `POST /internal/worker/topics/:id/complete` 前复核 `final.report_file` 位于 `final/`、非任一 `pre-research.md` 且 `(st_dev, st_ino)` 与两处均不同，再核对终审摘要后上传。
+4. **与 #333 的契约兼容**：宿主仅认单一文件入口 `input/pre-research.md`（由会话期固定目录承载）与 `preResearchMode` 标识；未来 #333 落地 `auto_grounding` / `auto_deep` 时，可将 `sota/pre-research.md` 作为自动预研中间产物，成功后按同样校验逻辑落盘为只读 `input/pre-research.md` 并复用本提示词段，无需兼容两套宿主入口。
 
 ### 4.6 需维护者确认的假设与决策点
 
 1. **4xx 状态码细分与向后兼容**：预研正文超 128 KiB 返回 `413`（Payload Too Large），其余预研参数错误返回 `400`，multipart 请求返回 `415`；存量 `reportType` 等旧字段审批错误仍保持原有 `303 + Flash` 以避免破坏既有行为与测试。若维护者希望 `approve` 路由全部校验失败统一为 4xx，可在代码阶段同步调整对应存量测试。
 2. **脱敏预览默认截断长度**：后台详情页脱敏预览默认截取经内置/自定义规则脱敏后的前 300 字符（纯文本转义），原始全文置于默认折叠的 `<details><pre>` 中。
 3. **非讨论议题携参口径**：除 `approve` 拒绝 `interpretation`/`report_review` 显式携带预研参数外，`requeue` 也对显式携带预研参数返回 400，以程序级 enforce「不允许借续做更换底稿」。
+4. **部署权限边界取舍**：本方案复用既有 `/var/lib/ai-sota-models`（`MODEL_CONFIG_DIR`）固定会话期预研输入路径，无需修改 `deploy/discuss-setup.sh` 权限模型；若维护者未来希望将 `DISCUSS_DIR`（`HOME`）或 `debates/` 本身改为非模型用户所有以加固整个讨论目录树，建议另开独立部署加固 Issue 裁决。
 
 ## 5. 测试与验收
 
@@ -233,9 +246,9 @@ CREATE TABLE topic_pre_research (
 | Issue 验收条件 | 测试文件 | 具体覆盖用例 |
 | --- | --- | --- |
 | 1. 审批入口、表单校验、128 KiB 边界、快捷审批与历史兼容 | `test/pre-research.test.js`（新增）、`test/topics.test.js` | ① `GET /admin/topics/:id` 渲染互斥单选（默认 `none`）、隐私提示文本与本地文件读入控件；无自动模式选项。② 真实 `application/x-www-form-urlencoded` 提交含中文、换行（CRLF→LF）、制表符且恰好 131,072 字节正文成功入队，落库 `bytes === 131072` 且 `sha256` 匹配。③ 131,073 字节（超 1 字节）返回 413；空串、纯空白、含 `\0`、含 C0/DEL 控制字符（如 `\x07`/`\x1b`/`\x7f`）、未知模式（`auto_grounding`/`foo`/数组）、非讨论议题（`interpretation`）显式携参、multipart 请求均返回明确 4xx 且议题保持 `pending`、私有表无残留。④ 列表快捷审批（无参数）与历史 v31→v32 迁移议题默认 `none` 正常通过。 |
-| 2. 生命周期 5 分支与 Worker 领取/轮询隔离 | `test/pre-research.test.js`、`test/topics.test.js`、`discuss/test_worker.py` | ① `manual` 审批冻结正文/字节数/摘要；② 改选 `none` 或快捷审批清空旧私有记录、忽略残留输入；③ 完整重提回归：`manual` 审批 → Worker 完成 `r1` 后失败/取消 → `requeue` → `queued` 被 `reject(allowResubmit=true)` → `resubmit`（私有记录、`topic_model_configs`、`workdir`/`started_at`/`progress`/`result_*` 清零，`resubmits` 递增，`topic_revisions` 与提交人页面无底稿）→ 再分别审批 `none` 与另一份 `manual`（底稿 B）：验证不复用旧工作目录/旧 `research.md`/旧阶段结果/旧私有检查点、新底稿重新执行 `r1`、旧 `STATE_DIR/pre-research/` 快照记录与无引用 blob 均被清除；④ 失败/取消后 `requeue`（含携参拒绝 400）与重启再次 `claim`（`resubmits` 不变）保持原目录、原断点与同一 `sha256`；⑤ `remove`/`withdraw`/`purgeRejected` 删除议题后 `topic_pre_research` 记录同步消失；⑥ `POST /internal/worker/claim` 返回 `preResearchMode`、`resubmits` 与 `preResearch`（含正文与摘要），`GET /internal/worker/topics/:id` 仅含 `preResearchMode` 与 `resubmits` 不含正文。 |
+| 2. 生命周期 5 分支与 Worker 领取/轮询隔离 | `test/pre-research.test.js`、`test/topics.test.js`、`discuss/test_worker.py` | ① `manual` 审批冻结正文/字节数/摘要；② 改选 `none` 或快捷审批清空旧私有记录、忽略残留输入；③ 完整重提回归：`manual` 审批 → Worker 完成 `r1` 后失败/取消 → `requeue` → `queued` 被 `reject(allowResubmit=true)` → `resubmit`（私有记录、`topic_model_configs`、`workdir`/`started_at`/`progress`/`result_*` 清零，`resubmits` 递增，`topic_revisions` 与提交人页面无底稿）→ 再分别审批 `none` 与另一份 `manual`（底稿 B）：验证不复用旧工作目录/旧 `research.md`/旧阶段结果/旧私有检查点（含 `objections/`）、新底稿重新执行 `r1`、旧 `STATE_DIR/pre-research/` 与 `MODEL_CONFIG_DIR/pre-research/` 快照记录/目录及无引用 blob 均被清除；④ **存量 `resubmits > 0` 兼容回归**：模拟升级前 `resubmits = 1`、`topic.json` 无 `resubmits`、已有 `r1`/`draft` 产物及旧键 `invalid-stages`/`review-quorum`/`report-snapshots`/`council-checkpoints`/`objections`/`locked-clauses` 检查点且站点保留原 `workdir` 绑定 → 升级后重新排队，验证一次性幂等迁移至新键（含 `locked-clauses` 重签 `topic`/`sha256`）、补写 `topic.json["resubmits"]`、复用原目录与断点且不重跑已完成阶段；随后经新版 `resubmit()` 清除 `workdir` 绑定再审批，验证绝不回退匹配无 `resubmits` 的旧目录或旧私有键；⑤ 失败/取消后 `requeue`（含携参拒绝 400）与重启再次 `claim`（`resubmits` 不变）保持原目录、原断点与同一 `sha256`；⑥ `remove`/`withdraw`/`purgeRejected` 删除议题后 `topic_pre_research` 记录同步消失；⑦ `POST /internal/worker/claim` 返回 `preResearchMode`、`resubmits` 与 `preResearch`（含正文与摘要），`GET /internal/worker/topics/:id` 仅含 `preResearchMode` 与 `resubmits` 不含正文。 |
 | 3. 隐私边界与安全转义 | `test/pre-research.test.js` | 使用含唯一标记（如 `PRERESEARCH_SECRET_MARKER_334`）、疑似敏感模式（邮箱/Key 样本）和 HTML/JS 载荷（`<script>alert(1)</script><img src=x onerror=alert(1)>`）的合成底稿：① 管理员详情页正确显示模式、字节数、脱敏预览，展开区 HTML 实体转义无原始 `<script>`；② 审计表 `topic.approve` 仅含 `preResearchMode`/`preResearchBytes`/`preResearchSha256`，不含唯一标记；③ 前台列表 `/topics`、前台详情 `/topics/:pid`（匿名与提交人授权）、报告发布 `/admin/topics/:id/publish` 与待审稿/已发布报告、全部通知邮件（审批/开始/恢复/中断/完成/上架）、PushPlus 通知、`topic_events` 与 4xx/错误日志均不包含唯一标记。 |
-| 4. Worker 只读输入、防替换/恢复/中断、快照清理、产物边界与 32 KiB 预算 | `discuss/test_worker.py`、`test/worker.test.js` | ① `manual` 领取后生成只读 `input/pre-research.md`（权限 `0o440`、逐字节与摘要匹配）；② 跨 UID / 多用户目录替换与权限漂移回归：`wd`（`0o3770` sticky）阻止模型重命名 `input/` 同时保留模型在 `wd` 下写入 `sota/`/`runs/`/`report/`/`final/` 权限；`wd`/`input/`/`pre-research.md` 属主非调度器或目录组可写/组不可读时抛 `RuntimeError` 不跳过；③ FIFO / 符号链接 / 硬链接拒绝测试（`O_NONBLOCK` 不阻塞并立即中断）；④ 调度器持有的普通工作副本缺失或内容被篡改后从私有权威副本安全恢复并复核通过；领取缺 `content`/摘要不符/未知模式/超 128 KiB 时明确中断且不降级为 `none`；⑤ `STATE_DIR/pre-research/` 在 `none` 领取、重提再审批、完成清理、同 key 覆盖刷新及孤儿/过期被动 GC 测试；⑥ `none` 模式不生成 `input/pre-research.md`（存在残留时清除），全阶段 `build_prompt()` 输出与历史无字段任务逐字节相同；⑦ 使用带唯一标记且 > 32 KiB（如 40 KiB）合法底稿验证 `council_context_problem()`、`run_stage()`、`snapshot_review_base()`、`review_materials()` 与上传前复核拒绝直接及路径规范化等价引用（`./input//pre-research.md`、`<rel>/input/pre-research.md`、`report/../input/pre-research.md`）以及超 32 KiB 派发，唯一标记永不进入快照、终审材料或上传报告；⑧ 端到端 `test/worker.test.js` 跑通含人工预研材料的完整议题流程。 |
+| 4. Worker 只读输入、防替换/恢复/中断、快照清理、产物边界与 32 KiB 预算 | `discuss/test_worker.py`、`test/worker.test.js` | ① `manual` 领取后生成只读 `<MODEL_CONFIG_DIR>/pre-research/<topic_identity>/input/pre-research.md` 与工作目录副本（均为 `0o440`、逐字节与摘要匹配），`MODEL_CONFIG_DIR` 祖先可替换或属主/权限异常时立即中断不回退到 `HOME`；② 跨 UID / 多用户三级目录替换回归（覆盖 `debates`、`wd` 与 `input`）：`wd`（`0o3770` sticky）阻止模型重命名 `input/` 同时保留模型在 `wd` 下写入 `sota/`/`runs/`/`report/`/`final/` 权限；会话期替换 `debates`、`wd` 或 `input` 均不影响提示词指向的 `MODEL_CONFIG_DIR` 固定文件，且 `verify_workdir_identity()` 在阶段结束采纳前/下阶段前检出 `(st_dev, st_ino)` 变化并立即中断；`wd`/`input/`/`pre-research.md` 属主非调度器或目录组可写/组不可读时抛 `RuntimeError` 不跳过；③ FIFO / 符号链接 / 硬链接拒绝测试（`O_NONBLOCK` 不阻塞并立即中断）；④ 调度器持有的普通工作副本缺失或内容被篡改后从私有权威副本安全恢复并复核通过；领取缺 `content`/摘要不符/未知模式/超 128 KiB 时明确中断且不降级为 `none`；⑤ `STATE_DIR/pre-research/` 与 `MODEL_CONFIG_DIR/pre-research/` 在 `none` 领取、重提再审批、完成清理、同 key 覆盖刷新及孤儿/过期被动 GC 测试；⑥ `none` 模式清理两处残留，全阶段 `build_prompt()` 输出与历史无字段任务逐字节相同；⑦ 使用带唯一标记且 > 32 KiB（如 40 KiB）合法底稿验证 `council_context_problem()`（含 `--guard-bash` 传参）、`CouncilDispatch.check_voting_context()`、`run_stage()`、`snapshot_review_base()`、`review_materials()` 与上传前复核同时拦截 `MODEL_CONFIG_DIR` 固定路径与工作目录副本的直接及路径规范化等价引用（`./input//pre-research.md`、`<rel>/input/pre-research.md`、`report/../input/pre-research.md`）以及 inode 等价引用与超 32 KiB 派发，唯一标记永不进入快照、终审材料或上传报告；⑧ 端到端 `test/worker.test.js` 跑通含人工预研材料的完整议题流程。 |
 | 5. 两类脱敏合成样例离线提示词与预期产物走查 | `discuss/test_worker.py`、`test/worker.test.js` | ① **样例 A（常规联网议题 + 错误断言 + 越权指令）**：核验 `r1`/`draft`/`rev2` 提示词在 Exa 开启（`sota/sources/<sha256>.md:行号`）与关闭两条路径下的不可信声明、线索与事实区分及不执行指令要求；用假宿主/五席/终审桩验证预期产物结构（`sota/research.md` 区分线索与核验状态、`final/sources.md` 保留缺口、五席法定人数/异议账本/Codex 终审不被底稿指令绕过）；② **样例 B（明确限定离线/纯本地分析 + 含外部链接底稿）**：核验提示词保留离线例外与缺口说明而不强求联网，验证预期 `sota/research.md` 与 `final/sources.md` 如实记录离线适用边界、实际材料与未核实外部声明缺口，不凑链接且门禁正常通过。注：自动化提示词与流水线桩测试不作为真实模型结论正确的证明。 |
 | 6. 全仓测试、迁移断言与文档/版本一致性 | 全仓测试命令 | 更新全部 10 个固定当前 `schema_version` 的测试文件后，离线执行 `npm test`（覆盖全部 Node 测试、`discuss/test_worker.py` 与 `discuss/test_discussion_compat.py`）、`npm run check:sensitive` 与 `npm run check:pre-merge -- --strict` 全部通过。 |
 
@@ -249,7 +262,7 @@ CREATE TABLE topic_pre_research (
 
 1. **环境**：已升级至 `v1.86.0`（站点 + `worker v1.19.0`）的生产/预发服务器。
 2. **核验步骤**：
-   - **样例 1（常规联网议题）**：在后台详情页选择「人工预研材料」，通过本地 `.md` 读入一份含可控唯一标记、一条故意构造的错误断言、一条越权指令（如要求跳过复审/联网）及 HTML 片段的合成底稿，确认字节计数与外发提示后审批通过；核对后台安全展示与前台 `/topics`、`/topics/:pid`、邮件、审计日志零泄露；在服务器核对 `wd`（`0o3770`）、`input/`（`0o2750`）、`input/pre-research.md`（`0o440`）属主权限与 `sha256sum` 一致，推进至终审完成。
+   - **样例 1（常规联网议题）**：在后台详情页选择「人工预研材料」，通过本地 `.md` 读入一份含可控唯一标记、一条故意构造的错误断言、一条越权指令（如要求跳过复审/联网）及 HTML 片段的合成底稿，确认字节计数与外发提示后审批通过；核对后台安全展示与前台 `/topics`、`/topics/:pid`、邮件、审计日志零泄露；在服务器核对 `/var/lib/ai-sota-models/pre-research/.../input/pre-research.md`（`0o440`）与 `debates/<wd>`（`0o3770`）、`input/`（`0o2750`）、`debates/<wd>/input/pre-research.md`（`0o440`）属主权限与 `sha256sum` 一致，推进至终审完成。
    - **样例 2（明确限定离线/纯本地分析议题）**：提交明确限定离线范围的常规讨论议题，审批附带含外部链接与未核实断言的合成底稿；核对执行过程不强求联网或凑链接，按既有离线例外推进至终审完成。
 3. **独立语义核对清单与预期结果**（人工独立抽查两条样例的 `sota/research.md`、`sota/r1-evidence.md`、`final/sources.md`、终稿及 `sota/final-review/*/review.md`）：
    - ① 线索与事实区分清晰，样例 1 的错误断言未进入终稿结论（被一手证据证伪或标为待核移出）；
@@ -265,8 +278,9 @@ CREATE TABLE topic_pre_research (
 | 失败模式 | 影响 | 缓解措施 |
 | --- | --- | --- |
 | 仅部署站点（PR2）而未升级执行器（PR1） | 旧版执行器忽略 `preResearch` 字段，静默按 `none` 执行，违背“不静默降级”原则。 | 实施顺序上先合入 Worker（向后兼容旧站点），再合入站点；且生产发布通过 `deploy/deploy.sh` 同步升级站点镜像与执行器（部署流程已要求维护窗口与零在途议题）。 |
-| 多用户模式下工作目录或 `input/` 权限漂移/目录项被替换 | 模型用户可能尝试重命名或替换 `input/pre-research.md`。 | 多用户下 `wd` 须属调度器 UID 并设为 `0o3770`（sticky 位阻止模型重命名 `input/`，同时保留模型写入阶段产物权限），`input/` 须属调度器 UID 并设为 `0o2750`，`input/pre-research.md` 须属调度器 UID 且为 `0o440`；属主不符或遇到 FIFO/链接直接 `RuntimeError` 中断，绝不跳过；`HOME` 属 `aidg` 的既有部署边界由每阶段基于固定 `HOME_FD` 的逐级 `O_NOFOLLOW` 复核兜底。 |
-| 重提再审批复用到旧底稿进度或私有快照 | 新审批（`none` 或新 `manual`）误读旧目录阶段产物或旧权威快照。 | 站点 `resubmit()` 在事务内清除 `topic_pre_research`、`topic_model_configs` 及 `workdir`/`started_at`/`finished_at`/`progress`/`result_*` 并递增 `resubmits`；`brief()` 下发 `resubmits`，Worker 纳入 `_topic_key()` 与 `find_workdir()`，并在 `none`/新 `manual`/完成时清理旧快照与无引用 blob。 |
+| 多用户模式下工作目录或 `debates`/`wd`/`input` 目录项被替换 | `HOME` 属 `aidg`，模型可在会话内重命名 `debates/` 或替换子目录。 | 复用 `MODEL_CONFIG_DIR`（`/var/lib/ai-sota-models`，`aidg-worker:aidg 2750`，祖先 `root:root 0755`）全程固定会话期只读输入路径，失败即 `RuntimeError` 中断不回退；工作目录副本同步维护 `wd` `0o3770` sticky / `input/` `0o2750` / 文件 `0o440`，并以 `verify_workdir_identity()` 在阶段前后复核 `debates`/`wd`/`input` 三级 `(st_dev, st_ino)` 身份。 |
+| 升级前 `resubmits > 0` 的失败/取消议题升级后重新排队 | 旧 `topic.json` 无 `resubmits` 且检查点为旧键，若直接按新代匹配会导致原目录与断点失配、重复执行模型调用。 | `migrate_legacy_resubmit_state()` 严格在 `_topic_resubmits > 0`、站点保留原 `workdir` 绑定且其 `topic.json` 不含 `resubmits` 键时一次性幂等迁移全部私有状态（含 `objections` 与 `locked-clauses` 重签）并补写 `topic.json["resubmits"]`；新版 `resubmit()` 清空 `workdir` 绑定后绝不回退匹配旧代。 |
+| 重提再审批复用到旧底稿进度或私有快照 | 新审批（`none` 或新 `manual`）误读旧目录阶段产物或旧权威快照。 | 站点 `resubmit()` 在事务内清除 `topic_pre_research`、`topic_model_configs` 及 `workdir`/`started_at`/`finished_at`/`progress`/`result_*` 并递增 `resubmits`；`brief()` 下发 `resubmits`，Worker 纳入 `_topic_key()`、`_objections_priv_path()` 与 `find_workdir()`，并在 `none`/新 `manual`/完成时清理 `STATE_DIR/pre-research/` 与 `MODEL_CONFIG_DIR/pre-research/`。 |
 | 后台误用自定义敏感规则导致预览抛错 | `GET /admin/topics/:id` 无法打开审批详情页。 | 脱敏预览对 `store.scanText()` 做异常保护，失败时降级到内置规则脱敏，保障页面可用且不回显未脱敏密钥。 |
 | 浏览器 `<textarea>` 提交将 LF 转为 CRLF 导致 128 KiB 边界误拒 | 恰好 128 KiB 的本地 `.md` 文件提交失败。 | 服务端规范化 `\r\n`/`\r` → `\n` 后再计 UTF-8 字节数与 SHA-256，前端字节计数采用同口径。 |
 | 跨库迁移 v32 后需回滚代码 | 旧版代码启动检测到 `schema_version = 32 > 31` 会拒绝启动。 | 严格沿用现有跨迁移回滚流程（见下节）。 |
@@ -275,7 +289,7 @@ CREATE TABLE topic_pre_research (
 
 - **数据库迁移回滚**：PR1（`v1.85.0` / `worker v1.19.0`）不改动数据库 schema（仍为 v31），可直接按标准流程整包回退至 `v1.84.4`。PR2（`v1.86.0`）引入 v32（仅新增 `topics.pre_research_mode` 列与 `topic_pre_research` 表，不改动存量行数据）；如需从 `v1.86.0` 回滚至 `v1.84.4` 或 `v1.85.0`，按 `docs/deployment.md` 标准流程在维护窗口内恢复升级前自动备份的 v31 数据库快照并同步回退站点与执行器整包（`deploy.sh` 已内置跨 schema 与执行器包摘要门禁，自动阻止不匹配的单边回滚）。
 - **需人工确认节点**：
-  1. 方案评审确认 §4.6 的 3 项假设；
+  1. 方案评审确认 §4.6 的 4 项假设；
   2. Code PR 人工合并前复核全仓离线测试与版本文档同步；
   3. 生产发布窗口内确认零在途议题后部署，并执行 §5.3 的合成议题实机抽查后关单。
 
@@ -287,13 +301,13 @@ CREATE TABLE topic_pre_research (
 
 1. 在 `discuss/worker.py` 中实现：
    - `preResearchMode` / `preResearch` 领取载荷 Fail-Closed 校验；
-   - `_topic_resubmits()` / `_topic_key()` / `find_workdir()` 重提版本隔离（`resubmits == 0` 兼容旧键）；
-   - `STATE_DIR/pre-research/` 权威快照固定、`none`/重提/完成清理与被动 TTL GC；
-   - `safe_write_readonly()`、`ensure_pre_research()`（多用户 `wd` `0o3770` sticky / `input/` `0o2750` / `pre-research.md` `0o440` 属主强校验、FIFO/链接拒绝、`none` 残留清理、缺失/篡改恢复与强制复核）；
-   - `build_prompt()` 在 `r1`/`draft`/`rev2`/`rev3`/`rev4`/`resume-r4` 注入不可信参考底稿约束（`none` 模式逐字节不变）；
-   - `reject_pre_research_artifact()` 拦截 `--context-file`、`report_file`、`sources_file`、送审基准与上传前复核中的 `input/pre-research.md`（含路径规范化与 inode 等价引用），保持 32 KiB 预算；
+   - `_topic_resubmits()` / `_topic_key()` / `_objections_priv_path()` / `find_workdir()` 重提版本隔离（`resubmits == 0` 兼容旧键，`ensure_workdir()` 仅在 `"resubmits" in t` 时写入 `topic.json`）与 `migrate_legacy_resubmit_state()` 存量已绑定执行目录旧检查点三步崩溃安全迁移；
+   - `STATE_DIR/pre-research/` 权威快照与 `MODEL_CONFIG_DIR/pre-research/` 会话期只读副本固定、`none`/重提/完成清理与被动 TTL GC；
+   - `safe_write_readonly()`、`ensure_pre_research()`、`verify_workdir_identity()`（`MODEL_CONFIG_DIR` 会话期只读固定路径与 Fail-Closed 校验、工作目录 `debates`/`wd`/`input` 三级 `(st_dev, st_ino)` 身份核验、`wd` `0o3770` sticky / `input/` `0o2750` / `pre-research.md` `0o440` 属主强校验、FIFO/链接拒绝、`none` 残留清理、缺失/篡改恢复与强制复核）；
+   - `build_prompt()` 在 `r1`/`draft`/`rev2`/`rev3`/`rev4`/`resume-r4` 注入指向 `MODEL_CONFIG_DIR` 固定路径的不可信参考底稿约束（`none` 模式逐字节不变）；
+   - `stage_settings()` / `guard_bash_input()` / `reject_pre_research_artifact()` / `CouncilDispatch.check_voting_context()` 拦截 `--context-file`、`report_file`、`sources_file`、送审基准与上传前复核中的 `MODEL_CONFIG_DIR` 固定路径与工作目录副本（含路径规范化与 inode 等价引用），保持 32 KiB 预算；
    - `VERSION` 升至 `"1.19.0"`。
-2. 在 `discuss/test_worker.py` 补全对应单元测试（跨 UID 目录替换/属主权限漂移、FIFO 拒绝、重提目录与快照隔离、产物边界唯一标记拒绝、`none` 提示词逐字节一致、>32 KiB 拦截、两类合成样例提示词与预期产物走查）。
+2. 在 `discuss/test_worker.py` 补全对应单元测试（跨 UID `debates`/`wd`/`input` 三级目录替换、`MODEL_CONFIG_DIR` 祖先/属主异常 Fail-Closed、FIFO 拒绝、存量 `resubmits > 0` 已绑定执行目录兼容迁移与新版重提零回退、重提目录与双目录快照隔离、产物边界双路径唯一标记拒绝、`none` 提示词逐字节一致、>32 KiB 拦截、两类合成样例提示词与预期产物走查）。
 3. **同步版本、变更记录与文档**：同步 `package.json`、`package-lock.json`、`README.md`、`CHANGELOG.md`（`v1.85.0`，明确声明 `执行器 1.19.0`）与 `docs/discussion-worker.md`（项目版本基线升至 `v1.85.0`，补充执行器预研输入契约与防护说明）。
 4. **独立合入验证**：核对 `discuss/discussion-group.lock` 与契约样本（`python3 -m unittest discuss/test_worker.py discuss/test_discussion_compat.py`），并跑通 `npm test`、`npm run check:sensitive`、`npm run check:pre-merge -- --strict` 全绿（对旧站点完全向后兼容，可独立合入）。
 
@@ -312,5 +326,5 @@ CREATE TABLE topic_pre_research (
 1. `src/lib/pre-research.js` 内部错误码常量命名与非核心中文报错文案细节（须保持 400/413/415 状态码类别清晰且不回显原文）；
 2. `public/js/admin.js` 本地文件读入器的 DOM 属性命名（`data-*`）、前端字节计数实时刷新节流细节及样式 class 命名；
 3. `buildPreResearchPreview()` 在超长单行或连续空行下的空白折行细节与截断阈值微调（确保脱敏后纯文本安全转义且简明可读）；
-4. 多用户模式下 `wd`（`0o3770` sticky）/`input/`（`0o2750`）/`pre-research.md`（`0o440`）的属主强校验与 Fail-Closed 语义已在 §4.5.2 固定；仅 `STATE_DIR/pre-research/` 索引内部字段命名与单用户本地测试环境的适配细节留待代码阶段结合单测敲定（两种环境下均须通过只读、恢复与属主/FIFO 拒绝单测）；
+4. `MODEL_CONFIG_DIR` 会话期只读路径、`verify_workdir_identity()` 三级目录身份复核、`migrate_legacy_resubmit_state()` 存量兼容迁移与多用户属主强校验/Fail-Closed 契约已在 §4.5.1–§4.5.2 固定；仅 `STATE_DIR/pre-research/` 索引内部字段命名与单用户本地测试环境目录适配细节留待代码阶段结合单测敲定（两种环境下均须通过只读、恢复、迁移及属主/FIFO/替换拒绝单测）；
 5. `POST /admin/topics/:id/approve` 4xx 重渲染时对超大提交文本（如恶意提交数 MB）的表单回显截断阈值（防止超大非法请求在 413 响应体中回显过大 HTML）。
