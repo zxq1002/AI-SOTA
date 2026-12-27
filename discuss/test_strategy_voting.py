@@ -50,10 +50,12 @@ class StrategyVotingTests(unittest.TestCase):
         path = "report/work.md"
         self.write(path, "# 决策\n\n" + block + "\n")
         self.write("sota/stages/rev3.json", json.dumps({"status": "done", "report_file": path}))
-        self.write("sota/r4-body.md", "# 决策\n\n" + block + "\n")
-        self.write("sota/r4-evidence.md", "# 证据摘要\n\n- E01：已核实；离线边界与缺口已记录，限制见 sota/research.md。\n")
-        self.write("sota/r4-brief.md", "逐项复核：report/work.md:1（已修复）\n")
-        args = ["务虚研判", "--context-file", str(self.wd / "sota/r4-body.md")]
+        self.write("sota/r4-body.md", block + "\n")
+        for name in ("brief", "evidence"):
+            self.write(f"sota/r4-{name}.md", "范围与一手证据\n")
+        args = ["务虚研判"]
+        for part in ("body", "brief", "evidence"):
+            args.extend(["--context-file", str(self.wd / f"sota/r4-{part}.md")])
         self.write("runs/r4-1/plan/args.json", json.dumps(args))
         return block, {"archive": str(self.archive), "args": args}
 
@@ -77,6 +79,15 @@ class StrategyVotingTests(unittest.TestCase):
                 worker.check_locked_clauses(text, record, "送审副本")
         with self.assertRaisesRegex(ValueError, "4 KiB"):
             worker.record_locked_clauses(self.topic, 1, "reviewer", [{**self.rows[0], "text": "文" * 1500}])
+
+    def test_r4_missing_inline_evidence_is_rejected_even_when_present_on_disk(self):
+        control = self.controller(self.register())
+        _, payload = self.stage_files()
+        payload["args"] = payload["args"][:-2]
+        self.write("runs/r4-1/plan/args.json", json.dumps(payload["args"]))
+        with self.assertRaisesRegex(ValueError, "r4-evidence"):
+            control.request("context", payload)
+        self.assertIsNone(control.archive)
 
     def test_native_context_requires_worker_mode_and_actual_council_context(self):
         record = self.register()
