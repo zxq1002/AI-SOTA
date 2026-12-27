@@ -2244,6 +2244,7 @@ class CouncilContextDelivery(unittest.TestCase):
                 full + " '核对 `VERDICT: APPROVE|REVISE|BLOCK` 与 $100 限额'",
                 full + r' "核对 \$100 与 \`code\`"',
                 full + " '核对' # $100",
+                dispatch + " \\\n  --context-file sota/r4-brief.md \\\n  --context-file sota/r4-body.md \\\n  --context-file sota/r4-evidence.md '核对正文'",
                 "grep -n scripts/council-run.sh CLAUDE.md | head -5",
                 'grep -n "$PAT" scripts/council-run.sh | head -5',
             ):
@@ -2263,6 +2264,10 @@ class CouncilContextDelivery(unittest.TestCase):
                 + dispatch + " --context-file sota/r4-brief.md --context-file sota/r4-body.md",
                 "wc -c sota/r4-*.md # check\n" + large,
                 check + " # preflight\nscripts/council-run.sh --context-file large.md 'review'",
+                "(cd debates/001 && wc -c sota/r4-*.md)\n" + dispatch + " --context-file sota/r4-brief.md",
+                "(wc -c sota/r4-*.md); " + large,
+                "(\n" + large + "\n)",
+                "wc -c sota/r4-*.md;(" + dispatch + " --context-file sota/r4-brief.md)",
                 f"({dispatch})",
             ):
                 result = guard(multi)

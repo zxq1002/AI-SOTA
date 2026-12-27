@@ -954,10 +954,15 @@ def _scan_r4_shell(command):
                 at_word_start = False
             continue
         if quote == '"':
-            stripped.append(ch)
             if escaped:
+                if ch == "\n":
+                    stripped.pop()
+                else:
+                    stripped.append(ch)
                 escaped = False
-            elif ch == "\\":
+                continue
+            stripped.append(ch)
+            if ch == "\\":
                 escaped = True
             elif ch == '"':
                 quote = None
@@ -966,9 +971,12 @@ def _scan_r4_shell(command):
                 has_expansion = True
             continue
         if escaped:
-            stripped.append(ch)
+            if ch == "\n":
+                stripped.pop()
+            else:
+                stripped.append(ch)
+                at_word_start = False
             escaped = False
-            at_word_start = False
         elif ch == "\\":
             stripped.append(ch)
             escaped = True
@@ -1009,26 +1017,30 @@ def council_context_problem(command, cwd, r4_dir=None):
     if r4_dir and COUNCIL_ENTRY in command:
         # 只核对直接、字面量派发；不尝试求值 shell 表达式。
         segments = [[]]
+        has_sep = has_paren = False
         for arg in args:
-            if re.fullmatch(r"[;&|\n]+", arg):
+            if re.fullmatch(r"[;&|()\n]+", arg):
+                if any(ch in arg for ch in ";&|\n"):
+                    has_sep = True
+                if "(" in arg or ")" in arg:
+                    has_paren = True
                 segments.append([])
             else:
                 segments[-1].append(arg)
         non_empty = [seg for seg in segments if seg]
-        has_subshell = any(arg in ("(", ")") for arg in args)
         for segment in non_empty:
-            prog = council_program([t for t in segment if t not in ("(", ")")])
+            prog = council_program(segment)
             direct = prog == COUNCIL_ENTRY or prog.endswith("/" + COUNCIL_ENTRY)
             if not direct and not ((Path(prog).name in _COMMAND_WRAPPERS | {"timeout"} or prog.startswith("-")) and
                                    any(COUNCIL_ENTRY in token for token in segment)):
                 continue
-            if len(non_empty) > 1:
+            if has_sep:
                 return "第四轮请将预检和正式派发拆开执行，每次单独调用讨论组入口。"
             if not direct:
                 return "第四轮请直接调用讨论组入口，不要使用 env 或其他包装命令。"
             if has_expansion:
                 return "第四轮请使用字面量任务和显式 --context-file，不使用动态展开。"
-            if has_subshell:
+            if has_paren or len(non_empty) > 1:
                 return "第四轮请将预检和正式派发拆开执行，每次单独调用讨论组入口。"
     program = council_program(args)
     if program != COUNCIL_ENTRY and not program.endswith("/" + COUNCIL_ENTRY):
