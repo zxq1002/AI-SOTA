@@ -729,6 +729,16 @@ class LiveDiscussionGroup(unittest.TestCase):
         self.assertIsNotNone(pin)
         contract = worker._parse_upstream_commits(root / "scripts", pin["commit"])
         self.assertEqual(contract["version"], pin["version"])
+        # 直接加载锁定讨论组项目的真实插件模块，与 load_pin/expected_digest_sets 返回的完整摘要映射逐项比对。
+        plugin_path = root / "scripts/lib/council-plugin.py"
+        spec = importlib.util.spec_from_file_location("locked_council_plugin_contract", plugin_path)
+        plugin = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(plugin)
+        version, digests, _orch = plugin.load_pin(str(root / ".claude/octopus-pin.json"))
+        self.assertEqual(version, pin["version"])
+        self.assertEqual(contract["sets"], [digests])
+        index = plugin.UPSTREAM_COMMITS[pin["commit"]][1]
+        self.assertEqual(contract["sets"][0], plugin.expected_digest_sets(version)[index])
         self.assertTrue(contract["sets"])
         for digest_map in contract["sets"]:
             self.assertTrue(isinstance(digest_map, dict) and digest_map)

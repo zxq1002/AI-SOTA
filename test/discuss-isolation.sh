@@ -9,7 +9,15 @@ set -euo pipefail
 [ "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs ] || { echo '需要以 cgroup v2 挂载 /sys/fs/cgroup' >&2; exit 1; }
 DELEGATED=/sys/fs/cgroup/ai-sota-isolation
 mkdir -p /fixture/stage /fixture/site /fixture/discussion /usr/local/bin "$DELEGATED"
-cp /repo/discuss/worker.py /repo/discuss/claude-routes.default.json /repo/deploy/agent-launch.sh /fixture/stage/
+cp /repo/discuss/worker.py \
+   /repo/discuss/model_capabilities.py \
+   /repo/discuss/council-seats.default.json \
+   /repo/discuss/claude-routes.default.json \
+   /repo/discuss/usage_collect.py \
+   /repo/scripts/check-claude-hook.py \
+   /repo/deploy/agent-launch.sh \
+   /repo/deploy/bwrap-apparmor.sh \
+   /fixture/stage/
 if ! command -v bwrap >/dev/null 2>&1; then
   DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq bubblewrap >/dev/null

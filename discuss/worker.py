@@ -4229,95 +4229,42 @@ def _octopus_safe_rel(path):
     return norm
 
 
-def _octopus_clean_digest_map(node):
+def _octopus_digest_map(node, what):
+    """严格解析锁定插件的文件摘要映射（相对路径 -> 64 位小写 SHA-256）。"""
     if not isinstance(node, dict) or not node:
-        return None
+        raise RuntimeError(f"锁定插件 {what} 格式无效（须为非空摘要映射）")
     out = {}
-    for key, item in node.items():
-        rel = _octopus_safe_rel(key)
-        if not rel or re.fullmatch(r"-?\d+", rel):
-            return None
-        if isinstance(item, str) and _OCTOPUS_HEX64.fullmatch(item.strip()):
-            out[rel] = item.strip().lower()
-        elif isinstance(item, dict) and (
-                "/" in rel or "." in rel):
-            digest = next((item[k].strip().lower() for k in ("sha256", "digest", "hash", "checksum")
-                           if isinstance(item.get(k), str) and _OCTOPUS_HEX64.fullmatch(item[k].strip())), None)
-            if digest is None:
-                return None
-            out[rel] = digest
-        else:
-            return None
+    for key, value in node.items():
+        if not isinstance(key, str) or key != key.strip() or "\\" in key or _octopus_safe_rel(key) != key:
+            raise RuntimeError(f"锁定插件 {what} 含不安全路径：{key!r}")
+        if not isinstance(value, str) or not _OCTOPUS_HEX64.fullmatch(value.strip()):
+            raise RuntimeError(f"锁定插件 {what} 含无效摘要：{key}")
+        digest = value.strip().lower()
+        if key in out and out[key] != digest:
+            raise RuntimeError(f"锁定插件 {what} 含冲突摘要：{key}")
+        out[key] = digest
     return out
 
 
-def _parse_octopus_digest_spec(value):
-    """解析 UPSTREAM_SHA256/UPSTREAM_SHA256_VARIANTS 的多种登记形态（含真实锁定脚本版本）。"""
-    result = {"defaults": [], "indexed": {}, "path_variants": {}}
-
-    def add_default(mapping):
-        if mapping and mapping not in result["defaults"]:
-            result["defaults"].append(mapping)
-
-    def add_indexed(index, mapping):
-        if mapping and mapping not in result["indexed"].setdefault(str(index), []):
-            result["indexed"][str(index)].append(mapping)
-
-    def walk(node, index=None, depth=0):
-        if node is None or depth > 12:
-            return
-        clean = _octopus_clean_digest_map(node)
-        if clean is not None:
-            if index is None:
-                add_default(clean)
-            else:
-                add_indexed(index, clean)
-            return
-        if isinstance(node, dict):
-            wrapper = False
-            for key, item in node.items():
-                if isinstance(key, str) and key.strip().lower() in (
-                        "files", "hashes", "digests", "checksums", "upstream", "sha256", "sha256_variants", "variants"):
-                    walk(item, index, depth + 1)
-                    wrapper = True
-            for key, item in node.items():
-                if isinstance(key, int) or (isinstance(key, str) and re.fullmatch(r"-?\d+", key.strip())):
-                    idx = str(int(key)) if isinstance(key, int) or key.strip().lstrip("-").isdigit() else str(key)
-                    if isinstance(item, list) and all(isinstance(entry, dict) for entry in item):
-                        for entry in item:
-                            walk(entry, idx, depth + 1)
-                    else:
-                        walk(item, idx, depth + 1)
-                    wrapper = True
-            for key, item in node.items():
-                rel = _octopus_safe_rel(key) if isinstance(key, str) else None
-                if not rel:
-                    continue
-                variants = None
-                if isinstance(item, list) and item and all(
-                        isinstance(entry, str) and _OCTOPUS_HEX64.fullmatch(entry.strip()) for entry in item):
-                    variants = {str(i): entry.strip().lower() for i, entry in enumerate(item)}
-                elif isinstance(item, dict) and item and all(
-                        re.fullmatch(r"-?\d+", str(k).strip()) and isinstance(v, str) and _OCTOPUS_HEX64.fullmatch(v.strip())
-                        for k, v in item.items()):
-                    variants = {str(int(str(k).strip())): v.strip().lower() for k, v in item.items()}
-                if variants:
-                    result["path_variants"].setdefault(rel, {}).update(variants)
-                    wrapper = True
-            if not wrapper:
-                for item in node.values():
-                    if isinstance(item, (dict, list)):
-                        walk(item, index, depth + 1)
-        elif isinstance(node, list):
-            if node and all(isinstance(entry, dict) for entry in node):
-                for i, entry in enumerate(node):
-                    walk(entry, index if index is not None else str(i), depth + 1)
-            else:
-                for entry in node:
-                    walk(entry, index, depth + 1)
-
-    walk(value)
-    return result
+def _octopus_expected_digest_sets(values, version):
+    """按锁定插件 expected_digest_sets(version) 契约生成摘要组：首项为主版本，其余逐项叠加变体。"""
+    if not isinstance(version, str) or not version:
+        raise RuntimeError("锁定插件 UPSTREAM_COMMITS 缺少有效版本")
+    upstream = values.get("UPSTREAM_SHA256")
+    if not isinstance(upstream, dict) or version not in upstream:
+        raise RuntimeError(f"锁定插件 UPSTREAM_SHA256 未登记 Octopus {version} 的摘要")
+    primary = _octopus_digest_map(upstream[version], f"UPSTREAM_SHA256[{version}]")
+    raw_variants = values.get("UPSTREAM_SHA256_VARIANTS")
+    variants = []
+    if raw_variants is not None:
+        if not isinstance(raw_variants, dict):
+            raise RuntimeError("锁定插件 UPSTREAM_SHA256_VARIANTS 格式无效")
+        entries = raw_variants.get(version, [])
+        if not isinstance(entries, (list, tuple)):
+            raise RuntimeError(f"锁定插件 UPSTREAM_SHA256_VARIANTS[{version}] 格式无效")
+        for i, entry in enumerate(entries):
+            variants.append(_octopus_digest_map(entry, f"UPSTREAM_SHA256_VARIANTS[{version}][{i}]"))
+    return [primary] + [{**primary, **variant} for variant in variants]
 
 
 def _octopus_registry_values(locked_root):
@@ -4350,118 +4297,31 @@ def _octopus_registry_values(locked_root):
     return values
 
 
-def _octopus_match_commit(registry, commit):
+def _parse_upstream_commits(locked_root, commit):
+    """按锁定脚本 load_pin/expected_digest_sets 契约解析提交绑定的唯一摘要组。"""
     commit = str(commit or "").strip().lower()
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
-        return None, None
-    if isinstance(registry, dict):
-        for key, value in registry.items():
-            key_s = str(key).strip().lower()
-            if key_s == commit or (len(key_s) >= 12 and key_s in commit):
-                return value, key_s
-    elif isinstance(registry, list):
-        for item in registry:
-            if not isinstance(item, dict):
-                continue
-            for field in ("commit", "sha", "upstream_commit", "ref", "tag"):
-                val = item.get(field)
-                if isinstance(val, str) and val.strip().lower() == commit:
-                    return item, commit
-    return None, None
-
-
-def _exercise_octopus_digest_sets(value, index=None):
-    parsed = _parse_octopus_digest_spec(value)
-    maps = []
-    if index is not None:
-        keys = [str(index)]
-        if isinstance(index, int) or (isinstance(index, str) and re.fullmatch(r"-?\d+", index.strip())):
-            keys = [str(int(index))]
-        for key in keys:
-            maps.extend(parsed["indexed"].get(key, []))
-    if not maps:
-        maps.extend(parsed["defaults"])
-    # path_variants: select the digest group index per path
-    if parsed["path_variants"]:
-        idx_key = str(index) if index is not None else "0"
-        override = {}
-        for rel, variants in parsed["path_variants"].items():
-            if idx_key in variants:
-                override[rel] = variants[idx_key]
-            elif len(variants) == 1:
-                override[rel] = next(iter(variants.values()))
-        if override:
-            if maps:
-                maps = [{**m, **override} for m in maps]
-            else:
-                maps = [override]
-    return maps
-
-
-def _parse_upstream_commits(locked_root, commit):
+        raise RuntimeError(f"octopus-pin.json 提交号无效：{commit[:12]}")
     values = _octopus_registry_values(locked_root)
     registry = values.get("UPSTREAM_COMMITS")
-    if registry is None:
+    if not isinstance(registry, dict) or not registry:
         raise RuntimeError("锁定插件未登记可核验的 UPSTREAM_COMMITS 表（Fail-Closed）")
-    entry, matched_key = _octopus_match_commit(registry, commit)
-    if entry is None:
+    if commit not in registry:
         raise RuntimeError(f"octopus-pin.json 指向未登记或缺少文件摘要的 UPSTREAM_COMMITS：{commit[:12]}")
-    version = None
-    index = None
-    direct_entry_map = _octopus_clean_digest_map(entry)
-    if direct_entry_map is not None:
-        sets = [direct_entry_map]
-    elif isinstance(entry, dict):
-        version = entry.get("version") or entry.get("plugin_version")
-        index = entry.get("digest_group", entry.get("group", entry.get("variant")))
-        sets = _exercise_octopus_digest_sets(entry, index)
-        if not sets:
-            sets = _exercise_octopus_digest_sets(entry.get("files") or entry.get("digests"), index)
-    elif isinstance(entry, (tuple, list)) and entry:
-        version = str(entry[0]) if entry[0] is not None else None
-        if len(entry) > 1:
-            index = entry[1]
-        sets = []
-    elif isinstance(entry, str):
-        version = entry or None
-        sets = []
-    else:
-        sets = []
-    base_maps = _exercise_octopus_digest_sets(values.get("UPSTREAM_SHA256"), index)
-    variant_maps = _exercise_octopus_digest_sets(values.get("UPSTREAM_SHA256_VARIANTS"), index)
-    if index is not None and not variant_maps:
-        # 某些登记使用版本号作为变体键
-        variant_maps = _exercise_octopus_digest_sets(values.get("UPSTREAM_SHA256_VARIANTS"), version)
-    combined = []
-    if base_maps and variant_maps:
-        for base in base_maps:
-            for variant in variant_maps:
-                combined.append({**base, **variant})
-    elif variant_maps:
-        combined.extend(variant_maps)
-    elif base_maps:
-        combined.extend(base_maps)
-    if not sets:
-        sets = combined
-    elif variant_maps or base_maps:
-        # 直接登记与摘要表并存时也核对摘要表
-        sets = sets or combined
-    if not sets:
-        raise RuntimeError(f"octopus-pin.json 指向未登记或缺少文件摘要的 UPSTREAM_COMMITS：{commit[:12]}")
-    # 去重并校验路径/摘要格式
-    unique = []
-    for digest_map in sets:
-        clean = {}
-        for rel, digest in digest_map.items():
-            safe = _octopus_safe_rel(rel)
-            if not safe or not isinstance(digest, str) or not _OCTOPUS_HEX64.fullmatch(digest.strip()):
-                raise RuntimeError(f"UPSTREAM_COMMITS 含不安全路径或无效摘要：{rel}")
-            clean[safe] = digest.strip().lower()
-        if clean and clean not in unique:
-            unique.append(clean)
-    if not unique:
-        raise RuntimeError(f"octopus-pin.json 指向未登记或缺少文件摘要的 UPSTREAM_COMMITS：{commit[:12]}")
-    return {"version": str(version).strip() if version else None, "commit": commit, "sets": unique}
+    entry = registry[commit]
+    if not isinstance(entry, (tuple, list)) or len(entry) != 2:
+        raise RuntimeError(f"锁定插件 UPSTREAM_COMMITS[{commit[:12]}] 格式无效（须为 (版本, 摘要组序号)）")
+    version, index = entry
+    if not isinstance(version, str) or not version.strip():
+        raise RuntimeError(f"锁定插件 UPSTREAM_COMMITS[{commit[:12]}] 缺少有效版本")
+    version = version.strip()
+    if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+        raise RuntimeError(f"锁定插件 UPSTREAM_COMMITS[{commit[:12]}] 摘要组序号无效：{index!r}")
+    sets = _octopus_expected_digest_sets(values, version)
+    if index >= len(sets):
+        raise RuntimeError(
+            f"锁定插件 UPSTREAM_COMMITS[{commit[:12]}] 摘要组序号 {index} 超出 {version} 已登记范围（{len(sets)} 组）")
+    return {"version": version, "commit": commit, "sets": [sets[index]]}
 
 
 def _octopus_agent_home(agent_home=None):
@@ -5704,22 +5564,75 @@ def freeze_stage_check_manifest(wd, stage, topic, *, affected=None, will_clear=T
 
     if preserve_pending:
         preserved = []
-        seen = {p["id"] for p in pending if isinstance(p, dict) and isinstance(p.get("id"), str)}
+        seen_ids = set()
         for item in preserve_pending:
             if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"].strip():
                 continue
-            ident = item["id"]
-            if ident in seen:
+            ident = item["id"].strip()
+            if ident in seen_ids:
                 continue
             row = {k: item.get(k) for k in (
                 "id", "kind", "seat", "seatLabel", "location", "fingerprint", "shortId",
                 "objectionId", "finalReview", "rejectedByFinalReview") if item.get(k) is not None}
+            row["id"] = ident
             if not row.get("kind"):
                 row["kind"] = "strong"
             preserved.append(row)
-            seen.add(ident)
-        # 保持历史冻结项在前、新发现项在后，避免重排时丢失尚未闭环的待核项。
-        pending = preserved + pending
+            seen_ids.add(ident)
+
+        def frozen_identity(item):
+            """同一待核项判据：来源（席位/异议/终审序号）+ 摘要指纹，缺指纹不得合并。"""
+            kind = item.get("kind") or "strong"
+            fingerprint = item.get("fingerprint")
+            if not isinstance(fingerprint, str) or not fingerprint.strip():
+                return None
+            if kind == "ordinary":
+                source = (str(item.get("objectionId") or item.get("shortId") or ""),)
+            elif kind == "final_review":
+                source = (str(item.get("finalReview") or ""),)
+            else:
+                source = (str(item.get("seat") or ""),)
+            return (str(kind), *source, fingerprint.strip())
+
+        def allocate_unused_id(ident, used):
+            """旧冻结项优先占用原 ID；新发现的不同问题改用未占用的同席序号/后缀。"""
+            if ident not in used:
+                return ident
+            m = re.match(r"^(B-.+)-(\d+)$", ident)
+            if m:
+                prefix, number = m.group(1), int(m.group(2))
+                while f"{prefix}-{number}" in used:
+                    number += 1
+                return f"{prefix}-{number}"
+            suffix = 2
+            while f"{ident}-{suffix}" in used:
+                suffix += 1
+            return f"{ident}-{suffix}"
+
+        preserved_identities = {ident for ident in (frozen_identity(item) for item in preserved) if ident}
+        used_ids = set(seen_ids)
+        reassigned = []
+        new_identities = set()
+        for item in pending:
+            if not isinstance(item, dict):
+                continue
+            identity = frozen_identity(item)
+            if identity is not None and (identity in preserved_identities or identity in new_identities):
+                # 确为同一问题：沿用旧冻结项及其 ID（或已登记的新项），不重复追加。
+                continue
+            row = dict(item)
+            ident = str(row.get("id") or "").strip()
+            if not ident:
+                continue
+            row["id"] = allocate_unused_id(ident, used_ids)
+            used_ids.add(row["id"])
+            if not row.get("kind"):
+                row["kind"] = "strong"
+            if identity is not None:
+                new_identities.add(identity)
+            reassigned.append(row)
+        # 保持历史冻结项在前、新发现项在后；同席同编号的不同问题分配未占用编号，避免旧项被丢弃。
+        pending = preserved + reassigned
 
     draft_key = DRAFT_STAGE_FOR_REVIEW.get(review_stage, "rev3")
     draft_result = load_result(wd, draft_key) or {}

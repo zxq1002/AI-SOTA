@@ -4833,12 +4833,13 @@ class OfflinePolicyAndIsolation(unittest.TestCase):
         _write(pinned / "agents/extra.md", "companion-non-digest\n")
         digests = {rel: hashlib.sha256((pinned / rel).read_bytes()).hexdigest()
                    for rel in (manifest_rel, common_rel, plugin_rel)}
-        # 真实锁定脚本结构：提交映射到 (版本, 摘要组序号)，摘要来自 UPSTREAM_SHA256 与 UPSTREAM_SHA256_VARIANTS。
+        # 真实锁定脚本结构：UPSTREAM_COMMITS 映射到 (版本, 摘要组序号)；UPSTREAM_SHA256 按版本分组，
+        # UPSTREAM_SHA256_VARIANTS 按版本列出覆盖项，序号 1 为叠加首个变体后的摘要组。
         _write(locked / "lib" / "council-env.sh", 'pin_config="$COUNCIL_ROOT/.claude/octopus-pin.json"\n')
         _write(locked / "lib" / "council-plugin.py",
                "UPSTREAM_COMMITS = " + repr({commit: (version, 1)}) + "\n"
-               "UPSTREAM_SHA256 = " + repr({manifest_rel: digests[manifest_rel], common_rel: digests[common_rel]}) + "\n"
-               "UPSTREAM_SHA256_VARIANTS = " + repr({1: {plugin_rel: digests[plugin_rel]}}) + "\n")
+               "UPSTREAM_SHA256 = " + repr({version: {manifest_rel: digests[manifest_rel], common_rel: digests[common_rel]}}) + "\n"
+               "UPSTREAM_SHA256_VARIANTS = " + repr({version: [{plugin_rel: digests[plugin_rel]}]}) + "\n")
         for rel in ("lib/council-env.sh", "lib/council-plugin.py"):
             _write(home / "scripts" / rel, (locked / rel).read_text())
         pin_path = home / ".claude" / "octopus-pin.json"
@@ -5854,6 +5855,56 @@ class MaterialManifestValidation(unittest.TestCase):
         with patch.dict(os.environ, {"SOTA_STAGE_CHECK_FILE": str(snap)}):
             problem = worker.council_context_problem(cmd, str(wd))
             self.assertIn("续做说明执行情况", problem or "")
+        snap.unlink()
+
+    def test_manifest_recovery_reassigns_colliding_new_blocker_and_keeps_frozen_item(self):
+        wd, topic = self._setup_valid()
+        draft = "report/work.md"
+
+        def write_r4(issue, location):
+            _write(wd / "sota/stages/r4.json", json.dumps({
+                "stage": "r4", "status": "done", "report_file": draft,
+                "blocking": [{"seat": "verifier", "issue": issue, "location": location}]}))
+
+        write_r4("旧冻结问题", "sota/r4-body.md:1")
+        old_guidance = {"id": 20, "stage": "r4", "revise": True}
+        old_topic = {**topic, "resumeGuidance": old_guidance}
+        old_manifest = worker.freeze_stage_check_manifest(
+            wd, worker.RESUME_REVISION, old_topic, affected=worker.stages_from("r4"),
+            will_clear=False, guidance=old_guidance)
+        old_item = next(i for i in old_manifest["pendingItems"] if i["id"] == "B-verifier-1")
+        self.assertEqual(old_item["location"], "sota/r4-body.md:1")
+        # 模拟续做 r4 在写出新的 r4.json 后、正式采纳前中断：新文件同席重新从 1 编号但问题不同。
+        write_r4("新发现的不同问题", "sota/r4-body.md:9")
+        new_guidance = {"id": 21, "stage": "r4", "revise": True}
+        topic["resumeGuidance"] = new_guidance
+        w = worker.Worker()
+        self.addCleanup(w.proxy.stop)
+        w.topic, w.offline_policy = topic, None
+        w.final_council = None
+        w.stage_check_manifest = None
+        w.report = lambda *a, **k: None
+        started = []
+
+        def fake_stage(workdir, stage):
+            started.append(stage)
+            return {"status": "done"}
+
+        with patch.object(w, "run_stage", side_effect=fake_stage):
+            w.prepare_r4_resume(wd, dict(new_guidance))
+        self.assertEqual(started, [worker.RESUME_REVISION])
+        items = w.stage_check_manifest["pendingItems"]
+        by_id = {item["id"]: item for item in items}
+        self.assertEqual(list(by_id), ["B-verifier-1", "B-verifier-2"],
+                         "旧冻结项必须优先保留原 ID，新发现的同席问题改用未占用编号")
+        self.assertEqual(by_id["B-verifier-1"]["location"], "sota/r4-body.md:1")
+        self.assertEqual(by_id["B-verifier-1"]["fingerprint"], old_item["fingerprint"])
+        self.assertEqual(by_id["B-verifier-2"]["location"], "sota/r4-body.md:9")
+        self.assertNotEqual(by_id["B-verifier-2"]["fingerprint"], by_id["B-verifier-1"]["fingerprint"])
+        # 修复前只按 ID 去重会丢掉旧项；现在两项都须映射到送审任务书。
+        snap = worker.write_stage_check_snapshot(wd, worker.RESUME_REVISION, topic, w.stage_check_manifest)
+        self.assertEqual([i["id"] for i in json.loads(snap.read_text())["pendingItems"]],
+                         ["B-verifier-1", "B-verifier-2"])
         snap.unlink()
 
     def test_resume_r4_adoption_ends_marker_for_non_substantive_rerun(self):
