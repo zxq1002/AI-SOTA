@@ -1716,3 +1716,163 @@ test('前端 admin.js 精准校验思考强度下拉框，不误伤 runner/route
   assert.equal(warnings.length, 1);
   assert.match(warnings[0], /讨论组模型行未找到匹配的思考强度下拉框/);
 });
+
+test('心跳宿主作用域白名单、预检保留、新旧混部防串题与后台展示口径', async () => {
+  const db = openDb(':memory:');
+  const app = buildApp({ db, config: { adminUser: 'admin', adminPassword: 'password-for-test', sessionSecret: 'secret', secureCookies: false,
+    dbPath: ':memory:', workerToken: 'model-worker-token', publicUrl: 'https://reports.test' } });
+  await app.ready();
+  const headers = { authorization: 'Bearer model-worker-token' };
+  const models = createDiscussionModels(db, { audit: () => {} });
+  const beat = async (payload) => {
+    const res = await app.inject({ method: 'POST', url: '/internal/worker/heartbeat', headers, payload });
+    assert.equal(res.statusCode, 200);
+    return JSON.parse(db.getMeta('worker_status'));
+  };
+  try {
+    let st = await beat({
+      version: '1.18.1', state: 'running', message: '讨论中', activity: { topic: 'topic-a', stage: 'r1' },
+      modelConfig: { protocol: 2, hostModel: 'deepseek-v4.1-flash', hostEffort: 'high',
+        actualHostModel: 'deepseek-v4.1-flash', active: 'cfg-1', defaultHostModel: 'claude-opus-5-5',
+        hostScope: 'topic', hostModelSource: 'topic_frozen', actualHostTopic: 'topic-a', actualHostStage: 'r1' },
+    });
+    assert.equal(st.modelConfig.hostScope, 'topic');
+    assert.equal(st.modelConfig.hostModelSource, 'topic_frozen');
+    assert.equal(st.modelConfig.defaultHostModel, 'claude-opus-5-5');
+    assert.equal(st.modelConfig.actualHostModel, 'deepseek-v4.1-flash');
+    assert.equal(st.modelConfig.actualHostTopic, 'topic-a');
+    assert.equal(st.modelConfig.actualHostStage, 'r1');
+    let info = models.info();
+    assert.equal(info.workerState, 'running');
+    assert.equal(info.workerTopic, 'topic-a');
+    assert.equal(info.workerStage, 'r1');
+
+    // 新执行器预检早期（hostScope=topic 但 state=idle/无 activity）：清空会话字段但保留本议题 hostEffort。
+    st = await beat({
+      state: 'idle', message: '空闲，等待议题',
+      modelConfig: { protocol: 2, hostModel: 'deepseek-v4.1-flash', hostEffort: 'high',
+        actualHostModel: 'deepseek-v4.1-flash', active: 'cfg-1', defaultHostModel: 'claude-opus-5-5',
+        hostScope: 'topic', hostModelSource: 'topic_frozen', actualHostTopic: 'topic-a', actualHostStage: 'r1' },
+    });
+    assert.equal(st.modelConfig.hostScope, 'topic');
+    assert.equal(st.modelConfig.hostModel, 'deepseek-v4.1-flash');
+    assert.equal(st.modelConfig.hostEffort, 'high');
+    assert.equal(st.modelConfig.actualHostModel, '');
+    assert.equal(st.modelConfig.actualHostTopic, '');
+    assert.equal(st.modelConfig.actualHostStage, '');
+
+    // 新执行器切题瞬间 activity.topic 与 actualHostTopic 不一致：清空 actualHostModel。
+    st = await beat({
+      state: 'running', activity: { topic: 'topic-b', stage: 'r1' },
+      modelConfig: { protocol: 2, hostModel: 'deepseek-v4.1-flash', hostEffort: 'high',
+        actualHostModel: 'deepseek-v4.1-flash', active: 'cfg-1', defaultHostModel: 'claude-opus-5-5',
+        hostScope: 'topic', hostModelSource: 'topic_frozen', actualHostTopic: 'topic-a', actualHostStage: 'r1' },
+    });
+    assert.equal(st.modelConfig.actualHostModel, '');
+
+    // 新执行器空闲：清理会话字段与思考强度。
+    st = await beat({
+      state: 'idle', message: '空闲，等待议题',
+      modelConfig: { protocol: 2, hostModel: 'claude-opus-5-5', hostEffort: 'high',
+        actualHostModel: 'deepseek-v4.1-flash', active: '', defaultHostModel: 'claude-opus-5-5',
+        hostScope: 'idle', hostModelSource: 'deployment_default', actualHostTopic: 'topic-a', actualHostStage: 'r1' },
+    });
+    assert.equal(st.modelConfig.hostScope, 'idle');
+    assert.equal(st.modelConfig.hostModel, 'claude-opus-5-5');
+    assert.equal(st.modelConfig.hostEffort, '');
+    assert.equal(st.modelConfig.actualHostModel, '');
+
+    // 旧执行器（无 hostScope）：切题后连续多次携带上一议题 actualHostModel 也必须全部丢弃。
+    for (const _ of [1, 2]) {
+      st = await beat({
+        state: 'running', activity: { topic: 'topic-b', stage: 'r1' },
+        modelConfig: { protocol: 2, hostModel: 'claude-opus-5-5', hostEffort: '',
+          actualHostModel: 'deepseek-v4.1-flash', active: '' },
+      });
+      assert.equal(st.modelConfig.hostScope, '');
+      assert.equal(st.modelConfig.hostModelSource, '');
+      assert.equal(st.modelConfig.actualHostModel, '');
+    }
+
+    // 非法枚举与超长字段按白名单裁剪。
+    st = await beat({
+      modelConfig: { protocol: 2, hostScope: 'evil', hostModelSource: 'evil',
+        defaultHostModel: 'x'.repeat(120), actualHostModel: 'old-model' },
+    });
+    assert.equal(st.modelConfig.hostScope, '');
+    assert.equal(st.modelConfig.hostModelSource, '');
+    assert.equal(st.modelConfig.defaultHostModel.length, 80);
+    assert.equal(st.modelConfig.actualHostModel, '');
+
+    // 运行中后台展示：区分本次议题宿主、思考强度、来源与本次会话报告。
+    await beat({
+      version: '1.18.1', state: 'running', message: '讨论中：第 1 轮研讨', activity: { topic: 'topic-a', stage: 'r1' },
+      modelConfig: { protocol: 2, hostModel: 'deepseek-v4.1-flash', hostEffort: 'high',
+        actualHostModel: 'deepseek-v4.1-flash', active: 'cfg-1', defaultHostModel: 'claude-opus-5-5',
+        hostScope: 'topic', hostModelSource: 'topic_frozen', actualHostTopic: 'topic-a', actualHostStage: 'r1' },
+    });
+    const login = await app.inject({ method: 'POST', url: '/admin/login', payload: { username: 'admin', password: 'password-for-test' } });
+    const cookies = { rs_sess: login.cookies.find((c) => c.name === 'rs_sess').value };
+    const topicsPage = await app.inject({ url: '/admin/topics', cookies });
+    assert.match(topicsPage.body, /本次议题宿主模型：deepseek-v4\.1-flash（议题冻结）/);
+    assert.match(topicsPage.body, /思考强度：high/);
+    assert.match(topicsPage.body, /本次会话报告：deepseek-v4\.1-flash/);
+
+    // v2 设置页只读说明区分冻结模板、部署默认与运行中议题。
+    db.setMeta('discussion_execution_settings_v2', JSON.stringify({
+      changeId: 'v2-display', active: defaultsV2(), pending: null, inventory: null, refresh: null,
+    }));
+    const settingsPage = await app.inject({ url: '/admin/settings', cookies });
+    assert.match(settingsPage.body, /上方配置为新建议题冻结模板/);
+    assert.match(settingsPage.body, /执行器部署默认宿主模型：claude-opus-5-5/);
+    assert.match(settingsPage.body, /运行中议题当前宿主：deepseek-v4\.1-flash（议题冻结） · 思考强度 high/);
+    assert.match(settingsPage.body, /本次会话报告：deepseek-v4\.1-flash/);
+
+    // 空闲态与旧版执行器不展示历史会话模型。
+    db.setMeta('worker_status', JSON.stringify({
+      at: new Date().toISOString(), state: 'idle', activity: null,
+      modelConfig: { protocol: 2, hostScope: 'idle', hostModel: 'claude-opus-5-5', hostEffort: 'high',
+        hostModelSource: 'topic_frozen', defaultHostModel: 'claude-opus-5-5', actualHostModel: 'stale-idle-model',
+        actualHostTopic: 'old', actualHostStage: 'r1' },
+    }));
+    let html = String(discussionModelsBlock(models.info(), 'csrf'));
+    assert.ok(!html.includes('stale-idle-model'));
+    assert.match(html, /部署默认宿主模型：claude-opus-5-5/);
+    assert.match(html, /空闲时不显示上次会话/);
+    db.setMeta('worker_status', JSON.stringify({
+      at: new Date().toISOString(), state: 'running', activity: { topic: 'topic-a', stage: 'r1' },
+      modelConfig: { protocol: 2, hostModel: 'claude-opus-5-5', actualHostModel: 'legacy-stale-model' },
+    }));
+    html = String(discussionModelsBlock(models.info(), 'csrf'));
+    assert.ok(!html.includes('legacy-stale-model'));
+    assert.match(html, /部署默认宿主模型（旧版执行器）/);
+    assert.match(html, /旧版执行器未上报宿主作用域/);
+    const legacyPage = await app.inject({ url: '/admin/topics', cookies });
+    assert.match(legacyPage.body, /部署默认宿主模型（旧版执行器）/);
+    assert.ok(!legacyPage.body.includes('legacy-stale-model'));
+  } finally { await app.close(); db.close(); }
+
+  const v1 = fixture();
+  try {
+    v1.online(2);
+    v1.db.setMeta('worker_status', JSON.stringify({
+      at: new Date().toISOString(), state: 'running', activity: { topic: 'v1-topic', stage: 'draft' },
+      modelConfig: { protocol: 2, hostScope: 'topic', hostModel: 'deepseek-v4.1-flash', hostEffort: 'high',
+        hostModelSource: 'topic_frozen', defaultHostModel: 'claude-opus-5-5', actualHostModel: 'deepseek-v4.1-flash',
+        actualHostTopic: 'v1-topic', actualHostStage: 'draft' },
+    }));
+    const runningHtml = String(discussionModelsBlock(v1.models.info(), 'csrf'));
+    assert.match(runningHtml, /宿主会话（只读）/);
+    assert.match(runningHtml, /部署默认宿主模型：claude-opus-5-5/);
+    assert.match(runningHtml, /当前运行议题宿主：deepseek-v4\.1-flash（议题冻结）/);
+    assert.match(runningHtml, /本次会话报告：deepseek-v4\.1-flash/);
+    v1.db.setMeta('worker_status', JSON.stringify({
+      at: new Date().toISOString(), state: 'idle', activity: null,
+      modelConfig: { protocol: 2, hostModel: 'claude-opus-5-5', actualHostModel: 'legacy-v1-stale' },
+    }));
+    const legacyHtml = String(discussionModelsBlock(v1.models.info(), 'csrf'));
+    assert.match(legacyHtml, /部署默认宿主模型：claude-opus-5-5/);
+    assert.match(legacyHtml, /旧版执行器：不显示未绑定作用域的最近会话模型/);
+    assert.ok(!legacyHtml.includes('legacy-v1-stale'));
+  } finally { v1.db.close(); }
+});

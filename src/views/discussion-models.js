@@ -16,6 +16,43 @@ const RUNNER_LABELS = {
 
 const providersV1 = { claude: 'Claude', codex: 'Codex', agy: 'Antigravity' };
 
+const HOST_SOURCE_LABELS = { topic_frozen: '议题冻结', deployment_default: '部署默认', cli_default: 'CLI 默认' };
+
+function hostRuntimeParts(state) {
+  const host = state.host;
+  const legacy = !host?.hostScope;
+  const defaultModel = host?.defaultHostModel || host?.hostModel || '';
+  const topicActive = Boolean(host && host.hostScope === 'topic' && state.workerState !== 'idle');
+  const topic = state.workerTopic || '';
+  const actual = host?.actualHostModel
+    && !(topic && host.actualHostTopic && topic !== host.actualHostTopic)
+    ? host.actualHostModel : '';
+  return {
+    host, legacy, defaultModel, topicActive, actual,
+    source: HOST_SOURCE_LABELS[host?.hostModelSource] || '',
+    effort: host?.hostEffort || '',
+  };
+}
+
+function hostRuntimeNote(state) {
+  const parts = hostRuntimeParts(state);
+  const lines = ['上方配置为新建议题冻结模板。'];
+  if (!parts.host) {
+    lines.push('尚未收到执行器心跳，执行器部署默认宿主模型未知（仅 v1 或未指定宿主模型时回退）；运行中议题当前宿主与会话报告不可用。');
+    return lines.join(' ');
+  }
+  lines.push(`执行器部署默认宿主模型：${parts.defaultModel || '未固定，沿用 CLI 默认'}${parts.legacy ? '（旧版执行器）' : ''}（仅 v1 或未指定宿主模型时回退）。`);
+  if (parts.legacy) {
+    lines.push('旧版执行器未上报宿主作用域，不显示未绑定作用域的最近会话模型。');
+  } else if (parts.topicActive) {
+    const effort = parts.effort ? ` · 思考强度 ${parts.effort}` : '';
+    lines.push(`运行中议题当前宿主：${parts.host.hostModel || '未固定，沿用 CLI 默认'}${parts.source ? `（${parts.source}）` : ''}${effort}；本次会话报告：${parts.actual || '待初始化'}。`);
+  } else {
+    lines.push('当前无运行中的讨论议题，空闲时不显示上次会话。');
+  }
+  return lines.join(' ');
+}
+
 const STATUS_LABELS = {
   pending: '等待执行器校验',
   validating: '执行器校验中',
@@ -93,6 +130,13 @@ export function discussionModelsBlock(state, csrf) {
 
   const field = html`<input type="hidden" name="_csrf" value="${csrf}">
     <input type="hidden" name="revision" value="${state.changeId}">`;
+  const hostParts = hostRuntimeParts(state);
+  const hostDefault = hostParts.defaultModel || '未固定，沿用 CLI 默认';
+  const hostSession = !hostParts.host ? ''
+    : hostParts.legacy ? '旧版执行器：不显示未绑定作用域的最近会话模型'
+      : hostParts.topicActive
+        ? `当前运行议题宿主：${hostParts.host.hostModel || '未固定，沿用 CLI 默认'}${hostParts.source ? `（${hostParts.source}）` : ''}；本次会话报告：${hostParts.actual || '待初始化'}`
+        : '当前空闲，不显示上次会话模型';
 
   return html`<section class="panel" id="discussion-models">
     <h2>讨论组模型${isV2 ? '（v2 协议）' : ''}</h2>
@@ -208,8 +252,8 @@ export function discussionModelsBlock(state, csrf) {
             <tr>
               <td>宿主会话（只读）</td>
               <td>Claude</td>
-              <td>${state.host?.hostModel || '未固定，沿用 CLI 默认'}${state.host?.actualHostModel ? html`<span class="sub">最近会话实际模型：${state.host.actualHostModel}</span>` : ''}</td>
-              <td>${state.host?.hostEffort || '未报告'}</td>
+              <td>部署默认宿主模型：${hostDefault}${hostSession ? html`<span class="sub">${hostSession}</span>` : ''}</td>
+              <td>${hostParts.effort || '未报告'}</td>
             </tr>
           </tbody>
         </table>
@@ -226,6 +270,7 @@ export function discussionModelsBlock(state, csrf) {
       </div>
     </form>
 
+    ${isV2 ? html`<p class="desc host-runtime-note">${hostRuntimeNote(state)}</p>` : ''}
     ${state.refresh || state.pending?.status === 'pending' || state.pending?.status === 'validating' ? html`<p class="desc">${state.refresh ? '已请求刷新模型目录与账号信息' : '新配置等待校验'}，执行器空闲时处理（议题讨论中会等到讨论结束），本页不会自动更新；稍后<a href="/admin/settings#discussion-models">重新载入本页</a>查看结果。</p>` : ''}
 
     <h3>提供方账号与计费方式</h3>

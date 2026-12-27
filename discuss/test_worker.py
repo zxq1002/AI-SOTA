@@ -4261,5 +4261,274 @@ class BilingualReportReview(unittest.TestCase):
             self.assertNotIn("旧终审意见", "".join(p.read_text() for p in new_wd.rglob("*") if p.is_file()))
 
 
+class HostRuntimeContract(unittest.TestCase):
+    """阶段宿主解析、异常归档、心跳快照与生命周期重置（纯合成样例与模拟会话）。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="host-runtime-")
+        self.home = Path(self.tmp.name) / "home"
+        self.home.mkdir()
+        self.state = Path(self.tmp.name) / "state"
+        self.state.mkdir()
+        self.patches = [
+            patch.object(worker, "HOME", self.home),
+            patch.object(worker, "STATE_DIR", self.state),
+            patch.object(worker, "AGENT_USER", ""),
+            patch.object(worker, "USAGE_SNAPSHOTS", False),
+            patch.object(worker, "CGROUP_BASE", None),
+        ]
+        for p in self.patches:
+            p.start()
+        self.topic = {"id": 1, "publicId": "host-contract", "title": "宿主测试", "body": "说明"}
+        self.wd = worker.ensure_workdir(self.topic)
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        self.tmp.cleanup()
+
+    def make_worker(self, model="deepseek-v4.1-flash", effort="high", route_id="native"):
+        w = worker.Worker()
+        w.topic = dict(self.topic)
+        w.model_config = {
+            "protocol": 2,
+            "bindings": {"b-host": {"runnerType": "claude", "modelId": model, "effort": effort,
+                                    "routeId": route_id, "routeRevision": "1"}},
+            "host": {"bindingRef": "b-host"},
+        }
+        w.update_topic_host_scope()
+        return w
+
+    def write_fake_claude(self, init_model, result=None, sleep=0.0):
+        fake = Path(self.tmp.name) / "claude"
+        lines = [
+            f"#!{sys.executable}",
+            "import json, os, re, sys, time",
+            "prompt = sys.argv[sys.argv.index('-p') + 1]",
+            'm = re.search(r"(debates/[^/\\s]+)/sota/stages/([\\w-]+)\\.json", prompt)',
+            "if m:",
+            "    path = os.path.join(m.group(1), 'sota', 'stages', m.group(2) + '.json')",
+            "    os.makedirs(os.path.dirname(path), exist_ok=True)",
+            "    json.dump({'status': 'done', 'summary': 'ok'}, open(path, 'w'))",
+        ]
+        if init_model is not None:
+            lines.append(f"print(json.dumps({{'type': 'system', 'subtype': 'init', 'model': {json.dumps(init_model)}}}), flush=True)")
+        if result is not None:
+            lines.append(f"print(json.dumps({json.dumps(result)}), flush=True)")
+        lines.append(f"time.sleep({float(sleep)!r})")
+        fake.write_text("\n".join(lines) + "\n")
+        fake.chmod(0o755)
+        return fake
+
+    def test_run_claude_runtime_heartbeat_and_raw_init_boundary(self):
+        result = {"type": "result", "is_error": False, "total_cost_usd": 0.5, "duration_ms": 1000,
+                  "num_turns": 1, "modelUsage": {"deepseek-v4.1-flash": {"inputTokens": 3}}}
+        fake = self.write_fake_claude(" deepseek-v4.1-flash ", result=result, sleep=0.25)
+        with patch.object(worker, "CLAUDE_MODEL", "claude-opus-5-5"), \
+                patch.object(worker, "CLAUDE_BIN", str(fake)), patch.object(worker, "ACTIVITY_REPORT_SEC", 0.01):
+            w = self.make_worker()
+            snapshots = []
+            with patch.object(w, "report", side_effect=lambda *a, **k: snapshots.append(w.heartbeat_snapshot())):
+                code, res, err = w.run_claude(self.wd, "draft", 1)
+            self.assertEqual(code, 0)
+            self.assertEqual(res.get("is_error"), False)
+            self.assertEqual(err, "")
+            self.assertEqual(w.init_model, " deepseek-v4.1-flash ")
+            running = [s for s in snapshots if s["modelConfig"]["actualHostModel"]]
+            self.assertTrue(running, "运行期间应采样到本次会话 init 报告")
+            mc = running[0]["modelConfig"]
+            self.assertEqual((mc["hostScope"], mc["hostModelSource"]), ("topic", "topic_frozen"))
+            self.assertEqual(mc["hostModel"], "deepseek-v4.1-flash")
+            self.assertEqual(mc["hostEffort"], "high")
+            self.assertEqual(mc["defaultHostModel"], "claude-opus-5-5")
+            self.assertEqual(mc["actualHostModel"], "deepseek-v4.1-flash")
+            self.assertEqual((mc["actualHostTopic"], mc["actualHostStage"]), ("host-contract", "draft"))
+            self.assertEqual(running[0]["activity"]["topic"], "host-contract")
+            after = w.heartbeat_snapshot()
+            self.assertEqual(after["activity"], None)
+            self.assertEqual(after["modelConfig"]["actualHostModel"], "")
+            self.assertEqual(after["modelConfig"]["actualHostTopic"], "")
+            self.assertEqual(after["modelConfig"]["actualHostStage"], "")
+            self.assertEqual(after["modelConfig"]["hostModel"], "deepseek-v4.1-flash")
+
+        # 原始 init_model 保留既有 100 字符截断边界，心跳派生值不冒充归档原值。
+        long_model = "m" * 120
+        fake_long = self.write_fake_claude(long_model, result=result, sleep=0.0)
+        with patch.object(worker, "CLAUDE_MODEL", "claude-opus-5-5"), patch.object(worker, "CLAUDE_BIN", str(fake_long)):
+            w = self.make_worker()
+            with patch.object(w, "report"):
+                w.run_claude(self.wd, "draft", 1)
+            self.assertEqual(w.init_model, "m" * 100)
+            self.assertEqual(w.host_spec["expected_models"], ("deepseek-v4.1-flash",))
+
+    def test_run_stage_multi_stage_and_resume_consistency(self):
+        result = {"type": "result", "is_error": False, "total_cost_usd": 0.5, "duration_ms": 1000,
+                  "num_turns": 1, "modelUsage": {"deepseek-v4.1-flash": {"inputTokens": 3}}}
+        fake = self.write_fake_claude("deepseek-v4.1-flash", result=result)
+        with patch.object(worker, "CLAUDE_MODEL", "claude-opus-5-5"), \
+                patch.object(worker, "CLAUDE_BIN", str(fake)), \
+                patch.object(worker, "now_iso", side_effect=lambda: "2026-12-27T00:00:00Z"):
+            w = self.make_worker()
+            reports = []
+            with patch.object(w, "run_preflight"), patch.object(w, "claude_usage", return_value=None), \
+                    patch.object(w, "report", side_effect=lambda *a, **k: reports.append((a, k))):
+                w.run_stage(self.wd, "draft")
+                w.run_stage(self.wd, "rev2")
+                # 多阶段与重排续做共用同一冻结快照，不改写预期宿主。
+                w.run_stage(self.wd, "rev3")
+            infos = [a[1] for a, k in reports if a[0] == "info" and k.get("internal") and "用量：" in str(a[1])]
+            self.assertEqual(len(infos), 3)
+            self.assertTrue(all("议题冻结" in msg for msg in infos))
+            self.assertFalse(any("与固定值不一致" in msg or "无法核实" in msg for msg in infos))
+            for usage in sorted((self.wd / "sota/usage").iterdir()):
+                host = json.loads((usage / "host.json").read_text())
+                self.assertEqual(host["requested_model"], "deepseek-v4.1-flash")
+                self.assertEqual(host["requested_model_source"], "topic_frozen")
+                self.assertEqual(host["deployment_default_model"], "claude-opus-5-5")
+                self.assertEqual(host["model_verification"], "matched")
+                self.assertEqual(host["init_model"], "deepseek-v4.1-flash")
+                self.assertEqual(host["model_usage"]["deepseek-v4.1-flash"]["inputTokens"], 3)
+
+    def test_mismatch_equal_to_deployment_default_warns_via_real_stage(self):
+        result = {"type": "result", "is_error": False, "total_cost_usd": 0.5, "duration_ms": 1000,
+                  "num_turns": 1, "modelUsage": {"claude-opus-5-5": {"inputTokens": 3}}}
+        fake = self.write_fake_claude("claude-opus-5-5", result=result)
+        with patch.object(worker, "CLAUDE_MODEL", "claude-opus-5-5"), patch.object(worker, "CLAUDE_BIN", str(fake)):
+            w = self.make_worker()
+            reports = []
+            with patch.object(w, "run_preflight"), patch.object(w, "claude_usage", return_value=None), \
+                    patch.object(w, "report", side_effect=lambda *a, **k: reports.append((a, k))):
+                w.run_stage(self.wd, "draft")
+            [usage] = list((self.wd / "sota/usage").iterdir())
+            host = json.loads((usage / "host.json").read_text())
+            self.assertEqual(host["model_verification"], "mismatch")
+            self.assertEqual(host["init_model"], "claude-opus-5-5")
+            summary = [a[1] for a, k in reports if a[0] == "info" and k.get("internal") and "用量：" in str(a[1])][0]
+            self.assertIn("与固定值不一致", summary)
+            self.assertIn("预期 deepseek-v4.1-flash", summary)
+            self.assertIn("报告 claude-opus-5-5", summary)
+
+    def test_preinit_start_failure_archives_once_and_clears_live_session(self):
+        with patch.object(worker, "CLAUDE_MODEL", "claude-opus-5-5"):
+            w = self.make_worker()
+            w.init_model = "stale-model"
+            w.init_plugins = ["stale-plugin"]
+            w.host_spec = {"requested_model": "stale"}
+            reports = []
+            with patch.object(w, "run_preflight"), patch.object(w, "claude_usage", return_value=None), \
+                    patch.object(w, "report", side_effect=lambda *a, **k: reports.append((a, k))), \
+                    patch.object(worker.subprocess, "Popen", side_effect=FileNotFoundError("claude missing")):
+                with self.assertRaisesRegex(FileNotFoundError, "claude missing"):
+                    w.run_stage(self.wd, "draft")
+            usages = list((self.wd / "sota/usage").iterdir())
+            self.assertEqual(len(usages), 1, "一次失败尝试只写一份归档")
+            host = json.loads((usages[0] / "host.json").read_text())
+            self.assertEqual(host["requested_model"], "deepseek-v4.1-flash")
+            self.assertEqual(host["requested_model_source"], "topic_frozen")
+            self.assertIsNone(host["init_model"])
+            self.assertIsNone(host["init_plugins"])
+            self.assertEqual(host["model_verification"], "unverified")
+            self.assertEqual(host["is_error"], True)
+            self.assertIsNone(host["exit_code"])
+            summary = [a[1] for a, k in reports if a[0] == "info" and k.get("internal") and "用量：" in str(a[1])][0]
+            self.assertIn("无法核实", summary)
+            self.assertEqual(w.heartbeat_snapshot()["modelConfig"]["actualHostModel"], "")
+            self.assertFalse((self.state / "busy.json").exists())
+            self.assertNotEqual(w.host_spec.get("requested_model"), "stale")
+
+    def test_post_init_oserror_keeps_raw_report_and_result_usage(self):
+        result = {"type": "result", "is_error": False, "total_cost_usd": 0.7, "duration_ms": 1000,
+                  "num_turns": 1, "modelUsage": {"deepseek-v4.1-flash": {"inputTokens": 9, "costUSD": 0.7}}}
+        fake = self.write_fake_claude(" deepseek-v4.1-flash ", result=result, sleep=0.3)
+        with patch.object(worker, "CLAUDE_MODEL", "claude-opus-5-5"), \
+                patch.object(worker, "CLAUDE_BIN", str(fake)), patch.object(worker, "ACTIVITY_REPORT_SEC", 0.01):
+            w = self.make_worker()
+            reports = []
+
+            def progress_failure(kind, message=None, stage=None, progress=None, **kw):
+                if kind == "info" and message is None and progress is not None:
+                    raise OSError("progress stream failed")
+                reports.append((kind, message, stage, progress, kw))
+
+            with patch.object(w, "run_preflight"), patch.object(w, "claude_usage", return_value=None), \
+                    patch.object(w, "report", side_effect=progress_failure):
+                with self.assertRaisesRegex(OSError, "progress stream failed"):
+                    w.run_stage(self.wd, "draft")
+            [usage] = list((self.wd / "sota/usage").iterdir())
+            host = json.loads((usage / "host.json").read_text())
+            self.assertEqual(host["init_model"], " deepseek-v4.1-flash ")
+            self.assertEqual(host["model_verification"], "matched")
+            self.assertEqual(host["model_usage"]["deepseek-v4.1-flash"]["inputTokens"], 9)
+            self.assertEqual(host["total_cost_usd"], 0.7)
+            self.assertEqual(host["is_error"], True)
+            self.assertIsNone(host["exit_code"])
+
+    def test_precheck_rejections_cancel_and_isolation_never_archive(self):
+        with patch.object(worker, "CLAUDE_MODEL", "claude-opus-5-5"):
+            w = self.make_worker(route_id="route-missing")
+            w.model_config["routes"] = []
+            with patch.object(w, "run_preflight"), patch.object(w, "claude_usage", return_value=None), \
+                    patch.object(w, "report"):
+                with self.assertRaisesRegex(RuntimeError, "拒绝派发"):
+                    w.run_stage(self.wd, "draft")
+            self.assertFalse((self.wd / "sota/usage").exists())
+
+            for exc in (worker.Cancelled(), worker.IsolationBroken("隔离破坏")):
+                w = self.make_worker()
+                with patch.object(w, "run_preflight"), patch.object(w, "claude_usage", return_value=None), \
+                        patch.object(w, "report"), patch.object(w, "run_claude", side_effect=exc):
+                    with self.assertRaises(type(exc)):
+                        w.run_stage(self.wd, "draft")
+                self.assertFalse((self.wd / "sota/usage").exists())
+
+    def test_heartbeat_lifecycle_resets_topic_and_idle_and_clears_previous_session(self):
+        with patch.object(worker, "CLAUDE_MODEL", "claude-opus-5-5"):
+            w = worker.Worker()
+            idle = w.heartbeat_snapshot()["modelConfig"]
+            self.assertEqual((idle["hostScope"], idle["hostModel"], idle["hostEffort"], idle["hostModelSource"]),
+                             ("idle", "claude-opus-5-5", "", "deployment_default"))
+            self.assertEqual((idle["actualHostModel"], idle["actualHostTopic"], idle["actualHostStage"]), ("", "", ""))
+            self.assertEqual(idle["defaultHostModel"], "claude-opus-5-5")
+
+            w = self.make_worker()
+            w.host_spec = w.resolve_stage_host()
+            w.init_model = "deepseek-v4.1-flash"
+            w.active_claude_attempt = {"topic": "host-contract", "stage": "draft"}
+            w.actual_host_model = "deepseek-v4.1-flash"
+            w.actual_host_topic = "host-contract"
+            w.actual_host_stage = "draft"
+            running = w.heartbeat_snapshot()["modelConfig"]
+            self.assertEqual((running["hostScope"], running["hostModel"], running["hostEffort"]),
+                             ("topic", "deepseek-v4.1-flash", "high"))
+            self.assertEqual((running["actualHostModel"], running["actualHostTopic"], running["actualHostStage"]),
+                             ("deepseek-v4.1-flash", "host-contract", "draft"))
+            # 收到 init 后的旧会话不能带入下一次 review；run_review_process 入口清除运行会话字段。
+            self.assertEqual(w.heartbeat_snapshot()["modelConfig"]["hostModelSource"], "topic_frozen")
+
+            # 切题与退出：run_topic 起始和 finally 都清空上次会话与归档上下文，只保留部署默认。
+            w.model_config = None
+            topic = {"id": 2, "publicId": "next-topic", "title": "下一题", "body": "说明"}
+            with patch.object(w, "run_stage", side_effect=worker.Cancelled()), patch.object(w, "report"), \
+                    patch.object(worker, "api_retry"):
+                w.run_topic(topic)
+            after = w.heartbeat_snapshot()
+            mc = after["modelConfig"]
+            self.assertEqual((after["state"], mc["hostScope"], mc["hostModel"], mc["hostModelSource"]),
+                             ("idle", "idle", "claude-opus-5-5", "deployment_default"))
+            self.assertEqual((mc["actualHostModel"], mc["actualHostTopic"], mc["actualHostStage"]), ("", "", ""))
+            self.assertIsNone(w.host_spec)
+            self.assertIsNone(w.init_model)
+            self.assertIsNone(w.init_plugins)
+            self.assertIsNone(w.host_session)
+            self.assertEqual(w.agent_pids, set())
+            self.assertFalse(w.launch_entered)
+            # 即使非活跃状态意外残留字段，心跳快照也强制不把上次会话配给空闲态。
+            w.actual_host_model = "stale"
+            w.actual_host_topic = "old"
+            w.actual_host_stage = "draft"
+            guarded = w.heartbeat_snapshot()["modelConfig"]
+            self.assertEqual((guarded["actualHostModel"], guarded["actualHostTopic"], guarded["actualHostStage"]), ("", "", ""))
+
+
 if __name__ == "__main__":
     unittest.main()

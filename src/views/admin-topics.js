@@ -100,6 +100,28 @@ function workerActivity(a) {
   </section>`;
 }
 
+const HOST_SOURCE_LABELS = { topic_frozen: '议题冻结', deployment_default: '部署默认', cli_default: 'CLI 默认' };
+
+function hostRuntimeSummary(w) {
+  const host = w.modelConfig;
+  if (!host) return '';
+  const scope = host.hostScope || '';
+  const defaultModel = host.defaultHostModel || host.hostModel || '';
+  if (!scope) {
+    return `部署默认宿主模型（旧版执行器）：${defaultModel || '未固定，沿用 CLI 默认'}`;
+  }
+  if (scope === 'topic' && w.state !== 'idle') {
+    const source = HOST_SOURCE_LABELS[host.hostModelSource] || '未指定来源';
+    const effort = host.hostEffort || '无参数';
+    const topic = w.activity?.topic || '';
+    const actual = host.actualHostModel
+      && !(topic && host.actualHostTopic && topic !== host.actualHostTopic)
+      ? host.actualHostModel : '';
+    return `本次议题宿主模型：${host.hostModel || '未固定，沿用 CLI 默认'}（${source}）· 思考强度：${effort} · 本次会话报告：${actual || '待初始化'}`;
+  }
+  return `部署默认宿主模型：${defaultModel || '未固定，沿用 CLI 默认'}`;
+}
+
 // 「讨论执行器」面板：复用 preflightBlock 快照，并提供按阶段范围的手工额度刷新入口。
 function workerPanel(w, opts = {}) {
   const { csrf, maintenanceMode = 'normal', returnTo = '/admin/topics' } = opts;
@@ -149,6 +171,7 @@ function workerPanel(w, opts = {}) {
       <dl class="worker-status"><div><dt>执行状态</dt><dd>${w.message || w.state || '—'}</dd></div></dl>
       ${w.activity ? workerActivity(w.activity) : ''}
     </div>
+    ${w.modelConfig ? html`<dl class="worker-stats worker-host-runtime"><div><dt>宿主模型</dt><dd>${hostRuntimeSummary(w)}</dd></div></dl>` : ''}
     <dl class="worker-check">${preflightBlock(w.preflight)}</dl>
     ${actions}
     <dl class="worker-stats">

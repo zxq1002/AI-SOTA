@@ -844,6 +844,12 @@ export function createTopicRoutes(d) {
             hostEffort: String(b.modelConfig.hostEffort || '').slice(0, 20),
             actualHostModel: String(b.modelConfig.actualHostModel || '').slice(0, 80),
             active: String(b.modelConfig.active || '').slice(0, 80),
+            defaultHostModel: String(b.modelConfig.defaultHostModel || '').slice(0, 80),
+            hostScope: ['topic', 'idle'].includes(b.modelConfig.hostScope) ? b.modelConfig.hostScope : '',
+            hostModelSource: ['topic_frozen', 'deployment_default', 'cli_default'].includes(b.modelConfig.hostModelSource)
+              ? b.modelConfig.hostModelSource : '',
+            actualHostTopic: String(b.modelConfig.actualHostTopic || '').slice(0, 40),
+            actualHostStage: String(b.modelConfig.actualHostStage || '').slice(0, 40),
           } : null,
           preflight: b.preflight && typeof b.preflight === 'object' ? b.preflight : null,
           preflightProtocol: Number.isInteger(b.preflightProtocol) && b.preflightProtocol >= 0 ? b.preflightProtocol : 0,
@@ -865,6 +871,27 @@ export function createTopicRoutes(d) {
             ref: String(b.discussion.ref || '').slice(0, 80), deployed_at: String(b.discussion.deployed_at || '').slice(0, 40),
           } : null,
         };
+        if (status.modelConfig) {
+          const mc = status.modelConfig;
+          if (mc.hostScope) {
+            if (mc.hostScope !== 'topic' || status.state === 'idle' || !status.activity?.topic) {
+              mc.actualHostModel = '';
+              mc.actualHostTopic = '';
+              mc.actualHostStage = '';
+            }
+            // 预检期间已绑定议题作用域但 state 仍可能为 idle：仅按作用域清空思考强度，避免擦除本议题配置。
+            if (mc.hostScope !== 'topic') mc.hostEffort = '';
+            if (mc.hostScope === 'topic' && status.activity?.topic && mc.actualHostTopic
+                && status.activity.topic !== mc.actualHostTopic) {
+              mc.actualHostModel = '';
+            }
+          } else {
+            // 旧版执行器不重置切题/空闲后的 init_model：丢弃未绑定作用域的会话报告，避免重复携带串题。
+            mc.actualHostModel = '';
+            mc.actualHostTopic = '';
+            mc.actualHostStage = '';
+          }
+        }
         // 手工预检结果以 checkedAt 为主序合并，空/旧心跳不得抹掉已提交快照；preflightSeq 只拦截同刻旧版本。
         Object.assign(status, workerPreflight.mergeHeartbeatStatus(status, { incomingSeq: status.preflightSeq }));
         // 仅在总预算仍超限时丢弃次要诊断字段；已提交的目标额度结果不再整块置空。
