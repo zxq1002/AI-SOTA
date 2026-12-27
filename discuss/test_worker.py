@@ -4314,7 +4314,7 @@ class HostRuntimeContract(unittest.TestCase):
         if init_model is not None:
             lines.append(f"print(json.dumps({{'type': 'system', 'subtype': 'init', 'model': {json.dumps(init_model)}}}), flush=True)")
         if result is not None:
-            lines.append(f"print(json.dumps({json.dumps(result)}), flush=True)")
+            lines.append(f"print(json.dumps({result!r}), flush=True)")
         lines.append(f"time.sleep({float(sleep)!r})")
         fake.write_text("\n".join(lines) + "\n")
         fake.chmod(0o755)
