@@ -705,3 +705,31 @@ test('CI 无明确失败标记时提供脱敏尾部，保留任务、链接和�
   assert.doesNotMatch(summary, /user@|✔/);
   assert.ok(summary.length <= 200);
 });
+
+test('CI 摘要为定位与断言保留空间，忽略 Node 内部帧', () => {
+  const summary = extractCiFailureSummary({
+    jobs: [{ name: 'test', conclusion: 'failure' }],
+    logsByJob: { test: [
+      ...Array.from({ length: 14 }, (_, i) => '✖ case ' + i),
+      ...Array.from({ length: 8 }, (_, i) => 'at run (node:internal/test_runner/test:' + i + ':1)'),
+      'at Test.runInAsyncScope (node:async_hooks:214:14)',
+      ...Array.from({ length: 10 }, (_, i) => 'at helper (test/helpers.js:' + i + ':2)'),
+      'test at test/first.test.js:42:1', 'actual: 1', 'expected: 2',
+      'test at test/second.test.js:55:1', 'actual: 3', 'expected: 4',
+    ].join('\n') },
+  });
+  assert.match(summary, /✖ case 0.*first.test.js:42.*actual: 1.*expected: 2.*second.test.js:55.*expected: 4/s);
+  assert.doesNotMatch(summary, /node:internal|node:async_hooks|helpers.js/);
+  assert.equal(summary.split('  > ').length - 1, 12);
+});
+
+test('CI 摘要优先保留合并自检与设计文档检查的真实报错', () => {
+  const noise = Array.from({ length: 16 }, (_, i) => 'TypeError: simulated ENOENT ' + i).join('\n');
+  for (const failure of ['❌ 合并前自检未通过：\n项目版本号未更新', 'Design PR 方案文档检查未通过：\n  ✗ 版本头缺失']) {
+    const summary = extractCiFailureSummary({
+      jobs: [{ name: 'test', conclusion: 'failure' }],
+      logsByJob: { test: noise + '\n' + failure },
+    });
+    for (const line of failure.split('\n')) assert.ok(summary.includes(line.trim()), summary);
+  }
+});

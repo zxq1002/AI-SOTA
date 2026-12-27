@@ -33,9 +33,10 @@ const FIXABLE_STEP_RE = /单元测试|回归|合并前三大自检|check:pre-mer
 const INFRA_STEP_RE = /安装依赖|npm ci|检出|checkout|校验跨仓讨论组凭据|setup-node|解析目标|判定 PR 阶段|读取锁定提交/i;
 
 // 只匹配测试框架的失败标记，成功用例名中的 Fail-Closed、failed 等不是诊断。
-const PASSED_LINE_RE = /^(?:✔|✓|ok \d+\b|﹣|ℹ)/;
+const IGNORED_LINE_RE = /^(?:✔|✓|ok \d+\b|﹣|ℹ|at .*node:(?:internal\/|async_hooks\b))/;
+const CHECK_FAILURE_RE = /^(?:❌|✗|合并前自检未通过|(?:Design PR )?方案文档检查未通过)/;
 const FAILURE_LINE_RE = /^(?:✖(?! failing tests:)|not ok \d+\b|FAIL(?:ED)?(?:\s|:|$)|ERROR:|[\w.]+(?:Error|Exception)\b|##\[error\](?!Process completed))/;
-const DETAIL_LINE_RE = /^(?:test at |File ".+", line \d+|at .*:\d+:\d+\)?$|actual:|expected:)|(?:^|\s)(?:Command failed|syntax error|EACCES|ENOENT|SQLITE_ERROR|合并前自检失败|测试失败|line \d+:)/i;
+const DETAIL_LINE_RE = /^(?:test at |File ".+", line \d+|actual:|expected:)|(?:^|\s)(?:Command failed|syntax error|EACCES|ENOENT|SQLITE_ERROR|合并前自检失败|测试失败|line \d+:)/i;
 
 const TEST_SKIP_LINE_RE = /(?:\.(?:skip)\s*\(|\{\s*skip\s*:\s*true\b|test\.todo\s*\(|@(?:unittest\.)?skip(?:If|Unless)?\b|@pytest\.mark\.skip\b|self\.skipTest\s*\()/;
 const TEST_FILE_RE = /(?:^|\/)test\/|\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)test_[^/]+\.py$/;
@@ -228,12 +229,25 @@ export function extractCiFailureSummary({
       // 先整段脱敏，避免筛选或截断拆开多行敏感内容。
       const cleaned = stripVTControlCharacters(rawLog).replace(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z[ \t]*/gm, '');
       const lines = sanitizeUntrustedText(cleaned, Number.MAX_SAFE_INTEGER)
-        .split('\n').map((line) => line.trim()).filter((line) => line && !PASSED_LINE_RE.test(line));
-      const failures = lines.filter((line) => FAILURE_LINE_RE.test(line));
-      const details = lines.filter((line) => DETAIL_LINE_RE.test(line));
-      const matches = [...failures, ...details];
+        .split('\n').map((line) => line.trim()).filter((line) => line && !IGNORED_LINE_RE.test(line));
+      const checks = [], failures = [], details = [], frames = [];
+      for (const [i, line] of lines.entries()) {
+        if (CHECK_FAILURE_RE.test(line)) {
+          checks.push(line);
+          if (/合并前自检未通过[：:]$/.test(line) && lines[i + 1]) checks.push(lines[i + 1]);
+        } else if (FAILURE_LINE_RE.test(line)) failures.push(line);
+        else if (DETAIL_LINE_RE.test(line)) details.push(line);
+        else if (/^at .*:\d+:\d+\)?$/.test(line)) frames.push(line);
+      }
+      // 自检结论优先。用例和断言轮流取，普通栈帧只占剩余位置。
+      const matches = [...checks];
+      for (let i = 0; i < Math.max(failures.length, details.length); i++) {
+        if (failures[i]) matches.push(failures[i]);
+        if (details[i]) matches.push(details[i]);
+      }
+      const candidates = matches.concat(frames);
       const selected = [];
-      for (const line of matches.length ? matches : lines.slice(-8)) {
+      for (const line of candidates.length ? candidates : lines.slice(-8)) {
         const key = line.replace(/ \(\d+(?:\.\d+)?ms\)$/, '');
         if (seen.has(key)) continue;
         seen.add(key);
@@ -241,9 +255,9 @@ export function extractCiFailureSummary({
         if (selected.length >= lineBudget) break;
       }
       if (selected.length) {
-        parts.push(matches.length ? '  关键错误行：' : '  日志尾部：');
+        parts.push(candidates.length ? '  关键错误行：' : '  日志尾部：');
         for (const line of selected) parts.push('  > ' + line);
-      } else if (matches.length) {
+      } else if (candidates.length) {
         parts.push('  错误行与前述任务重复。');
       }
     }

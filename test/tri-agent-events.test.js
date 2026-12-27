@@ -400,7 +400,9 @@ def serve(sock_path, deny=False):
                     conn.sendall((json.dumps({"type": "handshake", "ok": True}) + "\\n").encode())
                 elif msg["type"] == "run":
                     op = msg["op"]
-                    if msg["request_id"] in ("r4", "r5"):
+                    if msg["request_id"] == "bad":
+                        resp = {"type": "run", "ok": False, "category": "INVALID_REQUEST", "started": False}
+                    elif msg["request_id"] in ("r4", "r5"):
                         passed = msg["request_id"] == "r5"
                         resp = {"type": "run", "ok": passed, "category": "PASS" if passed else "TIMEOUT", "duration_ms": 10}
                     elif op == "js-check":
@@ -452,6 +454,29 @@ s4 = os.path.join(${JSON.stringify(dir)}, "s4.sock")
 serve(s4)
 rc4 = mod._run_with_session(stage="build", phase="code", run_id=13, run_attempt=1, workdir=${JSON.stringify(dir)}, out_file=os.path.join(${JSON.stringify(dir)}, "o4"), log_file=os.path.join(${JSON.stringify(dir)}, "l4"), runner_temp=None, control_socket=s4, mcp_script=${JSON.stringify(mcpPath)}, python_bin=None, plain_run=lambda: 9, custom_run=lambda *_: 0, stats_out=${JSON.stringify(dir)})
 assert rc4 == 0
+
+# 5. 校正无效路径后只保留真实超时。异常退出也必须输出对应注解。
+s5 = os.path.join(${JSON.stringify(dir)}, "s5.sock")
+serve(s5)
+stats5 = s5 + ".json"
+def abort_session(bsock, tok_file, *_):
+    tok = open(tok_file).read().strip()
+    for rid, path in [("bad", "test/worker.js"), ("r5", "test/worker.test.js"), ("timeout", "test/worker.test.js")]:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+            c.connect(bsock)
+            c.sendall((json.dumps({"token": tok, "type": "run", "request_id": rid, "op": "test-file", "path": path}) + "\\n").encode())
+            assert c.recv(4096)
+    raise RuntimeError("session interrupted")
+try:
+    mod._run_with_session(stage="revise", phase="code", run_id=14, run_attempt=1,
+        workdir=os.path.dirname(s5), out_file=s5+".out", log_file=s5+".log", runner_temp=None,
+        control_socket=s5, mcp_script=${JSON.stringify(mcpPath)}, python_bin=None,
+        plain_run=lambda: 9, custom_run=abort_session, stats_out=stats5)
+    assert False, "expected session failure"
+except RuntimeError as e:
+    assert str(e) == "session interrupted"
+stats = json.load(open(stats5))
+assert stats["pending_count"] == 1 and stats["calls"] == 3 and stats["verify_snapshot"] == "SKIPPED", stats
 `;
   const run = spawnSync('python3', ['-B', '-c', pyCode], { encoding: 'utf8', timeout: 15000 });
   assert.equal(run.status, 0, run.stderr);
@@ -463,7 +488,8 @@ assert rc4 == 0
   assert.equal(evOk.detail.calls, 6);
   assert.equal(evOk.detail.timeout_count, 2);
   assert.equal(evOk.detail.pending_count, 3);
-  assert.match(run.stderr, /待复核 test-file test\/worker.test.js \(TIMEOUT\)/);
+  assert.equal(run.stderr.match(/待复核 test-file test\/worker[.]test[.]js \(TIMEOUT\)/g)?.length, 2);
+  assert.match(run.stderr, /待复核 test-all \(BUSY\)/);
   assert.doesNotMatch(run.stderr, /retry[.]test[.]js/);
   assert.doesNotMatch(JSON.stringify(evOk), /worker[.]test[.]js/);
   assert.match(formatEventSummaryMarkdown([evOk]), /超时 2 次.*待复核 3 项.*末次快照=匹配/);
