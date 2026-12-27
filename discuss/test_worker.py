@@ -1691,6 +1691,59 @@ class Stages(unittest.TestCase):
             self.assertNotIn("补齐 E01", worker.build_prompt(wd, "final", t))
             self.assertIn("正式 Council Task", worker.build_prompt(wd, "r4", t))
 
+    def test_r4_review_scope_and_evidence_boundaries(self):
+        wd = worker.HOME / "debates" / "example"
+        first = worker.build_prompt(wd, "r4")
+        self.assertIn("第四轮全面复审", first)
+        self.assertNotIn("续做增量复核", first)
+        for guidance in ({"stage": "r4", "revise": True}, {"stage": "r4", "finalReview": 1}):
+            prompt = worker.build_prompt(wd, "r4", {"resumeGuidance": guidance})
+            self.assertIn("续做增量复核", prompt)
+            self.assertIn("全文重大新问题", prompt)
+            self.assertIn("摘要、比较表、正文", prompt)
+            self.assertIn("依据和实质影响", prompt)
+        for stage in ("r1", "rev3", "resume-r4", "r4", "final"):
+            prompt = worker.build_prompt(wd, stage)
+            self.assertIn("不主动外查", prompt)
+            self.assertIn("无需凑链接", prompt)
+
+    def test_fourth_review_checks_actual_materials_not_prose(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "sota"
+            folder.mkdir()
+            paths = [folder / f"r4-{part}.md" for part in ("brief", "body", "evidence")]
+            for file in paths:
+                file.write_text("两条意见合并回应，见正文第二节。")
+            cmd = "scripts/council-run.sh --collect " + " ".join(
+                f"--context-file sota/{file.name}" for file in paths)
+            settings = json.loads(worker.stage_settings(extra_env={"SOTA_R4_WORKDIR": tmp}))
+            hook = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            self.assertEqual(shlex.split(hook)[-2:], ["--guard-bash", tmp])
+            def check(command, cwd):
+                return worker.council_context_problem(command, cwd, tmp)
+            self.assertIsNone(check(cmd, tmp))
+            self.assertIsNone(check("scripts/council-run.sh --check", tmp))
+            self.assertIn("r4-brief", check(cmd.replace("--context-file sota/r4-brief.md", ""), tmp))
+            (folder / "r3-body.md").write_text("旧稿")
+            self.assertIn("旧轮次", check(cmd + " --context-file sota/r3-body.md", tmp))
+            (Path(tmp) / "report").mkdir()
+            self.assertIsNone(check("cd report && " + cmd.replace("sota/", "../sota/"), tmp))
+            self.assertIn("旧轮次", check(cmd + " --context-file sota/../sota/r3-body.md", tmp))
+            alias = Path(tmp) / "alias"
+            alias.symlink_to(tmp, target_is_directory=True)
+            self.assertIsNone(worker.council_context_problem(cmd, str(Path(tmp).resolve()), alias))
+            paths[1].unlink()
+            paths[1].symlink_to("r3-body.md")
+            self.assertIn("符号链接", check(cmd, tmp))
+            paths[1].unlink()
+            paths[1].write_text("正文")
+            paths[0].write_text("  ")
+            self.assertIn("为空", check(cmd, tmp))
+            paths[0].write_text("字" * 12000)
+            self.assertIn("32 KiB", check(cmd, tmp))
+            paths[0].unlink()
+            self.assertIn("无法读取", check(cmd, tmp))
+
     def test_r4_resume_disposition_only_applies_to_a_noted_revision(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)):
             t = {"id": 1, "publicId": "r4-note", "title": "测试", "body": "正文"}
@@ -2168,6 +2221,73 @@ class PromptsAndParsing(unittest.TestCase):
 
 
 class CouncilContextDelivery(unittest.TestCase):
+    def test_r4_preflight_cannot_exempt_dispatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def guard(command):
+                payload = {"cwd": tmp, "tool_name": "Bash", "tool_input": {"command": command, "timeout": 60000}}
+                return worker.guard_bash_input(payload, tmp)["hookSpecificOutput"]
+            check = "scripts/council-run.sh --check"
+            dispatch = "scripts/council-run.sh --collect"
+            self.assertNotIn("permissionDecision", guard(check))
+            self.assertIn("r4-brief", guard(dispatch)["permissionDecisionReason"])
+            large = dispatch + " --context-file large.md"
+            (Path(tmp) / "large.md").write_bytes(b"x" * 32768)
+            self.assertIn("32 KiB", guard(large)["permissionDecisionReason"])
+            (Path(tmp) / "sota").mkdir()
+            for name in worker.R4_MATERIALS:
+                (Path(tmp) / "sota" / name).write_text("材料")
+            full = dispatch + " " + " ".join("--context-file sota/" + n for n in worker.R4_MATERIALS)
+            for cmd in (
+                check + " 2>&1",
+                check + " # preflight",
+                full + " '核对正文' 2>&1",
+                full + " '核对 `VERDICT: APPROVE|REVISE|BLOCK` 与 $100 限额'",
+                full + r' "核对 \$100 与 \`code\`"',
+                full + " '核对' # $100",
+                dispatch + " \\\n  --context-file sota/r4-brief.md \\\n  --context-file sota/r4-body.md \\\n  --context-file sota/r4-evidence.md '核对正文'",
+                full + " topic#1",
+                full + " topic\\\n#1",
+                full + r" \#1",
+                "grep -n scripts/council-run.sh CLAUDE.md | head -5",
+                'grep -n "$PAT" scripts/council-run.sh | head -5',
+            ):
+                self.assertNotIn("permissionDecision", guard(cmd), cmd)
+            for commented in (
+                full.replace("--context-file sota/r4-evidence.md", "# --context-file sota/r4-evidence.md"),
+                full.replace("--context-file sota/r4-evidence.md", "\\\n# --context-file sota/r4-evidence.md"),
+                full.replace("--context-file sota/r4-evidence.md", "\\\n\\\n# --context-file sota/r4-evidence.md"),
+            ):
+                result = guard(commented)
+                self.assertEqual(result["permissionDecision"], "deny", commented)
+                self.assertIn("r4-evidence", result["permissionDecisionReason"], commented)
+            self.assertIn("直接调用", guard("env " + dispatch)["permissionDecisionReason"])
+            for expanded in (
+                full + ' "$(cat large.md)"',
+                full + ' "`cat large.md`"',
+                full + ' "$TASK"',
+                full + " $(cat large.md)",
+            ):
+                self.assertIn("字面量", guard(expanded)["permissionDecisionReason"], expanded)
+            for multi in (
+                "wc -c sota/r4-brief.md sota/r4-body.md # check\n"
+                + dispatch + " --context-file sota/r4-brief.md --context-file sota/r4-body.md",
+                "wc -c sota/r4-*.md # check\n" + large,
+                check + " # preflight\nscripts/council-run.sh --context-file large.md 'review'",
+                "(cd debates/001 && wc -c sota/r4-*.md)\n" + dispatch + " --context-file sota/r4-brief.md",
+                "(wc -c sota/r4-*.md); " + large,
+                "(\n" + large + "\n)",
+                "wc -c sota/r4-*.md;(" + dispatch + " --context-file sota/r4-brief.md)",
+                f"({dispatch})",
+            ):
+                result = guard(multi)
+                self.assertEqual(result["permissionDecision"], "deny", multi)
+                self.assertIn("拆开", result["permissionDecisionReason"], multi)
+            for sep in (" && ", ";", "\n"):
+                for cmd in (dispatch, large):
+                    result = guard(check + sep + cmd)
+                    self.assertEqual(result["permissionDecision"], "deny")
+                    self.assertIn("拆开", result["permissionDecisionReason"])
+
     def test_oversize_live_shape_is_rejected_before_launch_and_compact_sources_survive(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

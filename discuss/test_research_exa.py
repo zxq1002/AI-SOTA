@@ -129,6 +129,139 @@ print(json.dumps({{'type': 'result', 'is_error': False}}))
         self.assertIn("\n" + command + "\n", rendered)
         self.assertNotIn("unset SOTA_RESEARCH_URL", rendered)
 
+    def test_revision_prompts_shared_quota_and_cache_contract(self):
+        prompts = {stage: worker.build_prompt(self.wd, stage)
+                   for stage in ("rev2", "rev3", "rev4", worker.RESUME_REVISION)}
+        for stage, prompt in prompts.items():
+            with self.subTest(stage=stage):
+                self.assertIn("最多两轮定向补证", prompt)
+                self.assertIn("证据充分即停", prompt)
+                self.assertIn("两种认证", prompt)
+                self.assertIn("不能推出具体接口", prompt)
+                self.assertIn("免除要求", prompt)
+                self.assertIn("适用范围与缺口", prompt)
+                self.assertIn("收窄结论或保留核心阻塞", prompt)
+                # 无会话提示不出现受控检索入口；启用会话时给出规范命令与共享 4/4 配额
+                self.assertNotIn("--research search", prompt)
+                enabled = worker.build_prompt(self.wd, stage, exa_research=True)
+                entry = shlex.join(worker.research_cli_entry())
+                self.assertIn(entry + " search '", enabled)
+                self.assertIn(entry + " fetch '", enabled)
+                self.assertIn("search=4、fetch=4", enabled)
+                # 提示中的规范命令可经 guard_bash_input 保留检索环境并执行
+                sample = entry + " search 'synthetic query'"
+                hook = worker.guard_bash_input({"tool_name": "Bash", "tool_input": {"command": sample}})
+                rendered = hook["hookSpecificOutput"]["updatedInput"]["command"]
+                self.assertNotIn("unset SOTA_RESEARCH_URL", rendered)
+                self.assertIn(sample, rendered)
+        r1 = worker.ResearchSession(self.wd, "unused", 60)
+        self.assertEqual(r1.remaining, {"search": 12, "fetch": 12})
+        session = worker.ResearchSession(self.wd, "unused", 60, shared=worker.ResearchSession.budget(4))
+        self.assertEqual(session.remaining, {"search": 4, "fetch": 4})
+        calls = []
+
+        def fake(api_key, endpoint, payload):
+            calls.append((endpoint, payload))
+            if endpoint == "search":
+                return []
+            return [{"url": payload["urls"][0], "title": "发布", "text": "# 标题\n正文。\n"}]
+
+        with patch.object(worker, "exa_request", side_effect=fake) as exa:
+            for i in range(4):
+                self.assertEqual(session.request("search", f"q{i}"), {"results": []})
+            self.assertEqual(session.remaining["search"], 0)
+            with self.assertRaisesRegex(worker.ResearchError, "共享.*上限|已达上限"):
+                session.request("search", "q5")
+            self.assertEqual(exa.call_count, 4)
+            urls = [f"https://docs.example.org/p{i}" for i in range(1, 5)]
+            first_meta = session.request("fetch", urls[0])
+            self.assertEqual(session.remaining["fetch"], 3)
+            calls_after_first = exa.call_count
+            self.assertEqual(session.request("fetch", urls[0]), first_meta)
+            self.assertEqual(exa.call_count, calls_after_first, "同 URL 缓存命中不得发外部请求")
+            self.assertEqual(session.remaining["fetch"], 3, "同 URL 缓存命中不得扣减配额")
+            for url in urls[1:]:
+                session.request("fetch", url)
+            self.assertEqual(session.remaining["fetch"], 0)
+            self.assertEqual(exa.call_count, 8)
+            with self.assertRaisesRegex(worker.ResearchError, "共享.*上限|已达上限"):
+                session.request("fetch", "https://docs.example.org/p5")
+            self.assertEqual(session.request("fetch", urls[0]), first_meta, "缓存 URL 在配额耗尽后仍可复用")
+            self.assertEqual(exa.call_count, 8)
+            excerpts = worker.research_snapshot_excerpts(self.wd, f"{first_meta['path']}:{first_meta['firstSourceLine']}")
+            self.assertIn("# 已引用的受控检索来源快照片段（执行器附入）", excerpts)
+            self.assertNotIn("首轮来源快照", excerpts)
+        # 空正文/HTTP 失败不写快照、不编造核验状态
+        bad_cases = [b"", b"   \n", None]
+        for body in bad_cases:
+            with self.subTest(body=body), patch.object(worker, "exa_request", return_value=[{"url": URL, "text": body}]):
+                fresh = worker.ResearchSession(self.wd / "fresh", "unused", 60, shared=worker.ResearchSession.budget(4))
+                (self.wd / "fresh").mkdir(exist_ok=True)
+                with self.assertRaises(worker.ResearchError):
+                    fresh.request("fetch", URL)
+                self.assertFalse((self.wd / "fresh" / "sota/sources").exists())
+        with patch.object(worker, "exa_request", side_effect=worker.ResearchError("Exa 请求失败（HTTP 500）")):
+            fresh = worker.ResearchSession(self.wd / "fresh2", "unused", 60, shared=worker.ResearchSession.budget(4))
+            (self.wd / "fresh2").mkdir(exist_ok=True)
+            with self.assertRaisesRegex(worker.ResearchError, "HTTP 500"):
+                fresh.request("fetch", URL)
+            self.assertFalse((self.wd / "fresh2" / "sota/sources").exists())
+
+    def test_revision_host_reuses_shared_quota_across_attempts_and_cleans_token(self):
+        host = self.home / "fake-revision-host"
+        out_file = self.home / "rev-host.json"
+        host.write_text(f"""#!{sys.executable}
+import json, os, sys, urllib.request, urllib.error
+from pathlib import Path
+settings = json.loads(sys.argv[sys.argv.index('--settings') + 1])['env']
+assert 'EXA_API_KEY' not in os.environ and 'EXA_API_KEY' not in settings
+prompt = sys.argv[sys.argv.index('-p') + 1]
+assert '最多两轮定向补证' in prompt
+assert '--research search' in prompt and 'search=4' in prompt
+assert 'SOTA_RESEARCH_TOKEN_FILE' in settings and 'SOTA_RESEARCH_URL' in settings
+token_file = Path(settings['SOTA_RESEARCH_TOKEN_FILE'])
+token = token_file.read_text().strip()
+statuses = []
+for query in json.loads(os.environ['FAKE_QUERIES']):
+    req = urllib.request.Request(settings['SOTA_RESEARCH_URL'] + '/_research/search',
+                                 data=json.dumps({{'value': query}}).encode(),
+                                 headers={{'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'}})
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({{}})).open(req, timeout=10) as res:
+            statuses.append([res.status, json.loads(res.read())])
+    except urllib.error.HTTPError as exc:
+        statuses.append([exc.code, exc.read().decode('utf-8')])
+        exc.close()
+Path({str(out_file)!r}).write_text(json.dumps(statuses, ensure_ascii=False))
+print(json.dumps({{'type': 'result', 'is_error': False, 'result': 'ok'}}))
+""", encoding="utf-8")
+        host.chmod(0o700)
+        w = worker.Worker()
+        self.addCleanup(w.proxy.stop)
+        w.topic = {"id": 1, "publicId": "rev-shared", "title": "修订", "body": "正文"}
+        w.generation, w.lease_token = 1, "lease"
+        with patch.object(worker, "CLAUDE_BIN", str(host)), patch.dict(os.environ, {"EXA_API_KEY": "worker-only"}), \
+                patch.object(worker, "exa_request", return_value=[]) as exa:
+            with patch.dict(os.environ, {"FAKE_QUERIES": json.dumps(["one"])}):
+                self.assertEqual(w.run_claude(self.wd, "rev2", 1)[0], 0)
+            first = json.loads(out_file.read_text())
+            self.assertEqual(first[0][0], 200)
+            self.assertEqual(w.revision_research["remaining"], {"search": 3, "fetch": 4})
+            self.assertEqual(w.proxy.research_sessions, {})
+            self.assertFalse(list((worker.STATE_DIR / "host-keys").glob("*.research")) if (worker.STATE_DIR / "host-keys").exists() else [])
+            with patch.dict(os.environ, {"FAKE_QUERIES": json.dumps(["two", "three", "four", "five"])}):
+                # 额度暂停后尝试号可再次为 1，不能借此重置配额。
+                self.assertEqual(w.run_claude(self.wd, "rev2", 1)[0], 0)
+            second = json.loads(out_file.read_text())
+            self.assertEqual([row[0] for row in second], [200, 200, 200, 502], second)
+            self.assertEqual(w.revision_research["remaining"]["search"], 0)
+            self.assertEqual(exa.call_count, 4, "阶段内重试共享 4 次搜索配额，不按命题或重试重置")
+            self.assertFalse(list((worker.STATE_DIR / "host-keys").glob("*.research")) if (worker.STATE_DIR / "host-keys").exists() else [])
+            self.assertEqual(w.proxy.research_sessions, {})
+            self.assertEqual(w.revision_research["snapshots"], {})
+        # 首轮预算独立。
+        self.assertEqual(worker.ResearchSession(self.wd, "k", 60).remaining, {"search": 12, "fetch": 12})
+
     def test_no_key_uses_existing_research_prompt(self):
         prompt = worker.build_prompt(self.wd, "r1")
         self.assertIn("使用 WebSearch", prompt)
