@@ -1356,8 +1356,12 @@ export function createDiscussionModels(db, { audit }) {
   };
 
   const info = () => {
-    let host = null;
-    try { host = JSON.parse(db.getMeta('worker_status') || '{}').modelConfig || null; } catch { /* 无心跳 */ }
+    let worker = {};
+    try { worker = JSON.parse(db.getMeta('worker_status') || '{}') || {}; } catch { /* 无心跳 */ }
+    const host = worker.modelConfig || null;
+    const workerState = typeof worker.state === 'string' ? worker.state : '';
+    const workerTopic = typeof worker.activity?.topic === 'string' ? worker.activity.topic : '';
+    const workerStage = typeof worker.activity?.stage === 'string' ? worker.activity.stage : '';
     const state = read();
     let primaryDefaultChanged = false;
     // Protocol v2 的主持（host）与主主持席位可独立配置；部署默认只作为新配置初始值，
@@ -1368,7 +1372,8 @@ export function createDiscussionModels(db, { audit }) {
       primaryDefaultChanged = primary && (primary.model !== deployed.model || primary.effort !== deployed.effort);
     }
     const maintenanceMode = getMaintenanceGate().mode;
-    return { ...state, needsRevalidation: needsRevalidationNow(state), capable: capable(), host, primaryDefaultChanged, maintenanceMode,
+    return { ...state, needsRevalidation: needsRevalidationNow(state), capable: capable(), host, workerState, workerTopic, workerStage,
+      primaryDefaultChanged, maintenanceMode,
       registeredRoutes: validateCompatibleRoutes(loadRegisteredRoutes()).map((r) => ({ id: r.id, name: r.name || r.id, version: r.version, models: r.models })) };
   };
 

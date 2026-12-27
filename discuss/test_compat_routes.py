@@ -2864,5 +2864,50 @@ class DeepSeekBalanceTests(unittest.TestCase):
             self.assertFalse(any("增加" in r for r in reports))
 
 
+class HostModelCompatMappingTests(unittest.TestCase):
+    def test_explicit_route_mapping_expected_set_and_no_fuzzy_matching(self):
+        routes = {r["id"]: r for r in worker.load_registered_routes() if isinstance(r, dict)}
+        deepseek = routes["route-deepseek-compat"]
+        cfg = {"protocol": 2, "bindings": {"b-host": {"runnerType": "claude", "modelId": "claude-opus-5-5",
+                                                       "effort": "high", "routeId": "route-deepseek-compat",
+                                                       "routeRevision": str(deepseek.get("version", "1"))}},
+               "host": {"bindingRef": "b-host"}, "routes": [deepseek]}
+        w = worker.Worker()
+        w.model_config = cfg
+        with patch.object(worker, "load_registered_routes", return_value=list(routes.values())):
+            spec = w.resolve_stage_host()
+        self.assertEqual(spec["requested_model"], "claude-opus-5-5")
+        self.assertEqual(spec["requested_model_source"], "topic_frozen")
+        self.assertEqual(spec["cli_model"], "claude-opus-5-5[1m]")
+        self.assertEqual(spec["expected_models"], ("claude-opus-5-5", "claude-opus-5-5[1m]", "deepseek-v4-pro"))
+        for reported in ("claude-opus-5-5", "claude-opus-5-5[1m]", "deepseek-v4-pro", "deepseek-v4-pro[1m]"):
+            self.assertEqual(worker.verify_host_model(spec["expected_models"], reported), "matched")
+        for reported in ("deepseek-v4", "deepseek-v4-pro-lite", "claude-opus-5-5-20260101", "deepseek-flash"):
+            self.assertEqual(worker.verify_host_model(spec["expected_models"], reported), "mismatch")
+        self.assertEqual(worker.verify_host_model(spec["expected_models"], "   "), "unverified")
+
+        opencode = routes["route-opencode-compat"]
+        opencode_cfg = {"protocol": 2, "bindings": {"b-host": {"runnerType": "claude", "modelId": "deepseek-v4.1-flash",
+                                                                "effort": "high", "routeId": "route-opencode-compat",
+                                                                "routeRevision": str(opencode.get("version", "1"))}},
+                        "host": {"bindingRef": "b-host"}, "routes": [opencode]}
+        w.model_config = opencode_cfg
+        with patch.object(worker, "load_registered_routes", return_value=list(routes.values())):
+            spec = w.resolve_stage_host()
+        self.assertEqual(spec["cli_model"], "deepseek-v4.1-flash")
+        self.assertEqual(spec["expected_models"], ("deepseek-v4.1-flash",), "OpenCode 路由不套用 DeepSeek [1m] 预算或额外通配映射")
+        self.assertEqual(worker.verify_host_model(spec["expected_models"], "deepseek-v4.1-flash"), "matched")
+        self.assertEqual(worker.verify_host_model(spec["expected_models"], "deepseek-v4.1-flash[1m]"), "matched")
+        self.assertEqual(worker.verify_host_model(spec["expected_models"], "deepseek-v4.1"), "mismatch")
+
+    def test_invalid_frozen_route_still_rejected_before_launch(self):
+        w = worker.Worker.__new__(worker.Worker)
+        w.model_config = {"protocol": 2, "bindings": {"b-host": {"runnerType": "claude", "modelId": "m",
+                                                                  "routeId": "route-missing"}},
+                          "host": {"bindingRef": "b-host"}, "routes": [], "council": {"seats": []}}
+        with self.assertRaisesRegex(RuntimeError, "拒绝派发"):
+            w.run_claude(Path("."), "draft", 1)
+
+
 if __name__ == "__main__":
     unittest.main()

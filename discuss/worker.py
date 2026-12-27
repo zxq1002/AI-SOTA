@@ -29,7 +29,7 @@
   WORKER_LOG_RETENTION_DAYS  私有日志保留天数，默认 30
   STAGE_MAX_ATTEMPTS     单个阶段失败（非额度原因）后的最多尝试次数，默认 2
   CLAUDE_BIN             claude 命令，默认 claude
-  CLAUDE_HOST_MODEL      主持人会话使用的模型，默认沿用 Claude Code 的默认模型（部署时由 deploy.env 的 DISCUSS_HOST_MODEL 写入）
+  CLAUDE_HOST_MODEL      部署默认宿主模型，v2 议题以冻结快照为准，仅 v1 或未指定宿主模型时回退；默认沿用 Claude Code 的默认模型（部署时由 deploy.env 的 DISCUSS_HOST_MODEL 写入）
   WORKER_USAGE_SNAPSHOTS 置 0 时不在阶段前后保存 Claude 额度快照、不采集席位用量，默认开启
   PREFLIGHT_SCOPED       置 1 时按阶段确定额度检查范围（执笔与修订只查 Claude，定稿查 Claude 与 Codex），默认 0
   DISCUSSION_SCRIPTS_DIR 讨论组 scripts/ 的只读副本（终审入口），默认为执行器同目录的 discussion-scripts
@@ -78,7 +78,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.18.0"
+VERSION = "1.18.1"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -311,6 +311,101 @@ def claude_route_runtime(route, model):
             "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "128000",
         }
     return model, {}
+
+
+CLAUDE_ROUTE_KNOWN_SUFFIX = "[1m]"
+
+
+def resolve_requested_host(model_config, deployment_default_model=None):
+    """解析议题级有效请求宿主与思考强度；不校验路由（供绑定与心跳使用）。"""
+    default = deployment_default_model or None
+    requested_model = default
+    source = "deployment_default" if default else "cli_default"
+    effort = None
+    if isinstance(model_config, dict) and model_config.get("protocol") == 2:
+        bindings = model_config.get("bindings") or {}
+        host_ref = (model_config.get("host") or {}).get("bindingRef")
+        if host_ref and host_ref in bindings:
+            binding = bindings.get(host_ref)
+            if isinstance(binding, dict):
+                if binding.get("modelId"):
+                    requested_model = binding["modelId"]
+                    source = "topic_frozen"
+                if binding.get("effort"):
+                    effort = binding["effort"]
+    return {
+        "requested_model": requested_model,
+        "requested_model_source": source,
+        "requested_effort": effort,
+        "deployment_default_model": default,
+    }
+
+
+def resolve_host_spec(model_config, deployment_default_model=None, host_route=None):
+    """阶段宿主解析唯一数据源：合并绑定优先级、冻结路由与 CLI 运行参数。"""
+    spec = resolve_requested_host(model_config, deployment_default_model)
+    requested_model = spec["requested_model"]
+    cli_model, runtime_env = claude_route_runtime(host_route, requested_model)
+    expected = []
+
+    def add(value):
+        if isinstance(value, str) and value and value not in expected:
+            expected.append(value)
+
+    if requested_model:
+        add(requested_model)
+        if cli_model and cli_model != requested_model:
+            add(cli_model)
+        if isinstance(requested_model, str) and requested_model.endswith(CLAUDE_ROUTE_KNOWN_SUFFIX):
+            add(requested_model[:-len(CLAUDE_ROUTE_KNOWN_SUFFIX)])
+        if isinstance(host_route, dict):
+            mappings = host_route.get("models")
+            if isinstance(mappings, dict):
+                exact = mappings.get(requested_model)
+                if isinstance(exact, dict):
+                    upstream = exact.get("upstreamModel")
+                    if isinstance(upstream, str) and upstream and upstream != "*":
+                        add(upstream)
+    return {
+        **spec,
+        "cli_model": cli_model,
+        "runtime_env": runtime_env,
+        "expected_models": tuple(expected),
+        "host_route": host_route,
+    }
+
+
+def normalize_init_model(raw):
+    """仅用于核对与心跳上报的派生值；不覆盖归档中的原始 init_model。"""
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
+def verify_host_model(expected_models, init_model):
+    """四态严格核对：matched / mismatch / unverified / unpinned，不做前缀或子串匹配。"""
+    expected = tuple(expected_models or ())
+    if not expected:
+        return "unpinned"
+    reported = normalize_init_model(init_model)
+    if reported is None:
+        return "unverified"
+    if reported in expected:
+        return "matched"
+    if reported.endswith(CLAUDE_ROUTE_KNOWN_SUFFIX) and reported[:-len(CLAUDE_ROUTE_KNOWN_SUFFIX)] in expected:
+        return "matched"
+    return "mismatch"
+
+
+class _NoLock:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+_NO_LOCK = _NoLock()
 
 
 def route_cache_user_id(route, model, topic_pid):
@@ -1784,6 +1879,21 @@ class IsolationBroken(Exception):
 
 _STUCK_SCOPES = []
 _STUCK_LOCK = threading.Lock()
+
+
+def _is_process_control_exception(exc):
+    """SystemExit、KeyboardInterrupt 等进程控制异常必须原样传播，不得被普通清理异常吞掉。"""
+    return isinstance(exc, BaseException) and not isinstance(exc, Exception)
+
+
+def close_agent_scope(scope):
+    """关闭模型 cgroup；除进程控制异常和 IsolationBroken 外，回收异常按隔离未确认处理。"""
+    try:
+        scope.close()
+    except BaseException as exc:
+        if _is_process_control_exception(exc) or isinstance(exc, IsolationBroken):
+            raise
+        raise IsolationBroken(f"模型进程未能全部回收（cgroup {getattr(scope, 'name', '未知')}）：{exc}") from exc
 
 
 def assert_contained():
@@ -5885,12 +5995,29 @@ def parse_opencode_balance(raw):
     return None
 
 
-def host_usage_record(res, init_model, init_plugins=None):
+def host_usage_record(res, init_model, init_plugins=None, *, host_spec=None):
     """宿主会话的模型、已加载插件与用量（取自 stream-json 的 init 与 result 事件）"""
     usage = res.get("modelUsage") if isinstance(res.get("modelUsage"), dict) else {}
     keys = ("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens", "costUSD")
+    if host_spec is None:
+        default = CLAUDE_MODEL or None
+        host_spec = {
+            "requested_model": default,
+            "requested_model_source": "deployment_default" if default else "cli_default",
+            "requested_effort": None,
+            "deployment_default_model": default,
+            "cli_model": default,
+            "expected_models": (default,) if default else (),
+        }
+    expected_models = list(host_spec.get("expected_models") or ())
     return {
-        "requested_model": CLAUDE_MODEL or None,
+        "requested_model": host_spec.get("requested_model"),
+        "requested_model_source": host_spec.get("requested_model_source"),
+        "requested_effort": host_spec.get("requested_effort"),
+        "deployment_default_model": host_spec.get("deployment_default_model"),
+        "cli_model": host_spec.get("cli_model"),
+        "expected_models": expected_models,
+        "model_verification": verify_host_model(expected_models, init_model),
         "init_model": init_model,
         "init_plugins": init_plugins,
         "model_usage": {str(m): {k: u.get(k) for k in keys} for m, u in usage.items() if isinstance(u, dict)},
@@ -7740,11 +7867,23 @@ class Worker:
         self.ready_at = 0
         self.ready_msg = None
         self.revision_research = None
-        self.init_model = None  # 最近一次阶段会话 init 事件报告的模型
-        self.init_plugins = None  # 最近一次阶段会话 init 事件报告的已加载插件来源
+        self.init_model = None  # 本次阶段尝试 init 事件报告的原始模型（仅用于归档）
+        self.init_plugins = None  # 本次阶段尝试 init 事件报告的已加载插件来源
         self.preflight_out = None  # 本阶段放行时的额度检查原始输出
-        self.host_session = None  # 最近一次阶段会话 init 事件报告的会话 ID（用量归属）
-        self.agent_pids = set()  # 最近一次阶段会话期间在其 cgroup 中出现过的进程号（席位用量归属）
+        self.host_session = None  # 本次阶段尝试 init 事件报告的会话 ID（用量归属）
+        self.agent_pids = set()  # 本次阶段尝试期间在其 cgroup 中出现过的进程号（席位用量归属）
+        self.host_spec = None  # 本次阶段尝试解析出的唯一宿主规格
+        self.launch_entered = False  # 是否已通过前置校验进入启动尝试
+        self.attempt_result = {}  # 本次阶段尝试已采集的 result 事件
+        self.active_claude_attempt = None  # 当前活跃 Claude 尝试的 {topic, stage}
+        self.actual_host_model = ""  # 当前活跃尝试 init 报告的派生模型（仅心跳使用）
+        self.actual_host_topic = ""
+        self.actual_host_stage = ""
+        default = CLAUDE_MODEL or ""
+        self.host_scope = "idle"
+        self.host_model = default
+        self.host_effort = ""
+        self.host_model_source = "deployment_default" if default else "cli_default"
         self.final_council = None
         self.final_feedback = None  # 上一次终审未通过时交给定稿阶段的意见：{"verdict", "review_file"}
         self.final_review_ok = None  # 本议题已通过的终审结果（私有派生结果），上传前核对终稿摘要
@@ -7763,6 +7902,104 @@ class Worker:
         self.files = self.file_stamps()
         self.proxy = LoopbackProxy(STATE_DIR)
         self.proxy.start()
+
+    def _state_lock(self):
+        return getattr(self, "lock", _NO_LOCK)
+
+    def set_state(self, state, message):
+        with self._state_lock():
+            self.state, self.message = state, message
+
+    def _reset_host_runtime_locked(self):
+        default = CLAUDE_MODEL or ""
+        self.proc, self.activity = None, None
+        self.host_scope = "idle"
+        self.host_model = default
+        self.host_effort = ""
+        self.host_model_source = "deployment_default" if default else "cli_default"
+        self.active_claude_attempt = None
+        self.actual_host_model = ""
+        self.actual_host_topic = ""
+        self.actual_host_stage = ""
+        self.host_spec = None
+        self.launch_entered = False
+        self.attempt_result = {}
+        self.init_model = None
+        self.init_plugins = None
+        self.host_session = None
+        self.agent_pids = set()
+
+    def reset_host_runtime(self):
+        with self._state_lock():
+            self._reset_host_runtime_locked()
+
+    def update_topic_host_scope(self, topic=None):
+        spec = resolve_requested_host(self.model_config, CLAUDE_MODEL)
+        public_id = (topic if isinstance(topic, dict) else (self.topic or {})).get("publicId") or ""
+        with self._state_lock():
+            self.host_scope = "topic"
+            self.host_model = spec["requested_model"] or ""
+            self.host_effort = spec["requested_effort"] or ""
+            self.host_model_source = spec["requested_model_source"]
+            self.active_claude_attempt = None
+            self.actual_host_model = ""
+            self.actual_host_topic = public_id
+            self.actual_host_stage = ""
+
+    def resolve_stage_host(self):
+        host_route = self.get_host_route()
+        return resolve_host_spec(self.model_config, CLAUDE_MODEL, host_route)
+
+    def heartbeat_snapshot(self):
+        """单次锁内原子采样心跳的 state/message/activity 与宿主状态；elapsed 在锁外计算。"""
+        with self._state_lock():
+            state, message = self.state, self.message
+            preflight = self.preflight
+            preflight_protocol, preflight_seq = self.preflight_protocol, self.preflight_seq
+            raw_activity = None
+            if self.activity:
+                raw_activity = dict(self.activity)
+                raw_activity["_tools"] = dict(self.activity.get("_tools") or {})
+            default = CLAUDE_MODEL or ""
+            scope = self.host_scope
+            if scope == "topic":
+                host_model = self.host_model
+                host_effort = self.host_effort
+                source = self.host_model_source
+            else:
+                host_model = default
+                host_effort = ""
+                source = "deployment_default" if default else "cli_default"
+            actual_model = self.actual_host_model
+            active_attempt = self.active_claude_attempt
+            if scope != "topic" or not active_attempt or state == "idle":
+                actual_model = ""
+            actual_topic = (self.actual_host_topic or "") if scope == "topic" else ""
+            actual_stage = (self.actual_host_stage or "") if scope == "topic" else ""
+            model_config = {
+                "protocol": 2,
+                "hostModel": host_model or "",
+                "hostEffort": host_effort or "",
+                "actualHostModel": actual_model or "",
+                "active": (self.model_config or {}).get("id", ""),
+                "defaultHostModel": default,
+                "hostScope": scope,
+                "hostModelSource": source,
+                "actualHostTopic": actual_topic,
+                "actualHostStage": actual_stage,
+            }
+        activity = None
+        if raw_activity:
+            now = time.time()
+            a = dict(raw_activity)
+            tools = a.pop("_tools")
+            a["elapsed_sec"] = max(0, int(now - a.pop("_started")))
+            a["tools"] = [{"name": name, "started_at": iso(at), "elapsed_sec": max(0, int(now - at))}
+                          for name, at in tools.values()]
+            activity = a
+        return {"state": state, "message": message, "preflight": preflight,
+                "preflightProtocol": preflight_protocol, "preflightSeq": preflight_seq,
+                "activity": activity, "modelConfig": model_config}
 
     def get_route_by_id(self, route_id):
         if not route_id or route_id in ("native", "route-anthropic-native"):
@@ -8431,7 +8668,7 @@ class Worker:
         job = api("POST", "/internal/worker/model-config/claim", {"protocol": 2}).get("job")
         if not job:
             return
-        self.state, self.message = "checking", "校验模型配置与账号信息"
+        self.set_state("checking", "校验模型配置与账号信息")
         issued_tokens = []
         try:
             try:
@@ -8517,12 +8754,15 @@ class Worker:
             if self.proxy:
                 for tk in issued_tokens:
                     self.proxy.revoke_token(tk)
-            self.state, self.message = "idle", "空闲，等待议题"
+            with self._state_lock():
+                self.state, self.message = "idle", "空闲，等待议题"
+                self._reset_host_runtime_locked()
 
     def bind_model_config(self, topic, wd):
         if "modelConfig" not in topic:
             if AGENT_USER:
                 raise RuntimeError("站点未提供模型快照，请先升级站点")
+            self.update_topic_host_scope(topic)
             return  # 兼容本机无站点的离线测试；生产始终要求议题快照。
         config = topic.get("modelConfig")
         defaults = json.loads(MODEL_DEFAULTS.read_text())
@@ -8547,6 +8787,7 @@ class Worker:
         seats = configured_seats(config, defaults)
         self.model_config = config
         self.seats_file = write_model_snapshot(seats)
+        self.update_topic_host_scope(topic)
 
     def verify_model_archive(self, wd, stage, result):
         parts, warning = declared_archive(wd, stage, result.get("archive_dir")) if result.get("archive_dir") else (latest_council_archive(wd, stage), None)
@@ -8565,13 +8806,14 @@ class Worker:
 
     def heartbeat(self):
         try:
+            agents = self.agent_versions()
+            discussion = self.discussion_version()
+            snap = self.heartbeat_snapshot()
             api("POST", "/internal/worker/heartbeat", {
-                "version": VERSION, "host": socket.gethostname(), "state": self.state, "message": self.message,
-                "preflight": self.preflight, "preflightProtocol": self.preflight_protocol, "preflightSeq": self.preflight_seq,
-                "agents": self.agent_versions(), "activity": self.activity_snapshot(),
-                "discussion": self.discussion_version(),
-                "modelConfig": {"protocol": 2, "hostModel": CLAUDE_MODEL, "hostEffort": "",
-                                "actualHostModel": self.init_model, "active": (self.model_config or {}).get("id", "")},
+                "version": VERSION, "host": socket.gethostname(), "state": snap["state"], "message": snap["message"],
+                "preflight": snap["preflight"], "preflightProtocol": snap["preflightProtocol"], "preflightSeq": snap["preflightSeq"],
+                "agents": agents, "activity": snap["activity"], "discussion": discussion,
+                "modelConfig": snap["modelConfig"],
             })
         except ApiError as e:
             log(f"心跳失败：{e}")
@@ -8648,7 +8890,7 @@ class Worker:
         # 等待结束（含手工任务隔离破坏）后，调用方即将启动自动预检或重试模型：隔离未确认时必须停调度。
         blocked = isolation_blocked()
         if blocked:
-            self.state, self.message = "blocked", blocked
+            self.set_state("blocked", blocked)
             raise IsolationBroken(blocked)
 
     # ----- 翻译解读：共享隔离门禁、按能力就绪探测与单 Runner 执行 -----
@@ -9009,7 +9251,7 @@ class Worker:
                         self.preflight, exhausted_snapshot, checked_providers=[target_detail],
                         at=now_iso(), stage="interpret", code=1)
                     until = time.time() + RECHECK_SEC
-                    self.state, self.message = "waiting", "等待额度（翻译解读）"
+                    self.set_state("waiting", "等待额度（翻译解读）")
                     self.report("wait", f"{balance_reason}，额度恢复后自动继续。", stage="interpret",
                                 progress=self.progress(wd, current="interpret", waiting={"until": iso(until), "reason": balance_reason}))
                     self.sleep_until(until)
@@ -9137,7 +9379,7 @@ class Worker:
                 if code == 5 or (isinstance(raw_obj, dict) and raw_obj.get("incomplete")) or (parsed and parsed.get("incomplete")):
                     publish_snapshot()
                     until = time.time() + RECHECK_SEC
-                    self.state, self.message = "waiting", "额度检查未完成（翻译解读）"
+                    self.set_state("waiting", "额度检查未完成（翻译解读）")
                     self.report("wait", "额度检查未完成，稍后重新检查。", stage="interpret",
                                 progress=self.progress(wd, current="interpret", waiting={"until": iso(until), "reason": "额度检查未完成，稍后重试"}))
                     self.sleep_until(until)
@@ -9200,7 +9442,7 @@ class Worker:
                         fatal = opencode_preflight_fatal(lines, category="env")
                         until = time.time() + RECHECK_SEC
                         reason = fatal or "所选执行器认证或环境检查未通过"
-                        self.state, self.message = "waiting", "讨论环境检查未通过（翻译解读）"
+                        self.set_state("waiting", "讨论环境检查未通过（翻译解读）")
                         self.report("wait", f"所选执行器认证或环境检查未通过：{reason}。修复后自动继续。", stage="interpret",
                                     progress=self.progress(wd, current="interpret", waiting={
                                         "until": iso(until), "reason": reason, "kind": "env"}))
@@ -9213,12 +9455,12 @@ class Worker:
                     until = min(resume, time.time() + RECHECK_SEC) if resume else time.time() + RECHECK_SEC
                     publish_snapshot()
                     if category == "transient":
-                        self.state, self.message = "waiting", "预检暂未通过（翻译解读）"
+                        self.set_state("waiting", "预检暂未通过（翻译解读）")
                         self.report("wait", "所选执行器额度检查暂未通过，稍后自动复查。", stage="interpret",
                                     progress=self.progress(wd, current="interpret", waiting={
                                         "until": iso(until), "reason": "所选执行器额度检查暂未通过", "kind": "transient"}))
                     else:
-                        self.state, self.message = "waiting", "等待额度（翻译解读）"
+                        self.set_state("waiting", "等待额度（翻译解读）")
                         self.report("wait", "所选执行器额度不足，额度恢复后自动继续。", stage="interpret",
                                     progress=self.progress(wd, current="interpret", waiting={"until": iso(until), "reason": "所选执行器额度不足"}))
                     self.sleep_until(until)
@@ -9385,6 +9627,7 @@ class Worker:
     def run_interpretation_topic(self, t):
         data = t.get("interpretation") or {}
         self.interpretation = data
+        self.reset_host_runtime()
         runner = self.interpretation_runner()
         try:
             if not isinstance(runner, dict):
@@ -9439,14 +9682,14 @@ class Worker:
                         until = time.time() + RECHECK_SEC
                         # 执行期额度等待没有模型子进程，心跳必须与暂停状态一致，后台才允许手工复核恢复。
                         saved_state, saved_message = self.state, self.message
-                        self.state, self.message = "waiting", "等待额度（翻译解读）"
+                        self.set_state("waiting", "等待额度（翻译解读）")
                         try:
                             self.report("wait", "执行器报告额度不足，稍后重新预检并继续。", stage="interpret",
                                         progress=self.progress(wd, current="interpret",
                                                                waiting={"until": iso(until), "reason": "执行期额度不足"}))
                             self.sleep_until(until)
                         finally:
-                            self.state, self.message = saved_state, saved_message
+                            self.set_state(saved_state, saved_message)
                         self.run_interpretation_preflight(wd, runner)
                         attempt -= 1
                         continue
@@ -9500,10 +9743,12 @@ class Worker:
                 self.proxy.revoke_tokens_for_topic(t.get("publicId", ""))
             except Exception:  # noqa: BLE001 — 清理失败不应掩盖任务结果
                 pass
-            self.interpretation = None
-            self.model_config, self.seats_file = None, None
-            self.topic = None
-            self.state, self.message = "idle", "空闲，等待议题"
+            with self._state_lock():
+                self.interpretation = None
+                self.model_config, self.seats_file = None, None
+                self.topic = None
+                self.state, self.message = "idle", "空闲，等待议题"
+                self._reset_host_runtime_locked()
 
     # ----- 额度检查：沿用讨论组的脚本与阈值，执行器只负责按结论等待并展示状态 -----
     # ----- 后台手工额度刷新：轻量领取、租约复核、隔离目录单次预检与结果提交 -----
@@ -9890,8 +10135,7 @@ class Worker:
                 pass
             if self._manual_cancelled(deadline):
                 raise Cancelled()
-            self.state = "checking"
-            self.message = "手工额度检查中"
+            self.set_state("checking", "手工额度检查中")
             # 手工任务以 callable 暴露动态截止：巡检收紧后，后续步骤读取的是最新值。
             manual = {"cancelled": lambda: self._manual_cancelled(state["deadline"]),
                       "deadline": lambda: state["deadline"],
@@ -9952,7 +10196,7 @@ class Worker:
         except IsolationBroken as exc:
             broken = True
             log(f"手工额度检查隔离未确认：{exc}")
-            self.state, self.message = "blocked", f"模型进程未回收，已暂停额度检查：{exc}"
+            self.set_state("blocked", f"模型进程未回收，已暂停额度检查：{exc}")
         except Cancelled:
             log("手工额度检查已取消，丢弃本轮结果")
         except Exception as exc:  # noqa: BLE001 — 固定安全错误类别，不回显上游响应正文
@@ -9977,10 +10221,10 @@ class Worker:
             try:
                 assert_contained()
             except IsolationBroken as exc:
-                self.state, self.message = "blocked", f"模型进程未回收，已暂停额度检查：{exc}"
+                self.set_state("blocked", f"模型进程未回收，已暂停额度检查：{exc}")
             else:
                 if not broken:
-                    self.state, self.message = saved_state, saved_message
+                    self.set_state(saved_state, saved_message)
             self._manual_restore_context(saved_topic_cancel, saved_topic_id)
 
     def get_opencode_seats_outside_route(self, stage=None):
@@ -10623,7 +10867,7 @@ class Worker:
                     # 预检超时或被中断，额度未判定；讨论组入口同样会拒绝启动，稍后重新检查
                     until = time.time() + RECHECK_SEC
                     why = (verdict or {}).get("reason") or failure or f"退出码 {code}"
-                    self.state, self.message = "waiting", f"额度检查未完成（{STAGE_NAME[stage]}）"
+                    self.set_state("waiting", f"额度检查未完成（{STAGE_NAME[stage]}）")
                     if why != env_reported:
                         env_reported = why
                         self.report("error", f"讨论组额度检查未完成：{why}"[:1500], stage=stage, internal=True)
@@ -10671,7 +10915,7 @@ class Worker:
                 log(f"{reason}，{datetime.fromtimestamp(until).strftime('%m-%d %H:%M')} 复查")
                 if category == "env":
                     # 环境问题与额度无关：明细（含服务器路径）只写入后台动态，前台只说明暂停
-                    self.state, self.message = "waiting", f"讨论环境检查未通过，暂停（{STAGE_NAME[stage]}）"
+                    self.set_state("waiting", f"讨论环境检查未通过，暂停（{STAGE_NAME[stage]}）")
                     waiting = {"until": iso(until), "reason": "讨论环境需要维护，暂停中", "kind": "env"}
                     if reason != env_reported:
                         env_reported = reason
@@ -10681,12 +10925,12 @@ class Worker:
                                 progress=self.progress(wd, current=stage, waiting=waiting))
                 elif category == "transient":
                     # 平台过载、探测超时或未匹配到明确业务错误的失败：不谎报额度耗尽，按暂态复查。
-                    self.state, self.message = "waiting", f"预检暂未通过，稍后复查（{STAGE_NAME[stage]}）"
+                    self.set_state("waiting", f"预检暂未通过，稍后复查（{STAGE_NAME[stage]}）")
                     waiting = {"until": iso(until), "reason": reason, "kind": "transient"}
                     self.report("wait", f"讨论组额度检查暂未通过：{reason}。稍后自动复查。"[:1500],
                                 stage=stage, progress=self.progress(wd, current=stage, waiting=waiting))
                 else:
-                    self.state, self.message = "waiting", f"等待额度（{STAGE_NAME[stage]}）"
+                    self.set_state("waiting", f"等待额度（{STAGE_NAME[stage]}）")
                     waiting = {"until": iso(resume or until), "reason": reason}
                     self.report("wait", f"讨论组额度检查不建议开始：{reason}。额度恢复后自动继续。"[:1500],
                                 stage=stage, progress=self.progress(wd, current=stage, waiting=waiting))
@@ -10746,114 +10990,135 @@ class Worker:
                     self.activity["_tools"].pop(block.get("tool_use_id"), None)
 
     def run_claude(self, wd, stage, attempt):
-        self.init_model = None
-        self.init_plugins = None
-        self.host_session = None
-        self.agent_pids = set()
-        host_model = CLAUDE_MODEL
-        host_effort = None
-        if self.model_config and self.model_config.get("protocol") == 2:
-            host_ref = (self.model_config.get("host") or {}).get("bindingRef")
-            if host_ref and host_ref in (self.model_config.get("bindings") or {}):
-                b = self.model_config["bindings"][host_ref]
-                if b.get("modelId"):
-                    host_model = b["modelId"]
-                if b.get("effort"):
-                    host_effort = b["effort"]
+        with self._state_lock():
+            self.init_model = None
+            self.init_plugins = None
+            self.host_session = None
+            self.agent_pids = set()
+            self.host_spec = None
+            self.launch_entered = False
+            self.attempt_result = {}
+            self.active_claude_attempt = None
+            self.actual_host_model = ""
+            self.actual_host_topic = ""
+            self.actual_host_stage = ""
         env = child_env(BASH_DEFAULT_TIMEOUT_MS=str(BASH_DEFAULT_TIMEOUT_MS), BASH_MAX_TIMEOUT_MS=str(BASH_MAX_TIMEOUT_MS), CLAUDE_CODE_DISABLE_BACKGROUND_TASKS="1")
         timeout = stage_timeout(stage)
         compat_seats = compatible_council_seats(self.model_config)
         if compat_seats and not seat_isolation_available():
             raise RuntimeError("兼容路由缺少独立可信席位派发，拒绝执行：" + "、".join(compat_seats))
-        strategy = resolve_report_type(self.topic) == "strategy"
-        control = CouncilDispatch(self, wd, stage, attempt) if (compat_seats or strategy) and stage in ("r1", "r2", "r3", "r4") else None
-        control_key = secrets.token_urlsafe(32) if control else None
-        extra_settings_env = {"SOTA_R4_WORKDIR": str(wd)} if stage == "r4" else {}
-        api_key_helper = None
+        host_spec = self.resolve_stage_host()
+        host_model = host_spec["requested_model"]
+        host_effort = host_spec["requested_effort"]
+        host_route = host_spec["host_route"]
+        cli_host_model = host_spec["cli_model"]
+        with self._state_lock():
+            self.host_spec = host_spec
+            self.launch_entered = True
+            self.host_scope = "topic"
+            self.host_model = host_model or ""
+            self.host_effort = host_effort or ""
+            self.host_model_source = host_spec["requested_model_source"]
+            topic_pid = (self.topic or {}).get("publicId") or ""
+            self.active_claude_attempt = {"topic": topic_pid, "stage": stage}
+            self.actual_host_model = ""
+            self.actual_host_topic = topic_pid
+            self.actual_host_stage = stage
+        control = None
+        control_key = None
         control_key_file = None
+        extra_settings_env = {}
+        api_key_helper = None
         research = None
-        research_key = research_key_file = None
-        exa_key = os.environ.get("EXA_API_KEY", "").strip()
-        if exa_key and (stage == "r1" or stage in REVISION_RESEARCH_STAGES):
-            if stage == "r1":
-                research = ResearchSession(wd, exa_key, timeout)
-            else:
-                if self.revision_research is None:
-                    self.revision_research = ResearchSession.budget(REVISION_EXA_LIMIT)
-                research = ResearchSession(wd, exa_key, timeout, shared=self.revision_research)
-            research_key = secrets.token_urlsafe(32)
-            research_key_file = (MODEL_CONFIG_DIR if AGENT_USER else STATE_DIR) / "host-keys" / (secrets.token_hex(16) + ".research")
-            extra_settings_env.update(SOTA_RESEARCH_URL=self.proxy.base_url, SOTA_RESEARCH_TOKEN_FILE=str(research_key_file))
-        if control:
-            control_key_file = (MODEL_CONFIG_DIR if AGENT_USER else STATE_DIR) / "host-keys" / (secrets.token_hex(16) + ".control")
-            extra_settings_env.update(COUNCIL_CONTROL_URL=self.proxy.base_url, COUNCIL_CONTROL_KEY_FILE=str(control_key_file))
-            if strategy:
-                extra_settings_env["COUNCIL_MANAGED_VOTING"] = "1"
-        ds_route = self.get_active_deepseek_route(stage=stage)
-        if ds_route and self.active_balance_file and Path(self.active_balance_file).exists():
-            extra_settings_env["DEEPSEEK_BALANCE_FILE"] = str(self.active_balance_file)
-        oc_route = self.get_active_opencode_route(stage=stage)
-        if oc_route and self.active_opencode_balance_file and Path(self.active_opencode_balance_file).exists():
-            extra_settings_env["OPENCODE_BALANCE_FILE"] = str(self.active_opencode_balance_file)
-        stage_claude = self.get_stage_claude_bindings(stage)
-        if stage_claude:
-            if all(self.is_compat_claude_binding(b) for b in stage_claude):
-                extra_settings_env["QUOTA_STAGE_ONLY_COMPAT_CLAUDE"] = "1"
-            elif all(not self.is_compat_claude_binding(b) for b in stage_claude):
-                extra_settings_env["QUOTA_STAGE_ONLY_NATIVE_CLAUDE"] = "1"
+        research_key = None
+        research_key_file = None
+        p, res, timed_out = None, {}, False
+        scope = None
+        logf = None
         host_token = None
         host_key_file = None
-        host_route = self.get_host_route()
-        cli_host_model, host_runtime_env = claude_route_runtime(host_route, host_model)
-        extra_settings_env.update(host_runtime_env)
-        if host_route:
-            topic = self.topic or {}
-            host_token = self.proxy.issue_token(
-                topic.get("publicId"), self.generation, self.lease_token, stage, attempt,
-                stage_to_round(stage), "host", host_model, host_route, ttl=timeout + 300,
-            )
-            host_dir = (MODEL_CONFIG_DIR if AGENT_USER else STATE_DIR) / "host-keys"
-            try:
-                host_dir.mkdir(parents=True, exist_ok=True, mode=0o750)
-                host_key_file = host_dir / (secrets.token_hex(16) + ".key")
-                host_key_file.write_text(host_token + "\n", encoding="utf-8")
-                host_key_file.chmod(0o640)
-            except OSError:
-                self.proxy.revoke_token(host_token)
-                if host_key_file:
-                    host_key_file.unlink(missing_ok=True)
-                raise
-            env.update(ANTHROPIC_BASE_URL=self.proxy.base_url, ANTHROPIC_API_KEY=host_token)
-            extra_settings_env["ANTHROPIC_BASE_URL"] = self.proxy.base_url
-            api_key_helper = shlex.join(["/bin/cat", str(host_key_file)])
-        feedback = self.final_feedback if stage == "final" else None
-        prompt = build_prompt(wd, stage, self.topic, feedback, exa_research=True) if research else build_prompt(wd, stage, self.topic, feedback)
-        record = getattr(self, "locked_clauses", None)
-        if record:
-            prompt += "\n" + locked_clause_guidance(record, stage)
-        cmd = [CLAUDE_BIN, "-p", prompt, "--output-format", "stream-json", "--verbose",
-               "--include-partial-messages", "--settings", stage_settings(self.seats_file, extra_settings_env, api_key_helper=api_key_helper), "--permission-mode", "bypassPermissions"]
-        if cli_host_model:
-            cmd += ["--model", cli_host_model]
-        if host_effort:
-            cmd += ["--effort", host_effort]
-        # 日志由调度器写在私有状态目录：模型输出经管道交给调度器限量写入，模型无法把日志换成符号链接
-        log_dir = STATE_DIR / "logs" / wd.name
-        log_dir.mkdir(parents=True, exist_ok=True)
-        prune_logs(STATE_DIR / "logs", reserve=2 * LOG_FILE_BYTES)
-        logf = log_dir / f"{stage}-{datetime.now().strftime('%Y%m%d-%H%M%S')}-a{attempt}.log"
-        log(f"开始阶段 {stage}（第 {attempt} 次），日志 {logf}")
-        scope = AgentScope.create()
-        p, res, timed_out = None, {}, False
-        with self.lock:
-            started = time.time()
-            self.activity = {"topic": (self.topic or {}).get("publicId"), "stage": stage,
-                             "started_at": iso(started), "last_activity_at": None, "_started": started, "_tools": {}}
-        if control:
-            with self.proxy.lock:
-                self.proxy.controls[control_key] = control.request
-        self.council_dispatch = control
         try:
+            strategy = resolve_report_type(self.topic) == "strategy"
+            control = CouncilDispatch(self, wd, stage, attempt) if (compat_seats or strategy) and stage in ("r1", "r2", "r3", "r4") else None
+            control_key = secrets.token_urlsafe(32) if control else None
+            extra_settings_env = {"SOTA_R4_WORKDIR": str(wd)} if stage == "r4" else {}
+            extra_settings_env.update(host_spec.get("runtime_env") or {})
+            exa_key = os.environ.get("EXA_API_KEY", "").strip()
+            if exa_key and (stage == "r1" or stage in REVISION_RESEARCH_STAGES):
+                if stage == "r1":
+                    research = ResearchSession(wd, exa_key, timeout)
+                else:
+                    if self.revision_research is None:
+                        self.revision_research = ResearchSession.budget(REVISION_EXA_LIMIT)
+                    research = ResearchSession(wd, exa_key, timeout, shared=self.revision_research)
+                research_key = secrets.token_urlsafe(32)
+                research_key_file = (MODEL_CONFIG_DIR if AGENT_USER else STATE_DIR) / "host-keys" / (secrets.token_hex(16) + ".research")
+                extra_settings_env.update(SOTA_RESEARCH_URL=self.proxy.base_url, SOTA_RESEARCH_TOKEN_FILE=str(research_key_file))
+            if control:
+                control_key_file = (MODEL_CONFIG_DIR if AGENT_USER else STATE_DIR) / "host-keys" / (secrets.token_hex(16) + ".control")
+                extra_settings_env.update(COUNCIL_CONTROL_URL=self.proxy.base_url, COUNCIL_CONTROL_KEY_FILE=str(control_key_file))
+                if strategy:
+                    extra_settings_env["COUNCIL_MANAGED_VOTING"] = "1"
+            ds_route = self.get_active_deepseek_route(stage=stage)
+            if ds_route and self.active_balance_file and Path(self.active_balance_file).exists():
+                extra_settings_env["DEEPSEEK_BALANCE_FILE"] = str(self.active_balance_file)
+            oc_route = self.get_active_opencode_route(stage=stage)
+            if oc_route and self.active_opencode_balance_file and Path(self.active_opencode_balance_file).exists():
+                extra_settings_env["OPENCODE_BALANCE_FILE"] = str(self.active_opencode_balance_file)
+            stage_claude = self.get_stage_claude_bindings(stage)
+            if stage_claude:
+                if all(self.is_compat_claude_binding(b) for b in stage_claude):
+                    extra_settings_env["QUOTA_STAGE_ONLY_COMPAT_CLAUDE"] = "1"
+                elif all(not self.is_compat_claude_binding(b) for b in stage_claude):
+                    extra_settings_env["QUOTA_STAGE_ONLY_NATIVE_CLAUDE"] = "1"
+            self.council_dispatch = control
+            if host_route:
+                topic = self.topic or {}
+                host_token = self.proxy.issue_token(
+                    topic.get("publicId"), self.generation, self.lease_token, stage, attempt,
+                    stage_to_round(stage), "host", host_model, host_route, ttl=timeout + 300,
+                )
+                host_dir = (MODEL_CONFIG_DIR if AGENT_USER else STATE_DIR) / "host-keys"
+                try:
+                    host_dir.mkdir(parents=True, exist_ok=True, mode=0o750)
+                    host_key_file = host_dir / (secrets.token_hex(16) + ".key")
+                    host_key_file.write_text(host_token + "\n", encoding="utf-8")
+                    host_key_file.chmod(0o640)
+                except OSError:
+                    self.proxy.revoke_token(host_token)
+                    host_token = None
+                    if host_key_file:
+                        host_key_file.unlink(missing_ok=True)
+                        host_key_file = None
+                    raise
+                env.update(ANTHROPIC_BASE_URL=self.proxy.base_url, ANTHROPIC_API_KEY=host_token)
+                extra_settings_env["ANTHROPIC_BASE_URL"] = self.proxy.base_url
+                api_key_helper = shlex.join(["/bin/cat", str(host_key_file)])
+            feedback = self.final_feedback if stage == "final" else None
+            prompt = build_prompt(wd, stage, self.topic, feedback, exa_research=True) if research else build_prompt(wd, stage, self.topic, feedback)
+            record = getattr(self, "locked_clauses", None)
+            if record:
+                prompt += "\n" + locked_clause_guidance(record, stage)
+            cmd = [CLAUDE_BIN, "-p", prompt, "--output-format", "stream-json", "--verbose",
+                   "--include-partial-messages", "--settings", stage_settings(self.seats_file, extra_settings_env, api_key_helper=api_key_helper), "--permission-mode", "bypassPermissions"]
+            if cli_host_model:
+                cmd += ["--model", cli_host_model]
+            if host_effort:
+                cmd += ["--effort", host_effort]
+            # 日志由调度器写在私有状态目录：模型输出经管道交给调度器限量写入，模型无法把日志换成符号链接
+            log_dir = STATE_DIR / "logs" / wd.name
+            log_dir.mkdir(parents=True, exist_ok=True)
+            prune_logs(STATE_DIR / "logs", reserve=2 * LOG_FILE_BYTES)
+            logf = log_dir / f"{stage}-{datetime.now().strftime('%Y%m%d-%H%M%S')}-a{attempt}.log"
+            log(f"开始阶段 {stage}（第 {attempt} 次），日志 {logf}")
+            scope = AgentScope.create()
+            with self._state_lock():
+                started = time.time()
+                self.activity = {"topic": (self.topic or {}).get("publicId"), "stage": stage,
+                                 "started_at": iso(started), "last_activity_at": None, "_started": started, "_tools": {}}
+            if control:
+                with self.proxy.lock:
+                    self.proxy.controls[control_key] = control.request
             # 流式原始记录独立保存；错误摘要仍只取 stderr，避免把工具参数/正文当成报错送到站点。
             with open(logf, "wb") as stderr_file, open(logf.with_suffix(".stream.jsonl"), "wb") as stream_file:
                 out, stream = BoundedLog(stderr_file), BoundedLog(stream_file)
@@ -10888,15 +11153,27 @@ class Worker:
                         return
                     self.record_activity(event)
                     if event.get("type") == "system" and event.get("subtype") == "init":
-                        if isinstance(event.get("model"), str):
-                            self.init_model = event["model"][:100]
-                        if isinstance(event.get("session_id"), str):
-                            self.host_session = event["session_id"][:80]
-                        self.init_plugins = init_plugin_sources(event)
-                    if event.get("type") != "stream_event":
-                        stream.write(line.rstrip(b"\n") + b"\n")
+                        raw_model = event["model"][:100] if isinstance(event.get("model"), str) else None
+                        plugins = init_plugin_sources(event)
+                        reported = normalize_init_model(raw_model)
+                        current_topic = (self.topic or {}).get("publicId") or ""
+                        with self._state_lock():
+                            if isinstance(event.get("model"), str):
+                                self.init_model = raw_model
+                            if isinstance(event.get("session_id"), str):
+                                self.host_session = event["session_id"][:80]
+                            self.init_plugins = plugins
+                            attempt_state = self.active_claude_attempt
+                            if (reported and attempt_state
+                                    and attempt_state.get("topic") == current_topic
+                                    and attempt_state.get("stage") == stage):
+                                self.actual_host_model = reported
                     if event.get("type") == "result" or "type" not in event:
                         res = event
+                        with self._state_lock():
+                            self.attempt_result = dict(event)
+                    if event.get("type") != "stream_event":
+                        stream.write(line.rstrip(b"\n") + b"\n")
 
                 try:
                     with selectors.DefaultSelector() as selector:
@@ -10939,7 +11216,8 @@ class Worker:
                                 raise Cancelled()
                             if scope and time.monotonic() >= next_sample:
                                 # 席位用量归属：记录本次尝试 cgroup 中出现过的进程（插件派发席位的 shell 在调用期间一直存在）
-                                self.agent_pids.update(scope.pids())
+                                with self._state_lock():
+                                    self.agent_pids.update(scope.pids())
                                 next_sample = time.monotonic() + 1
                             if time.monotonic() >= next_report:
                                 self.report("info", stage=stage, progress=self.progress(wd, current=stage))
@@ -10956,56 +11234,94 @@ class Worker:
                     terminate_process(p, TERMINATE_GRACE_SEC)
                     out.write("[worker] 已终止\n".encode())
         finally:
+            primary_error = sys.exc_info()[1]
+            cleanup_error = None
+
+            def cleanup_step(step):
+                nonlocal cleanup_error
+                try:
+                    step()
+                except BaseException as exc:  # noqa: BLE001 — 清理异常不得阻断运行状态解除
+                    if (cleanup_error is None
+                            or (isinstance(exc, IsolationBroken) and not _is_process_control_exception(cleanup_error))
+                            or (_is_process_control_exception(exc) and not _is_process_control_exception(cleanup_error))):
+                        cleanup_error = exc
+
             try:
                 # 包括进度上报发现取消、解析异常与服务退出，均不得把运行中的会话留在身后。
-                try:
-                    if p and p.returncode is None:
-                        terminate_process(p, TERMINATE_GRACE_SEC)
-                finally:
-                    if scope:
-                        scope.close()
-            finally:
+                cleanup_step(lambda: terminate_process(p, TERMINATE_GRACE_SEC)
+                             if p and p.returncode is None else None)
+                if scope:
+                    cleanup_step(lambda: close_agent_scope(scope))
                 if research:
-                    research.closed.set()
-                    with self.proxy.lock:
-                        self.proxy.research_sessions.pop(research_key, None)
-                    with research.lock:
-                        pass  # 等待已受理的抓取结束，避免本会话退出后才写入快照
-                    try:
-                        research_key_file.unlink(missing_ok=True)
-                    except OSError:
-                        log("资料核验凭据文件清理失败，访问已撤销")
+                    def cleanup_research():
+                        research.closed.set()
+                        with self.proxy.lock:
+                            self.proxy.research_sessions.pop(research_key, None)
+                        with research.lock:
+                            pass  # 等待已受理的抓取结束，避免本会话退出后才写入快照
+                        if research_key_file:
+                            try:
+                                research_key_file.unlink(missing_ok=True)
+                            except OSError:
+                                log("资料核验凭据文件清理失败，访问已撤销")
+                    cleanup_step(cleanup_research)
                 if control:
-                    control.closed = True
-                    with self.proxy.lock:
-                        self.proxy.controls.pop(control_key, None)
-                    # 等待正在取消的席位 cgroup 完成回收，再允许领取下一阶段。
-                    with control.lock:
-                        pass
+                    def cleanup_control():
+                        control.closed = True
+                        with self.proxy.lock:
+                            self.proxy.controls.pop(control_key, None)
+                        # 等待正在取消的席位 cgroup 完成回收，再允许领取下一阶段。
+                        with control.lock:
+                            pass
+                    cleanup_step(cleanup_control)
                 if host_token:
-                    self.proxy.revoke_token(host_token)
+                    cleanup_step(lambda: self.proxy.revoke_token(host_token))
                 if host_key_file:
-                    host_key_file.unlink(missing_ok=True)
+                    cleanup_step(lambda: host_key_file.unlink(missing_ok=True))
                 if control_key_file:
-                    control_key_file.unlink(missing_ok=True)
+                    cleanup_step(lambda: control_key_file.unlink(missing_ok=True))
                 if self.active_balance_file:
-                    try:
-                        Path(self.active_balance_file).unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                    self.active_balance_file = None
+                    def cleanup_balance():
+                        try:
+                            Path(self.active_balance_file).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        self.active_balance_file = None
+                    cleanup_step(cleanup_balance)
                 if self.active_opencode_balance_file:
-                    try:
-                        Path(self.active_opencode_balance_file).unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                    self.active_opencode_balance_file = None
+                    def cleanup_opencode_balance():
+                        try:
+                            Path(self.active_opencode_balance_file).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        self.active_opencode_balance_file = None
+                    cleanup_step(cleanup_opencode_balance)
                 if p:
                     for pipe in (p.stdout, p.stderr):
                         if pipe:
-                            pipe.close()
-                with self.lock:
+                            cleanup_step(pipe.close)
+            finally:
+                # 会话状态解除必须无条件执行：凭据删除或管道关闭失败也不得让心跳继续展示已结束会话。
+                with self._state_lock():
                     self.proc, self.activity = None, None
+                    self.active_claude_attempt = None
+                    self.actual_host_model = ""
+                    self.actual_host_topic = ""
+                    self.actual_host_stage = ""
+            if _is_process_control_exception(cleanup_error):
+                raise cleanup_error
+            if _is_process_control_exception(primary_error):
+                raise primary_error
+            if cleanup_error is not None:
+                if isinstance(cleanup_error, IsolationBroken):
+                    raise cleanup_error
+                if isinstance(primary_error, IsolationBroken):
+                    pass  # 原隔离异常优先原样传播
+                elif isinstance(cleanup_error, Cancelled) or primary_error is None:
+                    raise cleanup_error
+                else:
+                    log(f"阶段清理失败：{cleanup_error}")
         if self.cancel.is_set():
             raise Cancelled()
         if timed_out:
@@ -11141,7 +11457,7 @@ class Worker:
         record["account"] = account_change(pre, post, concurrent, is_compat=self.is_compatible_route())
         return record
 
-    def record_stage_usage(self, wd, stage, tag, started, pre, post, res, code, archives=()):
+    def record_stage_usage(self, wd, stage, tag, started, pre, post, res, code, archives=(), *, host_spec=None):
         """把本次尝试的额度快照、宿主会话用量与席位用量写入 sota/usage/<tag>/，并在后台动态记一行摘要。
         额度为账号级数据，同一账号的其他会话也会计入两次快照的差值。记录失败不影响讨论。"""
         ended = now_iso()
@@ -11195,8 +11511,10 @@ class Worker:
             claude_usage = {"status": "unknown", "reason": "兼容路由额度未知", "pre": None, "post": None}
         else:
             claude_usage = {"pre": parse_claude_usage(pre) if pre else None, "post": parse_claude_usage(post) if post else None}
+        effective_host_spec = host_spec if host_spec is not None else getattr(self, "host_spec", None)
         host = {"stage": stage, "started_at": started, "ended_at": ended, "exit_code": code,
-                **host_usage_record(res or {}, self.init_model, self.init_plugins),
+                **host_usage_record(res or {}, getattr(self, "init_model", None), getattr(self, "init_plugins", None),
+                                    host_spec=effective_host_spec),
                 "claude_usage": claude_usage}
         seats = None
         if USAGE_SNAPSHOTS:
@@ -11204,6 +11522,8 @@ class Worker:
                 seats = self.seat_usage_record(wd, stage, tag, started, ended, pre, post, res, code, archives)
             except (OSError, ValueError, KeyError, TypeError) as e:  # 采集失败不影响讨论
                 log(f"席位用量归属失败：{e}")
+        if self.cancel.is_set():
+            raise Cancelled()  # 取消路径不归档：席位采集若等到取消信号，首次写盘前即终止
         try:
             for name, data in (("preflight.txt", self.preflight_out), ("claude-usage-pre.json", pre),
                                ("claude-usage-post.json", post), ("host.json", json.dumps(host, ensure_ascii=False, indent=1)),
@@ -11212,11 +11532,27 @@ class Worker:
                     safe_write(wd, "sota", "usage", tag, name, data=data)
         except OSError as e:
             log(f"写入额度记录失败：{e}")
-        models = "、".join(host["model_usage"]) or host["init_model"] or "未知"
-        pinned = f"固定为 {CLAUDE_MODEL}" if CLAUDE_MODEL else "未固定，沿用 CLI 默认"
-        parts = [f"宿主会话模型 {models}（{pinned}）"]
-        if CLAUDE_MODEL and host["init_model"] and host["init_model"] != CLAUDE_MODEL:
-            parts.append(f"注意：会话报告的模型 {host['init_model']} 与固定值不一致")
+        reported = normalize_init_model(host["init_model"])
+        source = host.get("requested_model_source")
+        source_label = {"topic_frozen": "议题冻结", "deployment_default": "部署默认",
+                        "cli_default": "未固定"}.get(source, source or "")
+        if host.get("requested_model"):
+            head = f"宿主预期模型 {host['requested_model']}（{source_label}）"
+            default = host.get("deployment_default_model")
+            if source == "topic_frozen" and default and default != host["requested_model"]:
+                head += f"，部署默认 {default}"
+        else:
+            head = "宿主模型未固定，沿用 CLI 默认"
+        head += f"，会话报告 {reported or '未报告'}"
+        usage_detail = "、".join(host["model_usage"])
+        if usage_detail:
+            head += f"，用量明细 {usage_detail}"
+        parts = [head]
+        expected_text = "、".join(host.get("expected_models") or []) or "未指定"
+        if host.get("model_verification") == "mismatch":
+            parts.append(f"注意：会话报告的模型 {reported} 与固定值不一致（预期 {expected_text}，报告 {reported}）")
+        elif host.get("model_verification") == "unverified":
+            parts.append(f"注意：会话未报告 init 模型，无法核实是否与预期一致（预期 {expected_text}）")
         if isinstance(host["duration_ms"], (int, float)):
             parts.append(f"用时 {host['duration_ms'] / 60000:.1f} 分钟")
         if isinstance(host["total_cost_usd"], (int, float)):
@@ -11453,7 +11789,7 @@ class Worker:
     def wait_review_env(self, wd, reason, reported):
         """终审入口缺失或拒绝启动：环境问题，暂停并定时复查（与额度检查的环境暂停一致）；返回本次已上报的原因"""
         until = time.time() + RECHECK_SEC
-        self.state, self.message = "waiting", f"讨论环境检查未通过，暂停（{STAGE_NAME['final']}）"
+        self.set_state("waiting", f"讨论环境检查未通过，暂停（{STAGE_NAME['final']}）")
         if reason != reported:
             self.report("error", f"{reason}。请修复后等待复查（每 {RECHECK_SEC // 60} 分钟一次），通过后自动继续。"[:1500],
                         stage="final", internal=True)
@@ -11472,7 +11808,7 @@ class Worker:
                                                     "升级锁定版本后重新部署", reported)
                 continue
             attempt += 1
-            self.state, self.message = "running", f"讨论中：{STAGE_NAME['final']}（Codex 终审）"
+            self.set_state("running", f"讨论中：{STAGE_NAME['final']}（Codex 终审）")
             # busy 标记覆盖终审：部署在标记存在时不立即重启执行器，避免中途打断后整个定稿阶段重做
             self.set_busy("final")
             try:
@@ -11490,7 +11826,7 @@ class Worker:
                 attempt -= 1
                 until = time.time() + RECHECK_SEC
                 reason = "Codex 额度耗尽，终审中断"
-                self.state, self.message = "waiting", "等待额度（Codex 终审）"
+                self.set_state("waiting", "等待额度（Codex 终审）")
                 self.report("wait", f"{reason}，稍后重新检查额度，恢复后重新发起终审。", stage="final",
                             progress=self.progress(wd, current="final", waiting={"until": iso(until), "reason": reason}))
                 self.report("error", f"终审中断：{'；'.join(review['errors'])[:800] or '额度耗尽'}", stage="final", internal=True)
@@ -11710,10 +12046,14 @@ class Worker:
         """以模型用户在独立 cgroup 中运行终审入口；执行器持有标准输出，原样写入私有文件。返回 (退出码, 是否超时, 事件流是否超限)"""
         scope = AgentScope.create()
         p, timed_out, overflow, written = None, False, False, 0
-        with self.lock:
+        with self._state_lock():
             started = time.time()
             self.activity = {"topic": (self.topic or {}).get("publicId"), "stage": "final",
                              "started_at": iso(started), "last_activity_at": None, "_started": started, "_tools": {}}
+            self.active_claude_attempt = None
+            self.actual_host_model = ""
+            self.actual_host_topic = ""
+            self.actual_host_stage = ""
         try:
             with open(events_path, "wb") as ev, open(err_path, "wb") as er:
                 errlog = BoundedLog(er)
@@ -11765,20 +12105,48 @@ class Worker:
                     terminate_process(p, TERMINATE_GRACE_SEC)
                 ev.flush()
         finally:
-            try:
+            primary_error = sys.exc_info()[1]
+            cleanup_error = None
+
+            def cleanup_step(step):
+                nonlocal cleanup_error
                 try:
-                    if p and p.returncode is None:
-                        terminate_process(p, TERMINATE_GRACE_SEC)
-                finally:
-                    if scope:
-                        scope.close()
-            finally:
+                    step()
+                except BaseException as exc:  # noqa: BLE001 — 清理异常不得阻断运行状态解除
+                    if (cleanup_error is None
+                            or (isinstance(exc, IsolationBroken) and not _is_process_control_exception(cleanup_error))
+                            or (_is_process_control_exception(exc) and not _is_process_control_exception(cleanup_error))):
+                        cleanup_error = exc
+
+            try:
+                cleanup_step(lambda: terminate_process(p, TERMINATE_GRACE_SEC)
+                             if p and p.returncode is None else None)
+                if scope:
+                    cleanup_step(lambda: close_agent_scope(scope))
                 if p:
                     for pipe in (p.stdout, p.stderr):
                         if pipe:
-                            pipe.close()
-                with self.lock:
+                            cleanup_step(pipe.close)
+            finally:
+                with self._state_lock():
                     self.proc, self.activity = None, None
+                    self.active_claude_attempt = None
+                    self.actual_host_model = ""
+                    self.actual_host_topic = ""
+                    self.actual_host_stage = ""
+            if _is_process_control_exception(cleanup_error):
+                raise cleanup_error
+            if _is_process_control_exception(primary_error):
+                raise primary_error
+            if cleanup_error is not None:
+                if isinstance(cleanup_error, IsolationBroken):
+                    raise cleanup_error
+                if isinstance(primary_error, IsolationBroken):
+                    pass
+                elif isinstance(cleanup_error, Cancelled) or primary_error is None:
+                    raise cleanup_error
+                else:
+                    log(f"终审清理失败：{cleanup_error}")
         if self.cancel.is_set():
             raise Cancelled()
         code = p.returncode if p.returncode is not None else -1
@@ -11919,13 +12287,20 @@ class Worker:
             attempt += 1
             self.preflight_out = None
             self.run_preflight(wd, stage)
-            self.state, self.message = "running", f"讨论中：{STAGE_NAME[stage]}"
+            self.set_state("running", f"讨论中：{STAGE_NAME[stage]}")
             self.report("stage", f"开始：{STAGE_NAME[stage]}", stage=stage, progress=self.progress(wd, current=stage))
             # busy 标记覆盖会话、后置额度快照与结果采用（直到失效标记清除）：部署只在标记不存在时立即重启执行器，
             # 若在阶段结果已写出、失效标记尚未清除时重启，会重做已经完成的阶段
             self.set_busy(stage)
             started = now_iso()
             tag = f"{stage}-{datetime.now().strftime('%Y%m%d-%H%M%S')}-a{attempt}"
+            usage_recorded = False
+            def archive_usage(attempt_res, exit_code, post=None, archives=()):
+                nonlocal usage_recorded
+                if usage_recorded:
+                    return
+                usage_recorded = True
+                self.record_stage_usage(wd, stage, tag, started, usage_pre, post, attempt_res, exit_code, archives)
             try:
                 # 仅清除上次尝试的完成标记，保留报告等产物；超时尝试写下的 done 不得成为下次尝试的结果。
                 safe_unlink(wd, "sota", "stages", f"{stage}.json")
@@ -11935,10 +12310,29 @@ class Worker:
                         safe_unlink(wd, "sota", EDITORIAL_BASE)
                 runs_before = set(safe_subdirs(wd, "runs"))
                 usage_pre = self.claude_usage()
-                code, res, err_text = self.run_claude(wd, stage, attempt)
+                try:
+                    code, res, err_text = self.run_claude(wd, stage, attempt)
+                except (Cancelled, IsolationBroken):
+                    raise
+                except Exception:
+                    if self.cancel.is_set():
+                        raise Cancelled()
+                    if not getattr(self, "launch_entered", False):
+                        raise
+                    assert_contained()
+                    attempt_res = {**(getattr(self, "attempt_result", None) or {}), "is_error": True}
+                    try:
+                        archive_usage(attempt_res, None)
+                    except (IsolationBroken, Cancelled):
+                        raise
+                    except Exception as archive_exc:  # noqa: BLE001 — 归档失败不得掩盖原始异常
+                        log(f"记录阶段异常用量失败：{archive_exc}")
+                    if self.cancel.is_set():
+                        raise Cancelled()
+                    raise
                 assert_contained()
                 archives = sorted(n for n in set(safe_subdirs(wd, "runs")) - runs_before if re.fullmatch(rf"{stage}-\d+", n))
-                self.record_stage_usage(wd, stage, tag, started, usage_pre, self.claude_usage(), res, code, archives)
+                archive_usage(res, code, self.claude_usage(), archives)
                 result = load_result(wd, stage)
                 if stage == RESUME_REVISION and result and result.get("status") == "done" and not res.get("timed_out"):
                     try:
@@ -11989,7 +12383,7 @@ class Worker:
                 attempt -= 1
                 until = time.time() + RECHECK_SEC
                 reason = "模型额度或余额不足，等待恢复"
-                self.state, self.message = "waiting", f"等待额度（{STAGE_NAME[stage]}）"
+                self.set_state("waiting", f"等待额度（{STAGE_NAME[stage]}）")
                 self.report("wait", f"{reason}，稍后重新检查额度，恢复后从本阶段已有产物继续。", stage=stage,
                             progress=self.progress(wd, current=stage, waiting={"until": iso(until), "reason": reason}))
                 self.report("error", f"阶段 {stage} 中断：{str(quota_text)[:800]}", stage=stage, internal=True)
@@ -12132,6 +12526,7 @@ class Worker:
         self.lease_token = lease_token if lease_token is not None else (t.get("leaseToken") if isinstance(t, dict) else None)
         self.stage, self.invalid, self.quorum = None, set(), {}
         self.final_feedback, self.final_review_ok, self.final_council = None, None, None
+        self.reset_host_runtime()
         if t.get("kind") == "interpretation":
             self.interpretation = t.get("interpretation") or {}
             self.run_interpretation_topic(t)
@@ -12143,6 +12538,7 @@ class Worker:
             # 讨论目录被替换为符号链接等异常同样按讨论中断上报，不中止执行器
             wd = ensure_workdir(t)
             self.bind_model_config(t, wd)
+            self.update_topic_host_scope(t)
             self.locked_clauses = freeze_locked_clauses(t)
             strategy = resolve_report_type(t) == "strategy"
             guidance = t.get("resumeGuidance")
@@ -12290,15 +12686,19 @@ class Worker:
         finally:
             if t and "publicId" in t:
                 self.proxy.revoke_tokens_for_topic(t["publicId"])
-            self.topic = None
-            self.model_config, self.seats_file = None, None
-            self.council_dispatch, self.trusted_verdicts = None, None
-            self.state, self.message = "idle", "空闲，等待议题"
+            with self._state_lock():
+                self.topic = None
+                self.model_config, self.seats_file = None, None
+                self.council_dispatch, self.trusted_verdicts = None, None
+                self.state, self.message = "idle", "空闲，等待议题"
+                self._reset_host_runtime_locked()
 
     def main(self):
         threading.Thread(target=self.heartbeat_loop, daemon=True).start()
         log(f"讨论执行器 {VERSION} 启动，项目目录 {HOME}，站点 {API}")
-        log(f"宿主会话模型：{CLAUDE_MODEL}" if CLAUDE_MODEL else "宿主会话模型未固定（CLAUDE_HOST_MODEL 为空），沿用 Claude Code 默认模型")
+        log(f"部署默认宿主模型：{CLAUDE_MODEL}（v2 议题以冻结快照为准，仅 v1 或未指定宿主模型时回退）"
+            if CLAUDE_MODEL else
+            "未设置部署默认宿主模型（CLAUDE_HOST_MODEL 为空），v1 或未指定宿主模型时沿用 Claude Code 默认模型")
         self._manual_skip_once_next = False
         while True:
             reason = self.restart_reason()
@@ -12310,7 +12710,7 @@ class Worker:
             if blocked:
                 if self.message != blocked:
                     log(blocked)
-                self.state, self.message = "blocked", blocked
+                self.set_state("blocked", blocked)
                 time.sleep(60)
                 continue
             # 候选校验先于就绪检查：冷启动时即使没有官方 Claude 登录，也应允许兼容路由候选
@@ -12323,7 +12723,7 @@ class Worker:
             if shared:
                 if self.message != shared:
                     log(shared)
-                self.state, self.message = "blocked", shared
+                self.set_state("blocked", shared)
                 time.sleep(60)
                 continue
             try:
@@ -12332,7 +12732,7 @@ class Worker:
                 log(f"探测执行器就绪状态失败：{exc}")
                 readiness = None
             if self.state in ("starting", "blocked"):
-                self.state, self.message = "idle", "空闲，等待议题"
+                self.set_state("idle", "空闲，等待议题")
             # 手工领取默认让站点检查普通队列；只有收到 queuedTopicHint 并完成一次明确空领取后才置为 True。
             try:
                 r = api("POST", "/internal/worker/claim", {"modelConfigProtocol": 2, "interpretationProtocol": 1, "readiness": readiness})

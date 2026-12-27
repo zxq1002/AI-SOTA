@@ -2,7 +2,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, chmodSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, chmodSync, readFileSync, existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { join, dirname } from 'node:path';
@@ -117,6 +117,11 @@ if prompt == "/usage":
     print(json.dumps({"type": "result", "num_turns": 0, "result": "Current session: 12% used · resets 1pm\\nCurrent week (all models): 3% used · resets Oct 14"})); sys.exit(0)
 m = re.search(r"(debates/[^/\\s]+)/sota/stages/([\\w-]+)\\.json", prompt)
 d, stage = m.group(1), m.group(2)
+init_model = os.environ.get("FAKE_INIT_MODEL")
+if init_model is None and "--model" in args:
+    init_model = args[args.index("--model") + 1]
+if init_model:
+    print(json.dumps({"type": "system", "subtype": "init", "model": init_model}), flush=True)
 if os.environ.get("FAKE_REVIEW_CONTENT"):
     assert "在原报告版本号上只升一位" in prompt
     assert open(os.path.join(d, "input", "report.md")).read() == os.environ["FAKE_REVIEW_CONTENT"]
@@ -464,23 +469,52 @@ test('端到端：阶段结束前刷新活动与工具耗时，活动不包含�
   }), '完成后清除活动快照');
 });
 
-test('端到端：阶段连续失败后议题标记为讨论中断，重新排队后从中断阶段续做', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async () => {
+test('端到端：阶段连续失败后重排续做沿用冻结宿主且告警与归档口径一致', { skip: !hasPython && '未安装 python3', timeout: 45000 }, async () => {
   const s = await setup('fail');
-  let w = startWorker(s, { FAKE_FAIL_STAGE: 'r2' });
+  activateV2(s, { hostModel: 'claude-sonnet-5-5', hostEffort: 'high' });
+  let w = startWorker(s, { FAKE_FAIL_STAGE: 'r2', CLAUDE_HOST_MODEL: 'claude-opus-5-5' });
   const failed = await waitFor(() => s.db.get("SELECT * FROM topics WHERE id = :id AND status = 'failed'", { id: s.topicId }));
   assert.ok(failed, `未标记中断：\n${w.output()}`);
   assert.deepEqual(readFileSync(s.log, 'utf8').trim().split('\n'), ['r1', 'draft', 'r2', 'r2'], '失败阶段重试 1 次');
   const err = s.db.get("SELECT message FROM topic_events WHERE topic_id = :id AND kind = 'error' AND message LIKE '%连续 2 次%'", { id: s.topicId });
   assert.ok(err);
+  const frozen = JSON.parse(s.db.get('SELECT snapshot FROM topic_model_configs WHERE topic_id = :id', { id: s.topicId }).snapshot);
+  assert.equal(frozen.bindings[frozen.host.bindingRef].modelId, 'claude-sonnet-5-5');
   w.proc.kill('SIGTERM');
   await new Promise((ok) => w.proc.once('exit', ok));
+  // 重排前激活一套宿主模型不同的新配置；续做必须继续使用原议题冻结宿主。
+  activateV2(s, { hostModel: 'claude-opus-5-5', hostEffort: 'low' });
   writeFileSync(s.log, '');
   s.app.topics.requeue(s.topicId, 'test');
-  w = startWorker(s);
-  const done = await waitFor(() => s.db.get("SELECT * FROM topics WHERE id = :id AND status = 'completed'", { id: s.topicId }));
+  w = startWorker(s, { CLAUDE_HOST_MODEL: 'claude-opus-5-5' });
+  const done = await waitFor(() => s.db.get("SELECT * FROM topics WHERE id = :id AND status = 'completed'", { id: s.topicId }), 45000);
   assert.ok(done, w.output());
   assert.deepEqual(readFileSync(s.log, 'utf8').trim().split('\n'), ['r2', 'rev2', 'r3', 'rev3', 'final'], '已完成的阶段不重做');
   assert.ok(existsSync(join(s.discussHome, done.workdir, 'final', '测试报告-v1.0.md')));
+  const restored = JSON.parse(s.db.get('SELECT snapshot FROM topic_model_configs WHERE topic_id = :id', { id: s.topicId }).snapshot);
+  assert.deepEqual(restored, frozen, '重排不得改写议题冻结快照');
+  const allEvents = s.db.all("SELECT message FROM topic_events WHERE topic_id = :id AND internal = 1", { id: s.topicId })
+    .map((e) => e.message || '');
+  const usageEvents = allEvents.filter((m) => m.includes('用量：') && !m.startsWith('终审用量：'));
+  assert.ok(usageEvents.length >= 8);
+  for (const msg of usageEvents) {
+    assert.match(msg, /议题冻结/);
+    assert.match(msg, /会话报告 claude-sonnet-5-5/);
+  }
+  assert.ok(!allEvents.join('\n').includes('与固定值不一致'), '冻结宿主与部署默认不同时不得误报');
+  assert.ok(!allEvents.join('\n').includes('无法核实'));
+  const usageRoot = join(s.discussHome, done.workdir, 'sota', 'usage');
+  const usageDirs = readdirSync(usageRoot).filter((name) => existsSync(join(usageRoot, name, 'host.json')));
+  assert.ok(usageDirs.length >= 8);
+  for (const name of usageDirs) {
+    const host = JSON.parse(readFileSync(join(usageRoot, name, 'host.json'), 'utf8'));
+    assert.equal(host.requested_model, 'claude-sonnet-5-5', name);
+    assert.equal(host.requested_model_source, 'topic_frozen', name);
+    assert.equal(host.deployment_default_model, 'claude-opus-5-5', name);
+    assert.deepEqual(host.expected_models, ['claude-sonnet-5-5'], name);
+    assert.equal(host.model_verification, 'matched', name);
+    assert.equal(host.init_model, 'claude-sonnet-5-5', name);
+  }
 });
 
 test('端到端：r4 实质异议重排先修订证据，再复核并终审', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async () => {
@@ -808,4 +842,104 @@ ${SUCCESS_VERDICT}`);
   assert.ok(closed, w.output());
   assert.equal(closed.preflightSeq, again.preflightSeq, '取消在途探测后不得发布新快照');
 
+});
+
+function activateV2(s, { hostModel = 'claude-sonnet-5-5', hostEffort = 'high' } = {}) {
+  s.db.setMeta('worker_status', JSON.stringify({ at: new Date().toISOString(), modelConfig: { protocol: 1 } }));
+  const models = createDiscussionModels(s.db, { audit: () => {} });
+  const cfg = models.save({
+    protocol: 2, revision: models.info().changeId,
+    host_runner: 'claude', host_model: hostModel, host_effort: hostEffort, host_routeId: 'native', host_routeRevision: '1',
+    'primary-chair_runner': 'claude', 'primary-chair_model': 'claude-sonnet-5-5', 'primary-chair_effort': 'high',
+    'primary-chair_routeId': 'native', 'primary-chair_routeRevision': '1',
+    skeptic_runner: 'codex', skeptic_model: 'gpt-6.1-sol', skeptic_effort: 'high',
+    advisor_runner: 'agy', advisor_model: 'gemini-3.8-flash-high', advisor_effort: 'high',
+    verifier_runner: 'claude', verifier_model: 'claude-opus-5-5', verifier_effort: 'high',
+    verifier_routeId: 'native', verifier_routeRevision: '1',
+    'secondary-chair_runner': 'codex', 'secondary-chair_model': 'gpt-6-sol', 'secondary-chair_effort': 'medium',
+    'final-review_runner': 'codex', 'final-review_model': 'gpt-6.1-sol', 'final-review_effort': 'high',
+  }, 'test');
+  const job = models.claim({ protocol: 2 });
+  const results = ['host', 'primary-chair', 'skeptic', 'advisor', 'verifier', 'secondary-chair', 'final-review']
+    .map((id) => ({ id, status: 'passed', method: 'list', reason: 'ok' }));
+  models.finish({ ...job, results, inventory: {} });
+  assert.equal(models.active().id, cfg.id);
+  return { models, cfg };
+}
+
+test('端到端：v2 冻结宿主与部署默认不同时，心跳、阶段摘要与私有归档口径一致且无误报', { skip: !hasPython && '未安装 python3', timeout: 60000 }, async () => {
+  const s = await setup('host-v2-match');
+  activateV2(s, { hostModel: 'claude-sonnet-5-5', hostEffort: 'high' });
+  const topicPublicId = s.db.get('SELECT public_id FROM topics WHERE id = :id', { id: s.topicId }).public_id;
+  const w = startWorker(s, {
+    CLAUDE_HOST_MODEL: 'claude-opus-5-5', WORKER_HEARTBEAT_SEC: '1', FAKE_ACTIVITY_STAGE: 'r1',
+  });
+  const running = await waitFor(() => {
+    const hb = JSON.parse(s.db.getMeta('worker_status') || '{}');
+    return hb.state === 'running' && hb.activity?.topic === topicPublicId
+      && hb.modelConfig?.hostScope === 'topic' && hb.modelConfig?.actualHostModel === 'claude-sonnet-5-5' && hb;
+  }, 20000);
+  assert.ok(running, w.output());
+  assert.equal(running.modelConfig.hostModel, 'claude-sonnet-5-5');
+  assert.equal(running.modelConfig.hostEffort, 'high');
+  assert.equal(running.modelConfig.hostModelSource, 'topic_frozen');
+  assert.equal(running.modelConfig.defaultHostModel, 'claude-opus-5-5');
+  assert.equal(running.modelConfig.actualHostTopic, topicPublicId);
+  assert.equal(running.modelConfig.actualHostStage, 'r1');
+  const done = await waitFor(() => s.db.get("SELECT * FROM topics WHERE id = :id AND status = 'completed'", { id: s.topicId }), 45000);
+  assert.ok(done, w.output());
+  const events = s.db.all("SELECT message FROM topic_events WHERE topic_id = :id AND internal = 1", { id: s.topicId })
+    .map((e) => e.message || '').join('\n');
+  assert.match(events, /议题冻结/);
+  assert.match(events, /会话报告 claude-sonnet-5-5/);
+  assert.ok(!events.includes('与固定值不一致'), '冻结值与默认值不同且会话一致时不得误报');
+  assert.ok(!events.includes('无法核实'));
+  const usageRoot = join(s.discussHome, done.workdir, 'sota', 'usage');
+  const usageDirs = readdirSync(usageRoot).filter((name) => existsSync(join(usageRoot, name, 'host.json')));
+  assert.ok(usageDirs.length >= 7);
+  for (const name of usageDirs) {
+    const host = JSON.parse(readFileSync(join(usageRoot, name, 'host.json'), 'utf8'));
+    assert.equal(host.requested_model, 'claude-sonnet-5-5', name);
+    assert.equal(host.requested_model_source, 'topic_frozen', name);
+    assert.equal(host.deployment_default_model, 'claude-opus-5-5', name);
+    assert.deepEqual(host.expected_models, ['claude-sonnet-5-5'], name);
+    assert.equal(host.model_verification, 'matched', name);
+    assert.equal(host.init_model, 'claude-sonnet-5-5', name);
+  }
+  const idle = await waitFor(() => {
+    const hb = JSON.parse(s.db.getMeta('worker_status') || '{}');
+    return hb.state === 'idle' && hb.modelConfig?.hostScope === 'idle' && hb;
+  }, 10000);
+  assert.ok(idle, w.output());
+  assert.equal(idle.modelConfig.hostModel, 'claude-opus-5-5');
+  assert.equal(idle.modelConfig.hostEffort, '');
+  assert.equal(idle.modelConfig.actualHostModel, '');
+  assert.equal(idle.modelConfig.defaultHostModel, 'claude-opus-5-5');
+  assert.equal(idle.modelConfig.actualHostTopic, '');
+});
+
+test('端到端：会话偏离冻结宿主且恰好等于部署默认值时仍告警并保留原值归档', { skip: !hasPython && '未安装 python3', timeout: 60000 }, async () => {
+  const s = await setup('host-v2-mismatch');
+  activateV2(s, { hostModel: 'claude-sonnet-5-5', hostEffort: 'high' });
+  const w = startWorker(s, {
+    CLAUDE_HOST_MODEL: 'claude-opus-5-5', FAKE_INIT_MODEL: 'claude-opus-5-5', WORKER_HEARTBEAT_SEC: '1',
+  });
+  const done = await waitFor(() => s.db.get("SELECT * FROM topics WHERE id = :id AND status = 'completed'", { id: s.topicId }), 45000);
+  assert.ok(done, w.output());
+  const events = s.db.all("SELECT message FROM topic_events WHERE topic_id = :id AND internal = 1", { id: s.topicId })
+    .map((e) => e.message || '').join('\n');
+  assert.match(events, /与固定值不一致/);
+  assert.match(events, /预期 claude-sonnet-5-5/);
+  assert.match(events, /报告 claude-opus-5-5/);
+  assert.ok(!events.includes('无法核实'));
+  const usageRoot = join(s.discussHome, done.workdir, 'sota', 'usage');
+  const usageDirs = readdirSync(usageRoot).filter((name) => existsSync(join(usageRoot, name, 'host.json')));
+  assert.ok(usageDirs.length >= 7);
+  for (const name of usageDirs) {
+    const host = JSON.parse(readFileSync(join(usageRoot, name, 'host.json'), 'utf8'));
+    assert.equal(host.requested_model, 'claude-sonnet-5-5', name);
+    assert.equal(host.deployment_default_model, 'claude-opus-5-5', name);
+    assert.equal(host.init_model, 'claude-opus-5-5', name);
+    assert.equal(host.model_verification, 'mismatch', name);
+  }
 });

@@ -571,5 +571,221 @@ class StageRecords(unittest.TestCase):
         self.assertFalse((self.wd / "sota/usage/rev2-y-a1/seats.json").exists())
 
 
+class HostModelResolution(unittest.TestCase):
+    def test_normalize_and_verify_are_exact(self):
+        self.assertIsNone(worker.normalize_init_model(None))
+        self.assertIsNone(worker.normalize_init_model(""))
+        self.assertIsNone(worker.normalize_init_model("   "))
+        self.assertEqual(worker.normalize_init_model(" deepseek-v4.1-flash "), "deepseek-v4.1-flash")
+        self.assertEqual(worker.verify_host_model((), None), "unpinned")
+        for raw in (None, "", "   "):
+            self.assertEqual(worker.verify_host_model(("deepseek-v4.1-flash",), raw), "unverified")
+        self.assertEqual(worker.verify_host_model(("deepseek-v4.1-flash",), " deepseek-v4.1-flash "), "matched")
+        self.assertEqual(worker.verify_host_model(("deepseek-v4.1-flash",), "deepseek-v4.1-flash[1m]"), "matched")
+        for bad in ("deepseek-v4.1", "deepseek-v4.1-flash-lite", "claude-opus-5-5-20260101", "DeepSeek-v4.1-flash"):
+            self.assertEqual(worker.verify_host_model(("deepseek-v4.1-flash",), bad), "mismatch", bad)
+
+    def test_resolve_host_spec_priority_and_explicit_route_mapping(self):
+        cfg = {
+            "protocol": 2,
+            "bindings": {"b-host": {"runnerType": "claude", "modelId": "deepseek-v4.1-flash", "effort": "high"}},
+            "host": {"bindingRef": "b-host"},
+        }
+        opencode_route = {
+            "id": "route-opencode-compat", "version": "2", "originVendor": "opencode", "modelFamily": "opencode",
+            "models": {
+                "deepseek-v4.1-flash": {"upstreamModel": "deepseek-v4.1-flash", "originVendor": "deepseek", "modelFamily": "deepseek"},
+                "*": {"upstreamModel": "*", "originVendor": "opencode", "modelFamily": "opencode"},
+            },
+        }
+        spec = worker.resolve_host_spec(cfg, "claude-opus-5-5", opencode_route)
+        self.assertEqual(spec["requested_model"], "deepseek-v4.1-flash")
+        self.assertEqual(spec["requested_model_source"], "topic_frozen")
+        self.assertEqual(spec["requested_effort"], "high")
+        self.assertEqual(spec["deployment_default_model"], "claude-opus-5-5")
+        self.assertEqual(spec["expected_models"], ("deepseek-v4.1-flash",))
+        self.assertEqual(spec["cli_model"], "deepseek-v4.1-flash")
+
+        deepseek_route = {
+            "id": "route-deepseek-compat", "version": "1", "originVendor": "deepseek", "modelFamily": "deepseek",
+            "models": {
+                "claude-opus-5-5": {"upstreamModel": "deepseek-v4-pro", "originVendor": "deepseek", "modelFamily": "deepseek"},
+                "deepseek-v4.1-flash": {"upstreamModel": "deepseek-v4.1-flash", "originVendor": "deepseek", "modelFamily": "deepseek"},
+                "*": {"upstreamModel": "*", "originVendor": "deepseek", "modelFamily": "deepseek"},
+            },
+        }
+        mapped_cfg = {"protocol": 2, "bindings": {"b-host": {"runnerType": "claude", "modelId": "claude-opus-5-5", "effort": "high"}},
+                      "host": {"bindingRef": "b-host"}}
+        mapped = worker.resolve_host_spec(mapped_cfg, "claude-opus-5-5", deepseek_route)
+        self.assertEqual(mapped["cli_model"], "claude-opus-5-5[1m]")
+        self.assertEqual(mapped["expected_models"], ("claude-opus-5-5", "claude-opus-5-5[1m]", "deepseek-v4-pro"))
+        for reported in ("claude-opus-5-5", "claude-opus-5-5[1m]", "deepseek-v4-pro", "deepseek-v4-pro[1m]"):
+            self.assertEqual(worker.verify_host_model(mapped["expected_models"], reported), "matched", reported)
+        self.assertEqual(worker.verify_host_model(mapped["expected_models"], "deepseek-flash"), "mismatch")
+
+        # 配置自身带 [1m] 时同时接受基础名；CLI 主动加 [1m] 也接受。
+        suffixed_cfg = {"protocol": 2, "bindings": {"b-host": {"runnerType": "claude", "modelId": "deepseek-v4-pro[1m]"}},
+                        "host": {"bindingRef": "b-host"}}
+        suffixed = worker.resolve_host_spec(suffixed_cfg, "claude-opus-5-5", deepseek_route)
+        self.assertEqual(suffixed["cli_model"], "deepseek-v4-pro[1m]")
+        self.assertIn("deepseek-v4-pro", suffixed["expected_models"])
+        self.assertEqual(worker.verify_host_model(suffixed["expected_models"], "deepseek-v4-pro"), "matched")
+
+        # 通配路由不借用其他模型的 upstreamModel，也不把 "*" 当任意放行。
+        wildcard_route = {"id": "route-wild", "version": "1", "originVendor": "opencode",
+                          "models": {"other": {"upstreamModel": "other-up"}, "*": {"upstreamModel": "*"}}}
+        wildcard = worker.resolve_host_spec(cfg, "claude-opus-5-5", wildcard_route)
+        self.assertEqual(wildcard["expected_models"], ("deepseek-v4.1-flash",))
+        self.assertEqual(worker.verify_host_model(wildcard["expected_models"], "other-up"), "mismatch")
+
+        # v1 与未指定模型回退部署默认或 CLI 默认，不产生固定预期。
+        v1 = worker.resolve_host_spec({"protocol": 1, "rows": []}, "claude-opus-5-5", None)
+        self.assertEqual((v1["requested_model"], v1["requested_model_source"], v1["expected_models"]),
+                         ("claude-opus-5-5", "deployment_default", ("claude-opus-5-5",)))
+        cli = worker.resolve_host_spec(None, "", None)
+        self.assertEqual((cli["requested_model"], cli["requested_model_source"], cli["expected_models"]),
+                         (None, "cli_default", ()))
+        self.assertEqual(worker.verify_host_model(cli["expected_models"], "anything"), "unpinned")
+
+    def test_host_usage_record_is_additive_and_preserves_raw_values(self):
+        spec = {
+            "requested_model": "deepseek-v4.1-flash", "requested_model_source": "topic_frozen",
+            "requested_effort": "high", "deployment_default_model": "claude-opus-5-5",
+            "cli_model": "deepseek-v4.1-flash", "expected_models": ("deepseek-v4.1-flash",),
+        }
+        raw = " deepseek-v4.1-flash "
+        res = {"modelUsage": {"deepseek-v4.1-flash": {"inputTokens": 1, "costUSD": 0.1},
+                              "claude-haiku-5-5": {"outputTokens": 2}},
+               "total_cost_usd": 0.1, "duration_ms": 1000, "num_turns": 2, "is_error": False}
+        record = worker.host_usage_record(res, raw, ["plugin@source"], host_spec=spec)
+        self.assertEqual(record["requested_model"], "deepseek-v4.1-flash")
+        self.assertEqual(record["requested_model_source"], "topic_frozen")
+        self.assertEqual(record["requested_effort"], "high")
+        self.assertEqual(record["deployment_default_model"], "claude-opus-5-5")
+        self.assertEqual(record["expected_models"], ["deepseek-v4.1-flash"])
+        self.assertEqual(record["model_verification"], "matched")
+        self.assertEqual(record["init_model"], raw)
+        self.assertEqual(record["init_plugins"], ["plugin@source"])
+        self.assertEqual(set(record["model_usage"]), {"deepseek-v4.1-flash", "claude-haiku-5-5"})
+        self.assertEqual(record["model_usage"]["deepseek-v4.1-flash"]["inputTokens"], 1)
+        for raw_value in ("", "   ", None):
+            record = worker.host_usage_record({}, raw_value, host_spec=spec)
+            self.assertEqual(record["init_model"], raw_value)
+            self.assertEqual(record["model_verification"], "unverified")
+        # 旧调用签名保持向后兼容；历史 JSON 无新增字段仍可直接读取。
+        with patch.object(worker, "CLAUDE_MODEL", "claude-opus-5-5"):
+            legacy = worker.host_usage_record({}, "claude-opus-5-5")
+        self.assertEqual(legacy["requested_model"], "claude-opus-5-5")
+        self.assertEqual(legacy["requested_model_source"], "deployment_default")
+        self.assertEqual(legacy["model_verification"], "matched")
+        old = {"requested_model": "claude-opus-5-5", "init_model": "claude-opus-5-5",
+               "init_plugins": None, "model_usage": {}, "total_cost_usd": 0, "duration_ms": 1,
+               "num_turns": 1, "is_error": False, "timed_out": False}
+        self.assertEqual(json.loads(json.dumps(old))["init_model"], "claude-opus-5-5")
+
+
+class StageUsageMonitoring(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="host-usage-")
+        self.home = Path(self.tmp.name) / "dg"
+        self.home.mkdir()
+        self.patches = [patch.object(worker, "HOME", self.home), patch.object(worker, "AGENT_USER", ""),
+                        patch.object(worker, "USAGE_SNAPSHOTS", False)]
+        for p in self.patches:
+            p.start()
+        self.wd = worker.ensure_workdir({"id": 1, "publicId": "u", "title": "t", "body": "b"})
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        self.tmp.cleanup()
+
+    def _worker(self, init_model, res=None, plugins=None):
+        w = worker.Worker()
+        w.topic = {"id": 1, "publicId": "u"}
+        w.model_config = {
+            "protocol": 2, "bindings": {"b-host": {"runnerType": "claude", "modelId": "deepseek-v4.1-flash", "effort": "high"}},
+            "host": {"bindingRef": "b-host"},
+        }
+        w.update_topic_host_scope()
+        w.host_spec = w.resolve_stage_host()
+        w.init_model = init_model
+        w.init_plugins = plugins
+        return w
+
+    def test_frozen_host_matches_without_false_positive_and_deviation_warns(self):
+        with patch.object(worker, "CLAUDE_MODEL", "claude-opus-5-5"):
+            for index, (stage, init) in enumerate((("r1", "deepseek-v4.1-flash"), ("draft", " deepseek-v4.1-flash "),
+                                                   ("r2", "claude-opus-5-5"), ("r3", "claude-sonnet-5-5"))):
+                w = self._worker(init)
+                tag = f"{stage}-tag-{index}"
+                with patch.object(w, "report") as report:
+                    w.record_stage_usage(self.wd, stage, tag, SINCE, None, None, {}, 0)
+                host = json.loads((self.wd / "sota/usage" / tag / "host.json").read_text())
+                summary = [c.args[1] for c in report.call_args_list if c.args[0] == "info"][0]
+                self.assertEqual(host["requested_model"], "deepseek-v4.1-flash")
+                self.assertEqual(host["requested_model_source"], "topic_frozen")
+                self.assertEqual(host["requested_effort"], "high")
+                self.assertEqual(host["deployment_default_model"], "claude-opus-5-5")
+                self.assertEqual(host["expected_models"], ["deepseek-v4.1-flash"])
+                self.assertIn("议题冻结", summary)
+                if init.strip() == "deepseek-v4.1-flash":
+                    self.assertEqual(host["model_verification"], "matched")
+                    self.assertEqual(host["init_model"], init)
+                    self.assertNotIn("与固定值不一致", summary)
+                    self.assertNotIn("无法核实", summary)
+                else:
+                    self.assertEqual(host["model_verification"], "mismatch")
+                    self.assertEqual(host["init_model"], init)
+                    self.assertIn("与固定值不一致", summary)
+                    self.assertIn("预期 deepseek-v4.1-flash", summary)
+                    self.assertIn(f"报告 {init.strip()}", summary)
+
+    def test_missing_or_blank_init_is_unverified_and_never_inferred_from_usage(self):
+        res = {"modelUsage": {"deepseek-v4.1-flash": {"inputTokens": 10}, "claude-haiku-5-5": {"outputTokens": 2}}}
+        with patch.object(worker, "CLAUDE_MODEL", "claude-sonnet-5-5"):
+            for index, raw in enumerate((None, "", "   ")):
+                w = self._worker(raw, res=res, plugins=["plugin@a"])
+                tag = f"unverified-{index}"
+                with patch.object(w, "report") as report:
+                    w.record_stage_usage(self.wd, "rev2", tag, SINCE, None, None, res, 0)
+                host = json.loads((self.wd / "sota/usage" / tag / "host.json").read_text())
+                summary = [c.args[1] for c in report.call_args_list if c.args[0] == "info"][0]
+                self.assertEqual(host["model_verification"], "unverified")
+                self.assertEqual(host["init_model"], raw)
+                self.assertEqual(host["init_plugins"], ["plugin@a"])
+                self.assertEqual(set(host["model_usage"]), {"deepseek-v4.1-flash", "claude-haiku-5-5"})
+                self.assertIn("会话未报告 init 模型，无法核实是否与预期一致", summary)
+                self.assertIn("预期 deepseek-v4.1-flash", summary)
+                self.assertNotIn("与固定值不一致", summary)
+                self.assertNotIn("会话报告 deepseek-v4.1-flash", summary)
+                self.assertNotIn("会话报告 claude-haiku-5-5", summary)
+
+    def test_whitespace_trimmed_match_and_unpinned_summary(self):
+        with patch.object(worker, "CLAUDE_MODEL", "claude-opus-5-5"):
+            w = self._worker(" deepseek-v4.1-flash ")
+            with patch.object(w, "report") as report:
+                w.record_stage_usage(self.wd, "final", "trim-tag", SINCE, None, None, {}, 0)
+            host = json.loads((self.wd / "sota/usage/trim-tag/host.json").read_text())
+            summary = [c.args[1] for c in report.call_args_list if c.args[0] == "info"][0]
+            self.assertEqual(host["init_model"], " deepseek-v4.1-flash ")
+            self.assertEqual(host["model_verification"], "matched")
+            self.assertIn("会话报告 deepseek-v4.1-flash", summary)
+        with patch.object(worker, "CLAUDE_MODEL", ""):
+            w = worker.Worker()
+            w.topic = {"id": 1, "publicId": "u"}
+            w.host_spec = w.resolve_stage_host()
+            w.init_model = "claude-sonnet-5-5"
+            with patch.object(w, "report") as report:
+                w.record_stage_usage(self.wd, "draft", "unpinned-tag", SINCE, None, None, {}, 0)
+            host = json.loads((self.wd / "sota/usage/unpinned-tag/host.json").read_text())
+            summary = [c.args[1] for c in report.call_args_list if c.args[0] == "info"][0]
+            self.assertEqual(host["requested_model"], None)
+            self.assertEqual(host["requested_model_source"], "cli_default")
+            self.assertEqual(host["model_verification"], "unpinned")
+            self.assertIn("未固定，沿用 CLI 默认", summary)
+            self.assertNotIn("与固定值不一致", summary)
+
+
 if __name__ == "__main__":
     unittest.main()
