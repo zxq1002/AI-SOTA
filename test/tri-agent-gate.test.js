@@ -3283,6 +3283,7 @@ test('四份真实提示词均内联规则，首轮为 0，自动修订收到对
       assert.match(prompt, /维护者手动修复提交同样适用/);
       assert.match(prompt, /此前漏审的 Issue 核心验收或项目硬性交付缺口/);
       assert.match(prompt, /同时检查\*\*控制不足\*\*与\*\*过度实现\*\*（首审与复审均适用）/);
+      assert.match(prompt, /若将缺少程序硬约束列为 `blocking`，必须写明契约依据、触发路径、实际后果和最小修正/);
       if (name === 'review-design') {
         assert.match(prompt, /租约、幂等、授权、凭据隔离等确定性要求或真正的禁止外传边界转交模型或只靠提示词保障/);
       }
