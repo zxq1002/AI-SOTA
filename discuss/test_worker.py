@@ -5907,6 +5907,75 @@ class MaterialManifestValidation(unittest.TestCase):
                          ["B-verifier-1", "B-verifier-2"])
         snap.unlink()
 
+    def test_manifest_recovery_keeps_distinct_verdict_blockers_across_archives(self):
+        wd, topic = self._setup_valid()
+        draft = "report/work.md"
+
+        def write_archive(run, entry):
+            _write(wd / f"runs/r4-{run}/verdict.json", json.dumps({
+                "depth": "standard", "complete": True, "quorum_met": True, "passable": False,
+                "collected_only": False, "seat_verdicts": [],
+                "strong_objections": [entry], "strong_unparsed": []}))
+            _write(wd / "sota/stages/r4.json", json.dumps({
+                "stage": "r4", "status": "done", "report_file": draft,
+                "archive_dir": f"runs/r4-{run}"}))
+
+        entry = {"index": 1, "seat": "verifier", "phase": "critiques", "verdict": "REVISE"}
+        write_archive(1, entry)
+        old_guidance = {"id": 30, "stage": "r4", "revise": True}
+        old_topic = {**topic, "resumeGuidance": old_guidance}
+        old_manifest = worker.freeze_stage_check_manifest(
+            wd, worker.RESUME_REVISION, old_topic, affected=worker.stages_from("r4"),
+            will_clear=False, guidance=old_guidance)
+        old_item = next(i for i in old_manifest["pendingItems"] if i["id"] == "B-verifier-1")
+        self.assertEqual(old_item["location"], "runs/r4-1/verdict.json")
+        # 连续两次 r4 均只生成正式归档、阶段结果尚未补记 blocking：同席同类否决来自不同归档，必须保留两项。
+        write_archive(2, entry)
+        new_guidance = {"id": 31, "stage": "r4", "revise": True}
+        topic["resumeGuidance"] = new_guidance
+        w = worker.Worker()
+        self.addCleanup(w.proxy.stop)
+        w.topic, w.offline_policy = topic, None
+        w.final_council = None
+        w.stage_check_manifest = None
+        w.report = lambda *a, **k: None
+
+        with patch.object(w, "run_stage", side_effect=lambda *a, **k: {"status": "done"}):
+            w.prepare_r4_resume(wd, dict(new_guidance))
+        items = w.stage_check_manifest["pendingItems"]
+        by_id = {item["id"]: item for item in items}
+        self.assertEqual(list(by_id), ["B-verifier-1", "B-verifier-2"])
+        self.assertEqual(by_id["B-verifier-1"]["location"], "runs/r4-1/verdict.json")
+        self.assertEqual(by_id["B-verifier-1"]["fingerprint"], old_item["fingerprint"])
+        self.assertEqual(by_id["B-verifier-2"]["location"], "runs/r4-2/verdict.json")
+        self.assertNotEqual(by_id["B-verifier-2"]["fingerprint"], by_id["B-verifier-1"]["fingerprint"])
+
+        # 双关口共享校验：两项都映射才通过，遗漏任一映射均须拒绝。
+        _write_valid_materials(wd, pending=["B-verifier-1", "B-verifier-2"])
+        self.assertEqual(worker.validate_council_materials(
+            wd, worker.RESUME_REVISION, manifest=w.stage_check_manifest, require_manifest=True), [])
+        snap = worker.write_stage_check_snapshot(wd, worker.RESUME_REVISION, topic, w.stage_check_manifest)
+        self.assertEqual([i["id"] for i in json.loads(snap.read_text())["pendingItems"]],
+                         ["B-verifier-1", "B-verifier-2"])
+        snap.unlink()
+        brief = (wd / "sota/r4-brief.md").read_text(encoding="utf-8")
+        for missing in ("B-verifier-1", "B-verifier-2"):
+            _write(wd / "sota/r4-brief.md",
+                   "\n".join(line for line in brief.splitlines() if missing not in line) + "\n")
+            problems = worker.validate_council_materials(
+                wd, worker.RESUME_REVISION, manifest=w.stage_check_manifest, require_manifest=True)
+            self.assertTrue(any(missing in p and "缺少冻结待核项" in p for p in problems), problems)
+        _write(wd / "sota/r4-brief.md", brief)
+
+        # 同一归档来源下表决条目身份变化（席位相同、阶段/表决/序号不同）同样必须生成不同指纹。
+        write_archive(2, {"index": 2, "seat": "verifier", "phase": "responses", "verdict": "REJECT"})
+        changed = worker.freeze_stage_check_manifest(
+            wd, worker.RESUME_REVISION, topic, affected=worker.stages_from("r4"),
+            will_clear=False, guidance=new_guidance)
+        changed_item = next(i for i in changed["pendingItems"] if i["id"] == "B-verifier-1")
+        self.assertEqual(changed_item["location"], "runs/r4-2/verdict.json")
+        self.assertNotEqual(changed_item["fingerprint"], by_id["B-verifier-2"]["fingerprint"])
+
     def test_resume_r4_adoption_ends_marker_for_non_substantive_rerun(self):
         wd, topic = self._setup_valid()
         draft = "report/work.md"

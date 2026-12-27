@@ -5481,6 +5481,7 @@ def freeze_stage_check_manifest(wd, stage, topic, *, affected=None, will_clear=T
             entries = verdict.get(field)
             if not isinstance(entries, list):
                 continue
+            verdict_source_label = str(verdict_source or f"review-{prev_stage}/verdict.json")
             for entry in entries:
                 seat_value = entry.get("seat") if isinstance(entry, dict) else entry
                 seat = _normalize_strong_seat(seat_value)
@@ -5488,11 +5489,18 @@ def freeze_stage_check_manifest(wd, stage, topic, *, affected=None, will_clear=T
                     continue
                 seats_covered.add(seat)
                 counts[seat] = counts.get(seat, 0) + 1
+                # 归档来源与表决条目身份都参与指纹：连续两次正式归档的同席同类否决不得被误判为同一问题。
+                try:
+                    entry_identity = json.dumps(entry, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                except (TypeError, ValueError):
+                    entry_identity = repr(entry)
+                fingerprint_material = (
+                    f"{seat}:{field}:{label}:{prev_stage}:{verdict_source_label}:{entry_identity}")
                 strong_raw.append({
                     "order": counts[seat], "seat": seat, "seatLabel": _seat_label_for(seat),
                     "id": f"B-{seat}-{counts[seat]}", "kind": "strong",
-                    "location": str(verdict_source or f"review-{prev_stage}/verdict.json")[:220],
-                    "fingerprint": hashlib.sha256(f"{seat}:{field}:{label}".encode()).hexdigest()[:16],
+                    "location": verdict_source_label[:220],
+                    "fingerprint": hashlib.sha256(fingerprint_material.encode("utf-8")).hexdigest()[:16],
                 })
     strong_raw.sort(key=lambda x: (0 if x["seat"] == "verifier" else 1 if x["seat"] == "skeptic" else 2, x["seat"], x["order"]))
     pending.extend(strong_raw)

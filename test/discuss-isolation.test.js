@@ -11,14 +11,13 @@ const crossRepoJob = Boolean(process.env.DISCUSSION_GROUP_DIR);
 const inCI = process.env.CI === 'true';
 const force = process.env.RUN_ISOLATION_TEST === '1';
 const shouldRun = force || (inCI && !crossRepoJob);
-const probe = spawnSync('docker', ['info'], { encoding: 'utf8', timeout: 15000 });
-const hasDocker = !probe.error && probe.status === 0;
 
 test('真实双 UID/bwrap 隔离集成回归（一次性 Ubuntu 24.04 容器）', {
   skip: shouldRun ? false : '非 CI 主测试 Job（设置 RUN_ISOLATION_TEST=1 可强制执行）',
   timeout: 10 * 60 * 1000,
 }, () => {
-  assert.ok(hasDocker, 'CI 主测试 Job 必须具备 Docker 才能执行 test/discuss-isolation.sh');
+  const probe = spawnSync('docker', ['info'], { encoding: 'utf8', timeout: 15000 });
+  assert.ok(!probe.error && probe.status === 0, 'CI 主测试 Job 必须具备 Docker 才能执行 test/discuss-isolation.sh');
   const install = [
     'apt-get update -qq',
     'DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 sudo git curl jq util-linux bubblewrap',
