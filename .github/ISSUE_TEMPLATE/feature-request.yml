@@ -17,16 +17,16 @@ body:
     id: background
     attributes:
       label: 背景与问题
-      description: 现在是什么状态、为什么需要改、影响谁。
-      placeholder: 说明现状、痛点与期望收益。
+      description: 描述真实场景、现状痛点、失败后果与期望结果（先写要解决的问题，再区分实现手段）。
+      placeholder: 说明当前场景、触发后有什么实质后果，以及期望达到的结果（区分必须硬拦截的边界与可按需/建议处理的目标）。
     validations:
       required: true
   - type: textarea
     id: scope
     attributes:
       label: 范围
-      description: 明确要做什么、不做什么；涉及哪些页面、接口、执行器或文档。
-      placeholder: 例如：只改后台议题页；不改数据库 schema；不引入新依赖。
+      description: 明确做什么与不做什么；区分须由程序保证的硬边界（安全、权限、数据/资源上限）与可由模型核对的语义质量目标。
+      placeholder: 例如：程序拦截超限/未授权；模型核对证据与结论一致；不改数据库 schema、不引入新依赖；若将“建议/按需/不强制”升级为“禁止/必拦”请说明依据。
     validations:
       required: true
   - type: textarea
@@ -36,20 +36,19 @@ body:
       description: 明确本次不改造的存量边界、默认威胁模型与复杂度上限，防止设计阶段因审查反复扩 scope。
       value: |
         - 非目标：不改造本需求未涉及的存量主链路、既有发布/回滚命令与历史代码；若审查发现存量风险，请记入 suggestion 建议另开独立 Issue，不在本需求混改。
-        - 威胁模型：个人单机自托管站点，按需做好凭据隔离与数据完整性校验；除非本 Issue 明确要求，不做超出站点运维成本的极端对抗级重构。
-        - 适度设计：优先复用现有机制与最小可行改动（YAGNI），避免为低概率边缘场景新增额外独立工具脚本或复杂状态机。
+        - 威胁模型：个人单机自托管站点，按需做好凭据隔离与数据完整性校验；除非本 Issue 明确要求，不做超出站点运维成本的极端对抗级重构，也不靠提示词降级安全要求。
+        - 适度设计：优先复用现有机制与最小可行改动（YAGNI）；程序负责确定性执行边界与必要安全底线，模型负责语义判断与质量核对，独立评审负责纠错，避免用复杂程序模拟模型判断或为低概率边缘场景新增工具脚本/复杂状态机。
     validations:
       required: false
   - type: textarea
     id: acceptance
     attributes:
       label: 验收条件
-      description: 写成可核验的产品行为条目（正常路径、边界/失败路径、回归测试、用户可见结果或契约/数据约束）。不要重复 CI 已执行的 npm test、check:sensitive、check:pre-merge。
+      description: 写成可核验的结果条目：程序硬约束写明确定性验证，语义质量写代表性样例/反例核对；不要把研究偏好直接写成机械门禁，也不要重复 CI 已执行的 npm test、check:sensitive、check:pre-merge。
       placeholder: |
-        - [ ] 正常路径……
-        - [ ] 边界/失败路径……
-        - [ ] 新增或更新回归测试……
-        - [ ] 用户可见结果、契约或数据约束……
+        - [ ] 正常与边界/失败路径（确定性硬约束与回归测试）……
+        - [ ] 语义或研究质量目标（代表性样例、反例或实际产物核对）……
+        - [ ] 用户可见结果、契约或数据/安全约束……
     validations:
       required: true
   - type: textarea
