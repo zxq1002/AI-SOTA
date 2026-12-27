@@ -225,6 +225,25 @@ test('run-agent.sh：stdout 中的限流输出归类为退出码 11', () => {
   }
 });
 
+test('run-agent.sh：退出码 0 但输出为空归类 EMPTY_OUTPUT，并打印日志统计与更多尾部行', () => {
+  const fixture = setupAgent(
+    'i=1; while [ "$i" -le 100 ]; do printf \'log-line-%03d\\n\' "$i" >&2; i=$((i+1)); done; exit 0',
+    'opencode',
+  );
+  try {
+    const result = run(fixture, {}, { agent: 'opencode', role: 'builder' });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /EMPTY_OUTPUT：opencode（.*opencode）退出码 0 但未产生最终输出/);
+    assert.match(result.stderr, /输出文件为空或不存在：.*out\.txt/);
+    assert.match(result.stderr, /日志：.*out\.txt\.log（100 行，\d+ 字节），末尾 120 行：/);
+    assert.match(result.stderr, /log-line-001/);
+    assert.match(result.stderr, /log-line-100/);
+    assert.doesNotMatch(result.stderr, /AUTH_EXPIRED|QUOTA_EXHAUSTED/);
+  } finally {
+    rmSync(fixture.dir, { recursive: true, force: true });
+  }
+});
+
 test('run-agent.sh：Antigravity ACP 认证/限流模式与规范化退出码 10/11 正确归类', async (t) => {
   const cases = [
     {

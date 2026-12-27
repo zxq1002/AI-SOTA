@@ -487,6 +487,30 @@ assert rc4 == 0
   assert.equal(evCorrupt.detail.fallback_reason, 'invalid_stats_file');
 });
 
+test('工作流 YAML 契约：构建/自修/修订失败时上传 Builder 诊断日志 Artifact', () => {
+  const wf = loadYaml(readFileSync(join(REPO_ROOT, '.github/workflows/tri-agent-dev.yml'), 'utf8'));
+  const cases = [
+    ['build', 'tri-agent-builder-diagnostics', ['builder.out.log', 'builder.out', 'prompt.md']],
+    ['ci-fix', 'tri-agent-ci-fix-diagnostics', ['cifix.out.log', 'cifix.out', 'prompt.md']],
+    ['revise', 'tri-agent-revision-diagnostics', ['revise.out.log', 'revise.out', 'prompt.md']],
+  ];
+  for (const [jobName, artifactStem, files] of cases) {
+    const job = wf.jobs[jobName];
+    assert.ok(job, `缺少 Job ${jobName}`);
+    const expectedName = `${artifactStem}-\${{ github.run_attempt }}`;
+    const upload = job.steps.find((step) => step.uses?.startsWith('actions/upload-artifact@') && step.with?.name === expectedName);
+    assert.ok(upload, `${jobName} 缺少失败诊断日志上传步骤 ${expectedName}`);
+    assert.equal(upload.if, 'failure()');
+    assert.equal(upload['continue-on-error'], true);
+    assert.equal(upload.with['if-no-files-found'], 'ignore');
+    assert.equal(upload.with['include-hidden-files'], true);
+    assert.equal(upload.with['retention-days'], 30);
+    for (const file of files) {
+      assert.ok(upload.with.path.includes(`.tri-agent/${file}`), `${jobName} 诊断日志应包含 ${file}`);
+    }
+  }
+});
+
 test('工作流 YAML 契约：按 Job 独立上传轻量事件 Artifact、隔离于 runner.temp 且降级不阻断', () => {
   const checks = [
     ['.github/workflows/tri-agent-dev.yml', ['prepare', 'build', 'publish', 'wait-ci', 'ci-fix', 'publish-ci-fix', 'review', 'archive', 'revise', 'publish-revision', 'dispatch-review']],

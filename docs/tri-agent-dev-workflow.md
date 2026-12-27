@@ -1,6 +1,6 @@
 # 三工具自动化研发工作流
 
-> 版本 v1.84.1 · 更新日期 2026-12-27 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.84.2 · 更新日期 2026-12-27 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 > 文档修订日期：2026-12-27；上行为项目版本日期。
 
 面向个人维护场景，把 GitHub Issue 与 PR 串成「需求 → 方案 → 开发 → 验收 → 上线」五环节：每个阶段由 `{codex, antigravity, opencode}` 中的 **1 个工具产出**、**另外 2 个工具独立审核**同一 `head_sha`，双审通过后默认由维护者合并。符合条件的设计与白名单内的代码 PR 可按 Issue 授权自动合并。设计与取舍见 [三工具自动化研发工作流设计方案](tri-agent-dev-workflow-proposal.md)。
@@ -339,7 +339,9 @@ gh workflow run tri-agent-dev.yml --ref main -f action=review_pr -f pr_number=45
 | `0` | 成功且产出可校验 | 继续 |
 | `10` | `AUTH_EXPIRED` 订阅登录态过期 | 在 Runner 用户下重新登录后重跑 |
 | `11` | `QUOTA_EXHAUSTED` 订阅限流/额度耗尽 | 等待窗口恢复后重跑 |
-| 其他 | 执行异常 | 查看 Job 日志与 `.tri-agent/*.log` |
+| 其他 | 执行异常；进程退出码为 `0` 但输出文件为空或不存在时标记 `EMPTY_OUTPUT` 并以 `1` 失败 | 查看 Job 日志与失败诊断 Artifact 内的 `.tri-agent/*.log` |
+
+`run-agent.sh` 失败时打印日志行数/字节数与末尾最多 120 行；`tri-agent-dev.yml` 的 `build`、`ci-fix`、`revise` 在失败时另上传 `tri-agent-builder-diagnostics-<run_attempt>`、`tri-agent-ci-fix-diagnostics-<run_attempt>`、`tri-agent-revision-diagnostics-<run_attempt>`（`if: failure()`、`continue-on-error: true`、`include-hidden-files: true`、`if-no-files-found: ignore`、保留 30 天），保存对应 `*.out.log`、`*.out` 与 `prompt.md`，成功链路的既有 Artifact 契约不变。
 
 ## 6. CI 自动测试
 
@@ -400,7 +402,7 @@ CI 按信任边界拆分为 `detect`（只读判定）→ `test`（无 Token/无
 
 ### 产物上传与定期归档
 
-`tri-agent-dev.yml`、`tri-agent-auto.yml` 与 `deploy.yml` 按 Job 独立上传轻量 Artifact：`tri-agent-events-<run_id>-<attempt>-<job>`（`if: always()`、`continue-on-error: true`、`if-no-files-found: ignore`、`retention-days: 90`），并在 `$GITHUB_STEP_SUMMARY` 输出精简摘要表。
+`tri-agent-dev.yml`、`tri-agent-auto.yml` 与 `deploy.yml` 按 Job 独立上传轻量 Artifact：`tri-agent-events-<run_id>-<attempt>-<job>`（`if: always()`、`continue-on-error: true`、`if-no-files-found: ignore`、`retention-days: 90`），并在 `$GITHUB_STEP_SUMMARY` 输出精简摘要表。Builder 构建、CI 自修与修订 Job 失败时另上传按 `run_attempt` 区分的诊断日志 Artifact，保留 `*.out.log`、`*.out` 与 `prompt.md`，不改变成功链路既有产物。
 
 由于 GitHub Actions Artifact 默认保留 90 天，建议按月或每次复盘前拉取本地归档：
 
