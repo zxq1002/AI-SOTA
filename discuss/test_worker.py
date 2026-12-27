@@ -2237,12 +2237,37 @@ class CouncilContextDelivery(unittest.TestCase):
             for name in worker.R4_MATERIALS:
                 (Path(tmp) / "sota" / name).write_text("材料")
             full = dispatch + " " + " ".join("--context-file sota/" + n for n in worker.R4_MATERIALS)
-            for cmd in (check + " 2>&1", full + " '核对正文' 2>&1", "grep -n scripts/council-run.sh CLAUDE.md | head -5"):
-                self.assertNotIn("permissionDecision", guard(cmd))
+            for cmd in (
+                check + " 2>&1",
+                check + " # preflight",
+                full + " '核对正文' 2>&1",
+                full + " '核对 `VERDICT: APPROVE|REVISE|BLOCK` 与 $100 限额'",
+                full + r' "核对 \$100 与 \`code\`"',
+                full + " '核对' # $100",
+                "grep -n scripts/council-run.sh CLAUDE.md | head -5",
+                'grep -n "$PAT" scripts/council-run.sh | head -5',
+            ):
+                self.assertNotIn("permissionDecision", guard(cmd), cmd)
             commented = full.replace("--context-file sota/r4-evidence.md", "# --context-file sota/r4-evidence.md")
             self.assertIn("r4-evidence", guard(commented)["permissionDecisionReason"])
             self.assertIn("直接调用", guard("env " + dispatch)["permissionDecisionReason"])
-            self.assertIn("字面量", guard(full + ' "$(cat large.md)"')["permissionDecisionReason"])
+            for expanded in (
+                full + ' "$(cat large.md)"',
+                full + ' "`cat large.md`"',
+                full + ' "$TASK"',
+                full + " $(cat large.md)",
+            ):
+                self.assertIn("字面量", guard(expanded)["permissionDecisionReason"], expanded)
+            for multi in (
+                "wc -c sota/r4-brief.md sota/r4-body.md # check\n"
+                + dispatch + " --context-file sota/r4-brief.md --context-file sota/r4-body.md",
+                "wc -c sota/r4-*.md # check\n" + large,
+                check + " # preflight\nscripts/council-run.sh --context-file large.md 'review'",
+                f"({dispatch})",
+            ):
+                result = guard(multi)
+                self.assertEqual(result["permissionDecision"], "deny", multi)
+                self.assertIn("拆开", result["permissionDecisionReason"], multi)
             for sep in (" && ", ";", "\n"):
                 for cmd in (dispatch, large):
                     result = guard(check + sep + cmd)
