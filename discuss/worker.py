@@ -3163,7 +3163,16 @@ def _search_json_request(provider, method, url, api_key, query, deadline, cancel
                    "include_answer": False}
     else:
         raise _ResearchApiError("param", "未知搜索服务")
-    raw = _research_api_request(method, url, headers=headers, payload=payload, deadline=deadline, cancelled=cancelled)
+    try:
+        raw = _research_api_request(method, url, headers=headers, payload=payload, deadline=deadline,
+                                    cancelled=cancelled)
+    except _ResearchApiError as exc:
+        # Tavily 用 432/433 表示套餐额度或按量上限耗尽，与鉴权/额度故障同级冷却。
+        if provider == "tavily" and exc.http_status in (432, 433):
+            raise _ResearchApiError(
+                "auth", f"搜索服务鉴权、额度或权限不可用（HTTP {exc.http_status}）",
+                http_status=exc.http_status, retry_after=exc.retry_after) from None
+        raise
     try:
         data = json.loads(raw)
     except (ValueError, UnicodeDecodeError):
@@ -3242,10 +3251,16 @@ def _run_search_provider(provider, api_key, query, deadline, cancelled):
                                 RESEARCH_SEARCH_ENDPOINTS[provider], api_key, query, deadline, cancelled)
     if provider == "serper":
         organic = data.get("organic")
+        if organic is None and "organic" not in data and isinstance(data.get("searchParameters"), dict):
+            return []
         if not isinstance(organic, list):
             raise _ResearchApiError("format", "搜索服务响应缺少结果列表")
         return _normalize_search_rows(organic, url_key="link", date_keys=("date",))
     if provider == "brave":
+        if "web" not in data or data.get("web") is None:
+            if data.get("type") == "search" or isinstance(data.get("query"), dict):
+                return []
+            raise _ResearchApiError("format", "搜索服务响应缺少结果列表")
         web = data.get("web")
         if not isinstance(web, dict) or not isinstance(web.get("results"), list):
             raise _ResearchApiError("format", "搜索服务响应缺少结果列表")
@@ -3499,28 +3514,32 @@ class ResearchSession:
             raise ResearchRateError("所有已配置搜索服务当前均处于冷却或限流状态，请稍后重试")
         failed_before = False
         supplement_mode = False
+        last_error = None
         while True:
             self._check_session(req_deadline)
             provider = providers[index]
             if RESEARCH_COOLDOWNS.is_cooling(provider):
                 following = [j for j in range(index + 1, len(providers))
                              if not RESEARCH_COOLDOWNS.is_cooling(providers[j])]
-                if supplement_mode or not following:
-                    if supplement_mode:
-                        raise ResearchRateError("补查搜索服务当前处于冷却或限流状态")
-                    if failed_before:
-                        self._check_session(req_deadline)
-                        return self._empty_search_result(query, req_deadline, cache=False)
-                    raise ResearchRateError("所有已配置搜索服务当前均处于冷却或限流状态，请稍后重试")
-                index = following[0]
-                continue
+                if following:
+                    index = following[0]
+                    continue
+                if supplement_mode:
+                    return self._empty_search_result(query, req_deadline, cache=False)
+                if failed_before:
+                    self._check_session(req_deadline)
+                    if last_error is not None:
+                        raise self._search_failure_error(last_error, supplement=False)
+                    raise ResearchError("搜索服务暂不可用或响应异常")
+                raise ResearchRateError("所有已配置搜索服务当前均处于冷却或限流状态，请稍后重试")
             with self.lock:
                 self._check_session_locked(req_deadline)
-                if self.external_remaining["search"] <= 0:
-                    if supplement_mode:
-                        return self._empty_search_result(query, req_deadline, cache=False)
-                    raise ResearchBudgetError("本阶段受控检索外部尝试已达上限")
-                external_after = self.external_remaining["search"] - 1
+                available_external = self.external_remaining["search"]
+            if available_external <= 0:
+                if supplement_mode:
+                    return self._empty_search_result(query, req_deadline, cache=False)
+                raise ResearchBudgetError("本阶段受控检索外部尝试已达上限")
+            external_after = available_external - 1
             future_available = [] if supplement_mode else [
                 j for j in range(index + 1, len(providers))
                 if not RESEARCH_COOLDOWNS.is_cooling(providers[j])
@@ -3532,10 +3551,14 @@ class ResearchSession:
             with self.lock:
                 self._check_session_locked(req_deadline)
                 if self.external_remaining["search"] <= 0:
-                    if supplement_mode:
-                        return self._empty_search_result(query, req_deadline, cache=False)
-                    raise ResearchBudgetError("本阶段受控检索外部尝试已达上限")
-                self.external_remaining["search"] -= 1
+                    exhausted = True
+                else:
+                    self.external_remaining["search"] -= 1
+                    exhausted = False
+            if exhausted:
+                if supplement_mode:
+                    return self._empty_search_result(query, req_deadline, cache=False)
+                raise ResearchBudgetError("本阶段受控检索外部尝试已达上限")
             _safe_stat(self, "bump", "search", "attempts")
             _safe_stat(self, "provider_attempt", provider)
             started = time.monotonic()
@@ -3591,6 +3614,7 @@ class ResearchSession:
                 raise self._search_failure_error(error, supplement=False)
             if self.external_remaining["search"] <= 0:
                 raise ResearchBudgetError("本阶段受控检索外部尝试已达上限")
+            last_error = error
             failed_before = True
             index = next_candidates[0]
             _safe_stat(self, "bump", "search", "fallbacks")
@@ -3630,7 +3654,8 @@ class ResearchSession:
             if self.external_remaining["fetch"] <= 0:
                 raise ResearchBudgetError("本阶段受控检索外部尝试已达上限")
             now = time.monotonic()
-            can_fallback = bool(exa_key) and self.external_remaining["fetch"] > 1 and req_deadline > now
+            can_fallback = (bool(exa_key) and not RESEARCH_COOLDOWNS.is_cooling("exa")
+                            and self.external_remaining["fetch"] > 1 and req_deadline > now)
             self.external_remaining["fetch"] -= 1
         _safe_stat(self, "bump", "fetch", "attempts")
         _safe_stat(self, "channel_attempt", "direct")
@@ -3677,11 +3702,19 @@ class ResearchSession:
             if "超时" in direct_reason:
                 raise ResearchTimeoutError(f"直连未取得有效正文（{direct_reason}）；未配置 EXA_API_KEY，无法回退")
             raise ResearchError(f"直连未取得有效正文（{direct_reason}）；未配置 EXA_API_KEY，无法回退")
+        if RESEARCH_COOLDOWNS.is_cooling("exa"):
+            raise ResearchRateError(
+                f"直连未取得有效正文（{direct_reason}）；Exa 当前处于冷却或限流状态，已跳过回退")
         with self.lock:
             self._check_session_locked(req_deadline)
-            if self.external_remaining["fetch"] <= 0:
-                raise ResearchBudgetError("本阶段受控检索外部尝试已达上限，不能回退 Exa 抓取")
-            self.external_remaining["fetch"] -= 1
+            exa_cooling = RESEARCH_COOLDOWNS.is_cooling("exa")
+            if not exa_cooling:
+                if self.external_remaining["fetch"] <= 0:
+                    raise ResearchBudgetError("本阶段受控检索外部尝试已达上限，不能回退 Exa 抓取")
+                self.external_remaining["fetch"] -= 1
+        if exa_cooling:
+            raise ResearchRateError(
+                f"直连未取得有效正文（{direct_reason}）；Exa 当前处于冷却或限流状态，已跳过回退")
         _safe_stat(self, "bump", "fetch", "attempts")
         _safe_stat(self, "channel_attempt", "exa")
         _safe_stat(self, "bump", "fetch", "fallbacks")
@@ -5244,7 +5277,7 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 
 
 def _gunzip_limited(raw, limit):
-    """流式限制解压输出，避免 gzip 炸弹一次性放大到内存。"""
+    """流式限制解压输出，避免 gzip 炸弹一次性放大到内存；拒绝未正常结束的截断流。"""
     try:
         decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
         out = decomp.decompress(raw, limit + 1)
@@ -5255,7 +5288,7 @@ def _gunzip_limited(raw, limit):
             out += decomp.flush(remaining)
     except zlib.error:
         return None
-    if len(out) > limit:
+    if len(out) > limit or not decomp.eof:
         return None
     return out
 
@@ -5336,13 +5369,18 @@ def _direct_fetch(source_url, cancelled=None, *, mode="interpretation", deadline
                     location = headers.get("Location")
                     response.close()
                     if not location:
-                        raise ResearchError(f"原文重定向缺少 Location（HTTP {status}）")
-                    current = public_source_url(urllib.parse.urljoin(current, location))
+                        raise ResearchSecurityError(f"原文重定向缺少 Location（HTTP {status}）")
+                    try:
+                        target = urllib.parse.urljoin(current, location)
+                    except (ValueError, UnicodeError):
+                        raise ResearchSecurityError("原文重定向地址无效，拒绝抓取") from None
+                    current = public_source_url(target)
                     continue
                 if status >= 400:
                     return {"ok": False, "reason": f"直连返回 HTTP {status}", "method": "direct"}
                 ctype = (headers.get("Content-Type") or "").split(";")[0].strip().lower()
                 encoding = (headers.get("Content-Encoding") or "").strip().lower()
+                expected_length = getattr(response, "length", None)
                 chunks, total = [], 0
                 while total <= INTERP_MAX_BYTES:
                     check_cancel()
@@ -5365,6 +5403,11 @@ def _direct_fetch(source_url, cancelled=None, *, mode="interpretation", deadline
                     chunks.append(chunk)
                     total += len(chunk)
                 raw = b"".join(chunks)
+                if (isinstance(expected_length, int) and expected_length > total
+                        and total <= INTERP_MAX_BYTES):
+                    return {"ok": False,
+                            "reason": "直连抓取失败：响应体截断，未完整读取",
+                            "method": "direct"}
             except (OSError, ValueError, http.client.HTTPException) as exc:
                 if cancelled and cancelled():
                     raise Cancelled()
@@ -5384,7 +5427,7 @@ def _direct_fetch(source_url, cancelled=None, *, mode="interpretation", deadline
         if encoding == "gzip":
             raw = _gunzip_limited(raw, INTERP_MAX_BYTES)
             if raw is None:
-                return {"ok": False, "reason": "原文 gzip 解压超过 2 MiB 或损坏", "method": "direct"}
+                return {"ok": False, "reason": "原文 gzip 解压超过 2 MiB、损坏或未完整结束", "method": "direct"}
         text = raw.decode("utf-8", errors="replace")
         if mode == "research":
             text_limit = RESEARCH_SNAPSHOT_MAX_BYTES

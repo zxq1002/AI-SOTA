@@ -1,6 +1,7 @@
 """受控互联网检索：宿主入口、四家搜索、预算、快照与脱敏统计回归。"""
 from contextlib import contextmanager
 import email.utils
+import gzip
 import hashlib
 import io
 import json
@@ -638,6 +639,236 @@ class SearchAdapterTest(ResearchBase):
             self.assertEqual(session.remaining, {"search": 12, "fetch": 12})
             self.assertEqual(session.external_remaining, {"search": 18, "fetch": 18})
 
+    def test_tavily_quota_http_statuses_enter_cooldown_skip_and_recover(self):
+        for code in (432, 433):
+            with self.subTest(code=code):
+                worker.RESEARCH_COOLDOWNS.clear()
+                clock = {"t": 1000.0}
+                state = {"quota": True}
+                seen = []
+                order = ["tavily", "brave"]
+
+                def responder(method, url, payload, headers, calls, code=code, state=state, seen=seen):
+                    provider = _provider_of(url)
+                    seen.append(provider)
+                    if provider == "tavily":
+                        if state["quota"]:
+                            return worker._research_http_error(code)
+                        return _result("tavily")
+                    return _result("brave")
+
+                with patch.object(worker.time, "monotonic", side_effect=lambda: clock["t"]):
+                    with self.patch_api(responder) as calls:
+                        first = self.make_session({"tavily": "t", "brave": "b"}, order=order)
+                        result = first.request("search", "quota query")
+                        self.assertEqual(result["results"][0]["title"], "brave result 1")
+                        self.assertTrue(worker.RESEARCH_COOLDOWNS.is_cooling("tavily"))
+                        self.assertGreater(worker.RESEARCH_COOLDOWNS.remaining("tavily"), 590)
+                        self.assertEqual(seen, ["tavily", "brave"])
+                        self.assertEqual(first.external_remaining["search"], 16)
+
+                        second = self.make_session({"tavily": "t", "brave": "b"}, order=order)
+                        second_result = second.request("search", "other query")
+                        self.assertEqual(second_result["results"][0]["title"], "brave result 1")
+                        self.assertEqual(seen, ["tavily", "brave", "brave"])
+
+                        clock["t"] += 601
+                        state["quota"] = False
+                        seen.clear()
+                        recovered = self.make_session({"tavily": "t", "brave": "b"}, order=order)
+                        recovered_result = recovered.request("search", "recovered query")
+                        self.assertEqual(recovered_result["results"][0]["title"], "tavily result 1")
+                        self.assertEqual(seen, ["tavily"])
+                        self.assertFalse(worker.RESEARCH_COOLDOWNS.is_cooling("tavily"))
+                        self.assertEqual(len(calls), 4)
+
+    def test_brave_and_serper_normal_empty_payloads_handle_partial_structures(self):
+        # Brave 真实零结果响应省略顶层 web 键：合法搜索结构按正常空结果处理并写空缓存。
+        brave_empty = {"type": "search", "query": {"original": "no matches"}}
+        worker.RESEARCH_COOLDOWNS.clear()
+        with self.patch_api(lambda *a: brave_empty) as calls:
+            session = self.make_session({"brave": "b"})
+            self.assertEqual(session.request("search", "no matches"), {"results": []})
+            self.assertEqual(session.request("search", "no matches"), {"results": []})
+            self.assertEqual(len(calls), 1)
+            self.assertFalse(worker.RESEARCH_COOLDOWNS.is_cooling("brave"))
+            self.assertEqual(session.search_cache["no matches"], {"results": []})
+
+        # Brave 首选正常空结果仅补查下一家一次，不穿透到第三家。
+        worker.RESEARCH_COOLDOWNS.clear()
+        def first_brave_empty(method, url, payload, headers, calls):
+            provider = _provider_of(url)
+            if provider == "brave":
+                return brave_empty
+            if provider == "serper":
+                return _result("serper")
+            raise AssertionError("正常空结果不得穿透到第三家")
+
+        with self.patch_api(first_brave_empty) as calls:
+            session = self.make_session({"serper": "s", "brave": "b", "tavily": "t"},
+                                         order=["brave", "serper", "tavily"])
+            result = session.request("search", "brave first")
+            self.assertEqual(result["results"][0]["title"], "serper result 1")
+            self.assertEqual([_provider_of(call["url"]) for call in calls], ["brave", "serper"])
+
+        # 首家空 + Brave 补查同样省略 web 空结果：双方确认正常空结果并写空缓存。
+        worker.RESEARCH_COOLDOWNS.clear()
+        def both_empty(method, url, payload, headers, calls):
+            return {"organic": []} if _provider_of(url) == "serper" else brave_empty
+
+        with self.patch_api(both_empty) as calls:
+            session = self.make_session({"serper": "s", "brave": "b"})
+            self.assertEqual(session.request("search", "both empty brave"), {"results": []})
+            self.assertEqual(session.request("search", "both empty brave"), {"results": []})
+            self.assertEqual(len(calls), 2)
+            self.assertFalse(worker.RESEARCH_COOLDOWNS.is_cooling("brave"))
+
+        # Serper 省略 organic 但保留合法 searchParameters 时按正常空结果处理。
+        worker.RESEARCH_COOLDOWNS.clear()
+        with self.patch_api(lambda *a: {"searchParameters": {"q": "empty", "num": 8}}) as calls:
+            session = self.make_session({"serper": "s"})
+            self.assertEqual(session.request("search", "empty serper"), {"results": []})
+            self.assertEqual(len(calls), 1)
+            self.assertFalse(worker.RESEARCH_COOLDOWNS.is_cooling("serper"))
+
+    def test_supplement_budget_exhausted_concurrently_returns_uncached_without_deadlock(self):
+        worker.RESEARCH_COOLDOWNS.clear()
+        shared = worker.ResearchSession.budget(4, 2)
+        session = self.make_session({"serper": "s", "brave": "b"}, shared=shared)
+        a_ready = threading.Event()
+        b_done = threading.Event()
+        original_is_cooling = worker.RESEARCH_COOLDOWNS.is_cooling
+        state = {"arm": False, "brave_calls": 0, "triggered": False}
+
+        def coordinated_is_cooling(provider, **kwargs):
+            value = original_is_cooling(provider, **kwargs)
+            if provider == "brave" and state["arm"] and not state["triggered"]:
+                state["brave_calls"] += 1
+                if state["brave_calls"] == 2:
+                    state["triggered"] = True
+                    a_ready.set()
+                    b_done.wait(2)
+            return value
+
+        def responder(method, url, payload, headers, calls):
+            provider = _provider_of(url)
+            if provider == "serper":
+                if (payload or {}).get("q") == "a query":
+                    state["arm"] = True
+                    return {"organic": []}
+                return _result("serper")
+            raise AssertionError("并发请求耗尽最后额度后不得继续补查出站")
+
+        results = {}
+        errors = []
+
+        def run_a():
+            try:
+                results["a"] = session.request("search", "a query")
+            except Exception as exc:  # noqa: BLE001 — 记录并发请求异常
+                errors.append(exc)
+
+        def run_b():
+            self.assertTrue(a_ready.wait(2))
+            try:
+                results["b"] = session.request("search", "b query")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+            finally:
+                b_done.set()
+
+        with patch.object(worker.RESEARCH_COOLDOWNS, "is_cooling", side_effect=coordinated_is_cooling), \
+                self.patch_api(responder) as calls:
+            thread_a = threading.Thread(target=run_a, daemon=True)
+            thread_b = threading.Thread(target=run_b, daemon=True)
+            thread_a.start()
+            thread_b.start()
+            thread_a.join(2)
+            thread_b.join(2)
+        self.assertFalse(thread_a.is_alive(), "争用最后外部额度时补查不得死锁")
+        self.assertFalse(thread_b.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(results["a"], {"results": []})
+        self.assertEqual(results["b"]["results"][0]["title"], "serper result 1")
+        self.assertNotIn("a query", session.search_cache)
+        self.assertIn("b query", session.search_cache)
+        self.assertEqual(len(calls), 2)
+        acquired = session.lock.acquire(timeout=0.5)
+        self.assertTrue(acquired, "清理等待会话锁不得被卡住")
+        if acquired:
+            session.lock.release()
+
+    def test_cooldown_branch_never_fakes_empty_success_and_falls_through(self):
+        # 前序供应商全部失败且下一家并发进入冷却：必须抛错，不得伪造 HTTP 200 空成功。
+        worker.RESEARCH_COOLDOWNS.clear()
+        state = {"arm": False, "brave_calls": 0, "triggered": False, "cool_tavily": True}
+        original_is_cooling = worker.RESEARCH_COOLDOWNS.is_cooling
+        original_set = worker.RESEARCH_COOLDOWNS.set
+
+        def coordinated_is_cooling(provider, **kwargs):
+            if provider == "brave" and state["arm"] and not state["triggered"]:
+                state["brave_calls"] += 1
+                if state["brave_calls"] == 2:
+                    state["triggered"] = True
+                    original_set("brave", 600)
+                    if state["cool_tavily"]:
+                        original_set("tavily", 600)
+                    return True
+            return original_is_cooling(provider, **kwargs)
+
+        def all_fail_responder(method, url, payload, headers, calls):
+            if _provider_of(url) == "serper":
+                state["arm"] = True
+                return worker._ResearchApiError("http", "搜索服务暂不可用（HTTP 502）", http_status=502)
+            raise AssertionError("冷却中的供应商不得出站")
+
+        with patch.object(worker.RESEARCH_COOLDOWNS, "is_cooling", side_effect=coordinated_is_cooling), \
+                self.patch_api(all_fail_responder) as calls:
+            failed_session = self.make_session({"serper": "s", "brave": "b", "tavily": "t"})
+            with self.assertRaises(worker.ResearchError) as error:
+                failed_session.request("search", "all failed")
+        self.assertEqual(error.exception.status, 502)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(failed_session.search_cache, {})
+        self.assertEqual(failed_session.stats.snapshot()["search"]["succeeded"], 0)
+
+        # 补查目标冷却且无后续：返回首家未缓存空结果，不误报 429。
+        worker.RESEARCH_COOLDOWNS.clear()
+        state.update(arm=False, brave_calls=0, triggered=False)
+
+        def empty_responder(method, url, payload, headers, calls):
+            if _provider_of(url) == "serper":
+                state["arm"] = True
+                return {"organic": []}
+            raise AssertionError("冷却中的补查供应商不得出站")
+
+        with patch.object(worker.RESEARCH_COOLDOWNS, "is_cooling", side_effect=coordinated_is_cooling), \
+                self.patch_api(empty_responder) as calls:
+            empty_session = self.make_session({"serper": "s", "brave": "b"})
+            self.assertEqual(empty_session.request("search", "supp cooled"), {"results": []})
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(empty_session.search_cache, {})
+
+        # 补查目标冷却但有后续非冷却供应商：顺延补查而不是提前报错。
+        worker.RESEARCH_COOLDOWNS.clear()
+        state.update(arm=False, brave_calls=0, triggered=False, cool_tavily=False)
+
+        def skip_responder(method, url, payload, headers, calls):
+            provider = _provider_of(url)
+            if provider == "serper":
+                state["arm"] = True
+                return {"organic": []}
+            if provider == "brave":
+                raise AssertionError("冷却中的供应商不得出站")
+            return _result("tavily")
+
+        with patch.object(worker.RESEARCH_COOLDOWNS, "is_cooling", side_effect=coordinated_is_cooling), \
+                self.patch_api(skip_responder) as calls:
+            skip_session = self.make_session({"serper": "s", "brave": "b", "tavily": "t"})
+            result = skip_session.request("search", "skip cooled supplement")
+        self.assertEqual(result["results"][0]["title"], "tavily result 1")
+        self.assertEqual([_provider_of(call["url"]) for call in calls], ["serper", "tavily"])
+
     def test_cache_and_empty_supplement_failure_semantics(self):
         # 单家正常空结果写入空缓存。
         with self.patch_api(lambda *a: {"organic": []}) as calls:
@@ -927,6 +1158,127 @@ class BudgetAndCancellationTest(ResearchBase):
             with self.assertRaises(worker.ResearchBudgetError):
                 session.request("search", "external three")
             self.assertEqual(len(calls), 6)
+
+    def test_revision_fetch_shared_budget_cache_and_channel_attempt_limits(self):
+        # 修订共享 fetch 逻辑上限 4：跨会话缓存命中不扣、第 5 次未缓存拒绝。
+        wd = self.fresh_wd("rev-fetch-shared")
+        direct_calls = []
+
+        def direct(url, cancelled=None, **kwargs):
+            direct_calls.append(url)
+            return {"ok": True, "url": url, "title": "原文标题",
+                    "body": f"有效正文 {url}\n", "visible_text": f"有效正文 {url}\n",
+                    "truncated": False}
+
+        shared = worker.ResearchSession.budget(worker.REVISION_RESEARCH_LIMIT,
+                                               worker.REVISION_RESEARCH_EXTERNAL_LIMIT)
+        with patch.object(worker, "_direct_fetch", side_effect=direct), \
+                self.patch_api(lambda *a: _result("serper")) as search_calls:
+            s1 = self.make_session({"serper": "s"}, shared=shared, wd=wd)
+            s2 = self.make_session({"serper": "s"}, shared=shared, wd=wd)
+            meta1 = s1.request("fetch", "https://docs.example.org/p1")
+            self.assertEqual(s2.request("fetch", "https://docs.example.org/p1"), meta1)
+            self.assertEqual(len(direct_calls), 1)
+            self.assertEqual(shared["remaining"], {"search": 4, "fetch": 3})
+            self.assertEqual(shared["external_remaining"], {"search": 6, "fetch": 5})
+            for index in (2, 3, 4):
+                s2.request("fetch", f"https://docs.example.org/p{index}")
+            self.assertEqual(len(direct_calls), 4)
+            self.assertEqual(shared["remaining"], {"search": 4, "fetch": 0})
+            self.assertEqual(shared["external_remaining"], {"search": 6, "fetch": 2})
+            with self.assertRaises(worker.ResearchBudgetError) as error:
+                s2.request("fetch", "https://docs.example.org/p5")
+            self.assertEqual(error.exception.status, 429)
+            self.assertEqual(len(direct_calls), 4)
+            self.assertEqual(s1.request("fetch", "https://docs.example.org/p1"), meta1)
+            self.assertEqual(len(direct_calls), 4, "fetch 逻辑额度耗尽后缓存仍可复用")
+            self.assertEqual(s1.request("search", "independent")["results"][0]["title"], "serper result 1")
+            self.assertEqual(shared["remaining"], {"search": 3, "fetch": 0})
+            self.assertEqual(shared["external_remaining"], {"search": 5, "fetch": 2})
+            self.assertEqual(len(search_calls), 1, "fetch 预算与 search 预算相互独立")
+
+        # 最后一次外部额度只允许直连，不得回退 Exa；成功快照耗尽后仍可缓存复用。
+        worker.RESEARCH_COOLDOWNS.clear()
+        wd_last = self.fresh_wd("last-fetch")
+        direct_last = []
+
+        def direct_ok(url, cancelled=None, **kwargs):
+            direct_last.append(url)
+            return {"ok": True, "url": url, "title": "原文", "body": "有效正文。\n",
+                    "visible_text": "有效正文。\n", "truncated": False}
+
+        with patch.object(worker, "_direct_fetch", side_effect=direct_ok), \
+                self.patch_api(lambda *a: _result("exa-contents")) as exa_calls:
+            shared_last = worker.ResearchSession.budget(1, 1)
+            session = self.make_session({"serper": "s", "exa": "e"}, shared=shared_last, wd=wd_last)
+            first_meta = session.request("fetch", "https://docs.example.org/cached")
+            self.assertEqual(session.request("fetch", "https://docs.example.org/cached"), first_meta)
+        self.assertEqual(len(direct_last), 1)
+        self.assertEqual(exa_calls, [])
+        self.assertEqual(shared_last["remaining"]["fetch"], 0)
+        self.assertEqual(shared_last["external_remaining"]["fetch"], 0)
+
+        wd_fail = self.fresh_wd("last-fetch-fail")
+        direct_fail_calls = []
+
+        def direct_fail(url, cancelled=None, **kwargs):
+            direct_fail_calls.append(url)
+            return {"ok": False, "reason": "直连返回 HTTP 403", "method": "direct"}
+
+        with patch.object(worker, "_direct_fetch", side_effect=direct_fail), \
+                self.patch_api(lambda *a: _result("exa-contents")) as exa_calls:
+            shared_one = worker.ResearchSession.budget(1, 1)
+            session = self.make_session({"serper": "s", "exa": "e"}, shared=shared_one, wd=wd_fail)
+            with self.assertRaises(worker.ResearchBudgetError) as error:
+                session.request("fetch", "https://docs.example.org/only-direct")
+            self.assertIn("不能回退 Exa", str(error.exception))
+        self.assertEqual(len(direct_fail_calls), 1)
+        self.assertEqual(exa_calls, [])
+        self.assertEqual(shared_one["remaining"]["fetch"], 0)
+        self.assertEqual(shared_one["external_remaining"]["fetch"], 0)
+        self.assertFalse((wd_fail / "sota" / "sources").exists())
+
+        # 直连失败 + Exa 回退各计一次外部尝试，达到修订 6 / r1 18 即停。
+        for logical, external in ((worker.REVISION_RESEARCH_LIMIT, worker.REVISION_RESEARCH_EXTERNAL_LIMIT),
+                                  (worker.RESEARCH_LOGICAL_LIMIT, worker.RESEARCH_EXTERNAL_LIMIT)):
+            with self.subTest(external=external):
+                worker.RESEARCH_COOLDOWNS.clear()
+                wd_ext = self.fresh_wd(f"fetch-ext-{external}")
+                shared_ext = worker.ResearchSession.budget(logical, external)
+                direct_ext = []
+
+                def direct_ext_fail(url, cancelled=None, **kwargs):
+                    direct_ext.append(url)
+                    return {"ok": False, "reason": "直连返回 HTTP 403", "method": "direct"}
+
+                def exa_fail(method, url, payload, headers, calls):
+                    return worker._ResearchApiError("http", "Exa 暂时不可用（HTTP 502）", http_status=502)
+
+                with patch.object(worker, "_direct_fetch", side_effect=direct_ext_fail), \
+                        self.patch_api(exa_fail) as exa_calls:
+                    session = self.make_session({"serper": "s", "exa": "e"},
+                                                shared=shared_ext, wd=wd_ext)
+                    failures = external // 2
+                    for index in range(failures):
+                        with self.assertRaises(worker.ResearchError):
+                            session.request("fetch", f"https://docs.example.org/f{index}")
+                    self.assertEqual(len(direct_ext), failures)
+                    self.assertEqual(len(exa_calls), failures)
+                    self.assertEqual(shared_ext["external_remaining"]["fetch"], 0)
+                    self.assertEqual(shared_ext["remaining"]["fetch"], logical - failures)
+                    self.assertEqual(shared_ext["remaining"]["search"], logical)
+                    self.assertEqual(shared_ext["external_remaining"]["search"], external)
+                    with self.assertRaises(worker.ResearchBudgetError) as error:
+                        session.request("fetch", "https://docs.example.org/after-ext")
+                    self.assertEqual(error.exception.status, 429)
+                    self.assertEqual(len(direct_ext), failures)
+                    self.assertEqual(len(exa_calls), failures)
+                    self.assertFalse((wd_ext / "sota" / "sources").exists())
+                    stats = session.stats.snapshot()["fetch"]
+                    self.assertEqual(stats["attempts"], external)
+                    self.assertEqual(stats["fallbacks"], failures)
+                    self.assertEqual(stats["channels"]["direct"]["attempts"], failures)
+                    self.assertEqual(stats["channels"]["exa"]["attempts"], failures)
 
     def test_revision_host_shares_quota_across_attempts_and_logs_sanitized_stats(self):
         host = self.home / "fake-revision-host"
@@ -1320,6 +1672,265 @@ class FetchAndSnapshotTest(ResearchBase):
         self.assertEqual((stats["attempts"], stats["succeeded"], stats["fallbacks"], stats["snapshots"]), (2, 1, 1, 1))
         self.assertEqual(stats["channels"]["direct"]["succeeded"], 0)
         self.assertEqual(stats["channels"]["exa"]["succeeded"], 1)
+
+    def test_fetch_exa_contents_respects_cooldown_and_recovers(self):
+        worker.RESEARCH_COOLDOWNS.clear()
+        wd = self.fresh_wd("exa-cool")
+        clock = {"t": 1000.0}
+        state = {"exa": "auth"}
+        direct_calls = []
+        url1 = "https://example.com/notice"
+        url2 = "https://example.com/second"
+
+        def direct(url, cancelled=None, **kwargs):
+            direct_calls.append(url)
+            return {"ok": False, "reason": "直连返回 HTTP 403", "method": "direct"}
+
+        def responder(method, url, payload, headers, calls):
+            if state["exa"] == "auth":
+                return worker._ResearchApiError("auth", "Exa 鉴权不可用（HTTP 401）", http_status=401)
+            return _result("exa-contents", url=url1, snippet="恢复后的有效正文。")
+
+        with patch.object(worker.time, "monotonic", side_effect=lambda: clock["t"]), \
+                patch.object(worker, "_direct_fetch", side_effect=direct), \
+                self.patch_api(responder) as calls:
+            session = self.make_session({"serper": "s", "exa": "e"}, wd=wd)
+            with self.assertRaises(worker.ResearchError):
+                session.request("fetch", url1)
+            self.assertTrue(worker.RESEARCH_COOLDOWNS.is_cooling("exa"))
+            self.assertEqual([_provider_of(call["url"]) for call in calls], ["exa-contents"])
+            self.assertEqual(session.external_remaining["fetch"], 16)
+
+            with self.assertRaises(worker.ResearchError) as skipped:
+                session.request("fetch", url2)
+            self.assertIn("冷却", str(skipped.exception))
+            self.assertIn("跳过", str(skipped.exception))
+            self.assertEqual(len(direct_calls), 2, "冷却期间仍保留直连能力")
+            self.assertEqual([_provider_of(call["url"]) for call in calls], ["exa-contents"])
+            self.assertEqual(session.external_remaining["fetch"], 15,
+                             "冷却期间跳过 Exa 不得扣减其外部尝试")
+            self.assertFalse((wd / "sota" / "sources").exists())
+            stats = session.stats.snapshot()["fetch"]
+            self.assertEqual(stats["attempts"], 3)
+            self.assertEqual(stats["fallbacks"], 1)
+            self.assertEqual(stats["channels"]["direct"]["attempts"], 2)
+            self.assertEqual(stats["channels"]["exa"]["attempts"], 1)
+
+            clock["t"] += 601
+            state["exa"] = "ok"
+            recovered = self.make_session({"serper": "s", "exa": "e"}, wd=wd)
+            meta = recovered.request("fetch", url1)
+            self.assertEqual(meta["method"], "exa")
+            self.assertEqual(meta["url"], url1)
+            self.assertEqual(len(direct_calls), 3)
+            self.assertEqual([_provider_of(call["url"]) for call in calls],
+                             ["exa-contents", "exa-contents"])
+            self.assertEqual(recovered.external_remaining["fetch"], 16,
+                             "冷却到期后回退重新扣减逻辑与外部尝试")
+            self.assertTrue((wd / meta["path"]).is_file())
+
+        # 搜索已将 Exa 标记冷却时，直连失败同样跳过 Exa 回退。
+        worker.RESEARCH_COOLDOWNS.clear()
+        worker.RESEARCH_COOLDOWNS.set("exa", 600)
+        wd_search = self.fresh_wd("exa-cool-search")
+        with patch.object(worker, "_direct_fetch", return_value={
+                "ok": False, "reason": "直连返回 HTTP 403", "method": "direct"}), \
+                self.patch_api(lambda *a: _result("exa-contents")) as calls:
+            session = self.make_session({"serper": "s", "exa": "e"}, wd=wd_search)
+            with self.assertRaises(worker.ResearchError) as skipped:
+                session.request("fetch", url1)
+        self.assertIn("冷却", str(skipped.exception))
+        self.assertEqual(calls, [])
+        self.assertEqual(session.external_remaining["fetch"], 17)
+        self.assertFalse((wd_search / "sota" / "sources").exists())
+
+    def test_direct_fetch_rejects_incomplete_http_and_truncated_gzip(self):
+        if not shutil.which("openssl"):
+            return
+        certs = tempfile.TemporaryDirectory()
+        self.addCleanup(certs.cleanup)
+        cert = Path(certs.name) / "cert.pem"
+        key = Path(certs.name) / "key.pem"
+        config = Path(certs.name) / "openssl.cnf"
+        config.write_text("[req]\ndistinguished_name=dn\nx509_extensions=extensions\n"
+                          "[dn]\n[extensions]\nsubjectAltName=DNS:example.com\n"
+                          "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,digitalSignature,keyCertSign\n"
+                          "subjectKeyIdentifier=hash\n")
+        subprocess.run(["openssl", "req", "-x509", "-nodes", "-newkey", "rsa:2048",
+                        "-keyout", str(key), "-out", str(cert), "-days", "1",
+                        "-subj", "/CN=example.com", "-config", str(config)],
+                       check=True, capture_output=True)
+        server_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server_tls.load_cert_chain(cert, key)
+        client_tls = ssl.create_default_context(cafile=str(cert))
+        fetch_url = "https://example.com/notice"
+        html = ("<html><head><title>API 停用公告</title></head><body>"
+                "<article><h1>API v2 停用公告</h1><p>API v2 将于 2027 年 1 月 1 日停用。</p></article>"
+                "</body></html>")
+
+        def start_server(response_bytes):
+            listener = socket.create_server(("127.0.0.1", 0))
+
+            def serve():
+                try:
+                    with listener.accept()[0] as raw:
+                        raw.settimeout(2)
+                        with server_tls.wrap_socket(raw, server_side=True) as conn:
+                            request = b""
+                            while b"\r\n\r\n" not in request:
+                                chunk = conn.recv(4096)
+                                if not chunk:
+                                    return
+                                request += chunk
+                            conn.sendall(response_bytes)
+                except OSError:
+                    return
+
+            thread = threading.Thread(target=serve, daemon=True)
+            thread.start()
+            self.addCleanup(listener.close)
+            self.addCleanup(thread.join, 2)
+            port = listener.getsockname()[1]
+
+            class LocalConnection(worker._PinnedHTTPSConnection):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, **kwargs)
+                    self.port = port
+                    self._context = client_tls
+
+            return LocalConnection
+
+        plain = html.encode("utf-8")
+        truncated_http = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "
+                          + str(len(plain) + 400).encode() + b"\r\nConnection: close\r\n\r\n" + plain)
+        gzip_body = gzip.compress(plain)[:-4]
+        truncated_gzip = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\n"
+                          b"Content-Length: " + str(len(gzip_body)).encode()
+                          + b"\r\nConnection: close\r\n\r\n" + gzip_body)
+
+        for label, response_bytes, direct_needle in (("http", truncated_http, "截断"),
+                                                     ("gzip", truncated_gzip, "gzip")):
+            with self.subTest(kind=label):
+                connection = start_server(response_bytes)
+                with patch.object(worker, "_resolve_public_ips", return_value=["127.0.0.1"]), \
+                        patch.object(worker, "_PinnedHTTPSConnection", connection), \
+                        patch.object(worker, "INTERP_FETCH_TIMEOUT", 2):
+                    result = worker._direct_fetch(fetch_url, mode="research")
+                self.assertFalse(result["ok"], result)
+                self.assertIn(direct_needle, result["reason"])
+
+                # 无 Exa 时不写快照，并返回明确失败。
+                worker.RESEARCH_COOLDOWNS.clear()
+                wd = self.fresh_wd("incomplete-no-exa-" + label)
+                connection = start_server(response_bytes)
+                with patch.object(worker, "_resolve_public_ips", return_value=["127.0.0.1"]), \
+                        patch.object(worker, "_PinnedHTTPSConnection", connection), \
+                        patch.object(worker, "INTERP_FETCH_TIMEOUT", 2):
+                    session = self.make_session({"serper": "s"}, wd=wd)
+                    with self.assertRaisesRegex(worker.ResearchError, "未配置 EXA_API_KEY"):
+                        session.request("fetch", fetch_url)
+                self.assertFalse((wd / "sota" / "sources").exists())
+                self.assertEqual(session.snapshots, {})
+
+                # 有 Exa 时可回退并生成有效快照。
+                worker.RESEARCH_COOLDOWNS.clear()
+                wd_exa = self.fresh_wd("incomplete-exa-" + label)
+                connection = start_server(response_bytes)
+                with patch.object(worker, "_resolve_public_ips", return_value=["127.0.0.1"]), \
+                        patch.object(worker, "_PinnedHTTPSConnection", connection), \
+                        patch.object(worker, "INTERP_FETCH_TIMEOUT", 2), \
+                        self.patch_api(lambda *a: _result("exa-contents", url=fetch_url,
+                                                          snippet="Exa 回退取得的完整说明。")) as calls:
+                    session = self.make_session({"serper": "s", "exa": "e"}, wd=wd_exa)
+                    meta = session.request("fetch", fetch_url)
+                self.assertEqual(meta["method"], "exa")
+                self.assertEqual(len(calls), 1)
+                self.assertTrue((wd_exa / meta["path"]).is_file())
+
+    def test_direct_fetch_redirect_parse_and_security_failures_never_fall_back_to_exa(self):
+        if not shutil.which("openssl"):
+            return
+        certs = tempfile.TemporaryDirectory()
+        self.addCleanup(certs.cleanup)
+        cert = Path(certs.name) / "cert.pem"
+        key = Path(certs.name) / "key.pem"
+        config = Path(certs.name) / "openssl.cnf"
+        config.write_text("[req]\ndistinguished_name=dn\nx509_extensions=extensions\n"
+                          "[dn]\n[extensions]\nsubjectAltName=DNS:example.com\n"
+                          "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,digitalSignature,keyCertSign\n"
+                          "subjectKeyIdentifier=hash\n")
+        subprocess.run(["openssl", "req", "-x509", "-nodes", "-newkey", "rsa:2048",
+                        "-keyout", str(key), "-out", str(cert), "-days", "1",
+                        "-subj", "/CN=example.com", "-config", str(config)],
+                       check=True, capture_output=True)
+        server_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server_tls.load_cert_chain(cert, key)
+        client_tls = ssl.create_default_context(cafile=str(cert))
+        fetch_url = "https://example.com/notice"
+        real_resolve = worker._resolve_public_ips
+
+        def start_server(location):
+            response_bytes = (b"HTTP/1.1 302 Found\r\nLocation: " + location
+                              + b"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            listener = socket.create_server(("127.0.0.1", 0))
+
+            def serve():
+                try:
+                    with listener.accept()[0] as raw:
+                        raw.settimeout(2)
+                        with server_tls.wrap_socket(raw, server_side=True) as conn:
+                            request = b""
+                            while b"\r\n\r\n" not in request:
+                                chunk = conn.recv(4096)
+                                if not chunk:
+                                    return
+                                request += chunk
+                            conn.sendall(response_bytes)
+                except OSError:
+                    return
+
+            thread = threading.Thread(target=serve, daemon=True)
+            thread.start()
+            self.addCleanup(listener.close)
+            self.addCleanup(thread.join, 2)
+            port = listener.getsockname()[1]
+
+            class LocalConnection(worker._PinnedHTTPSConnection):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, **kwargs)
+                    self.port = port
+                    self._context = client_tls
+
+            return LocalConnection
+
+        def private_resolver(host):
+            if host == "example.com":
+                return ["127.0.0.1"]
+            with patch.object(worker.socket, "getaddrinfo", return_value=[
+                    (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("10.0.0.8", 443))]):
+                return real_resolve(host)
+
+        cases = (
+            ("invalid-location", b"http://[::1", None),
+            ("non-https", b"http://example.com/next", None),
+            ("private-ip", b"https://private.example/next", private_resolver),
+        )
+        for label, location, resolver in cases:
+            with self.subTest(kind=label):
+                worker.RESEARCH_COOLDOWNS.clear()
+                wd = self.fresh_wd("redirect-" + label)
+                connection = start_server(location)
+                with patch.object(worker, "_resolve_public_ips", side_effect=resolver or (
+                        lambda host: ["127.0.0.1"])), \
+                        patch.object(worker, "_PinnedHTTPSConnection", connection), \
+                        patch.object(worker, "INTERP_FETCH_TIMEOUT", 2), \
+                        self.patch_api(lambda *a: _result("exa-contents", url=fetch_url)) as calls:
+                    session = self.make_session({"serper": "s", "exa": "e"}, wd=wd)
+                    with self.assertRaises(worker.ResearchSecurityError):
+                        session.request("fetch", fetch_url)
+                self.assertEqual(calls, [])
+                self.assertFalse((wd / "sota" / "sources").exists())
+                self.assertEqual(session.snapshots, {})
 
     def test_fetch_failure_security_and_invalid_exa_never_fallback_or_write(self):
         # 无 Exa Key 且直连失败。
