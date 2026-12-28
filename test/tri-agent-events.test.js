@@ -393,7 +393,7 @@ def serve(sock_path, deny=False):
                 msg = json.loads(line.decode())
                 if msg["type"] == "handshake":
                     if deny:
-                        conn.sendall((json.dumps({"type": "handshake", "ok": False, "category": "ADMISSION_DENIED"}) + "\\n").encode())
+                        conn.sendall((json.dumps({"type": "handshake", "ok": False, "category": "ADMISSION_DENIED", "error": "GitHub Actions REST 返回 HTTP 503 token=ghp_1234567890abcdefghij"}) + "\\n").encode())
                         conn.close()
                         srv.close()
                         return
@@ -512,6 +512,10 @@ assert stats["pending_count"] == 1 and stats["calls"] == 3 and stats["verify_sna
   assert.equal(evFallback.outcome, 'skipped');
   assert.equal(evFallback.detail.stats_status, 'fallback_plain');
   assert.equal(evFallback.detail.calls, null);
+  assert.match(evFallback.detail.admission_error, /GitHub Actions REST 返回 HTTP 503/);
+  assert.ok(evFallback.detail.admission_error.includes('[已脱敏]'), evFallback.detail.admission_error);
+  assert.ok(!JSON.stringify(evFallback).includes('ghp_1234567890abcdefghij'));
+  assert.match(formatEventSummaryMarkdown([evFallback]), /宿主诊断=GitHub Actions REST 返回 HTTP 503/);
 
   const evMissing = buildSelftestEventFromFile(join(dir, 'missing.json'), { stage: 'build', issue: 304, builder: 'opencode', run_id: 14, run_attempt: 1 }, { expected: true });
   assert.equal(evMissing.outcome, 'collection_failed');
@@ -941,6 +945,8 @@ test('自测摘要区分准入降级、零调用和超时后的末次成功，�
   }
   assert.match(render({ status: 'fallback_plain', fallback_reason: 'WORKFLOW_DIGEST_MISMATCH' }), /未执行自测.*工作流摘要不匹配/);
   assert.doesNotMatch(render({ status: 'fallback_plain', fallback_reason: 'untrusted_input' }), /untrusted_input/);
+  assert.match(render({ status: 'fallback_plain', fallback_reason: 'ADMISSION_UNAVAILABLE', admission_error: 'GitHub Actions REST 返回 HTTP 503' }),
+    /未执行自测.*宿主诊断=GitHub Actions REST 返回 HTTP 503/);
   assert.match(render({ status: 'no_calls' }), /未执行自测/);
   assert.match(render({ status: 'ok', calls: 8, pass_count: 7, timeout_count: 1, pending_count: 1,
     verify_snapshot: 'MATCH', last_category: 'PASS' }), /超时 1 次.*待复核 1 项.*末次快照=匹配.*pass=7/);

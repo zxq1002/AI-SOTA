@@ -2460,6 +2460,11 @@ srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 srv.bind(sock_path)
 srv.listen(4)
 categories = ["WORKFLOW_DIGEST_MISMATCH", "ADMISSION_DENIED", "WORKFLOW_DIGEST_MISMATCH"]
+errors = [
+    "GitHub Actions REST 返回 HTTP 503 token=ghp_1234567890abcdefghij ::error::注入",
+    "受控入口拒绝",
+    "无法从 raw 获取可信 workflow 定义 (HTTP 502)",
+]
 stop = threading.Event()
 def serve():
     idx = 0
@@ -2472,8 +2477,9 @@ def serve():
         with conn:
             conn.recv(4096)
             cat = categories[idx]
+            err = errors[idx]
             idx += 1
-            conn.sendall((json.dumps({"type": "handshake", "ok": False, "category": cat}) + "\\n").encode())
+            conn.sendall((json.dumps({"type": "handshake", "ok": False, "category": cat, "error": err}) + "\\n").encode())
 t = threading.Thread(target=serve, daemon=True)
 t.start()
 
@@ -2487,8 +2493,13 @@ rc_oc = mod.run_opencode_with_session(
     stats_out=stats_oc, require_admission=True,
 )
 assert rc_oc == 12, rc_oc
-assert json.load(open(stats_oc))["fallback_reason"] == "WORKFLOW_DIGEST_MISMATCH"
-assert "WORKFLOW_DIGEST_MISMATCH" in open(log_oc, encoding="utf-8").read()
+stats_oc_data = json.load(open(stats_oc))
+assert stats_oc_data["fallback_reason"] == "WORKFLOW_DIGEST_MISMATCH"
+assert "[已脱敏]" in stats_oc_data["admission_error"] and "ghp_" not in stats_oc_data["admission_error"]
+assert "::error::" not in stats_oc_data["admission_error"], stats_oc_data
+log_oc_text = open(log_oc, encoding="utf-8").read()
+assert "WORKFLOW_DIGEST_MISMATCH" in log_oc_text and "宿主诊断：" in log_oc_text
+assert "ghp_" not in log_oc_text and "::error::" not in log_oc_text
 
 stats_cx = os.path.join(${JSON.stringify(dir)}, "stats-cx.json")
 rc_cx = mod.run_codex_with_session(
@@ -2512,7 +2523,9 @@ rc_agy = mod.run_antigravity_with_session(
     stats_out=stats_agy, require_admission=True,
 )
 assert rc_agy == 12, rc_agy
-assert json.load(open(stats_agy))["fallback_reason"] == "WORKFLOW_DIGEST_MISMATCH"
+stats_agy_data = json.load(open(stats_agy))
+assert stats_agy_data["fallback_reason"] == "WORKFLOW_DIGEST_MISMATCH"
+assert stats_agy_data["admission_error"] == "无法从 raw 获取可信 workflow 定义 (HTTP 502)"
 
 stats_missing = os.path.join(${JSON.stringify(dir)}, "stats-missing.json")
 rc_missing = mod.run_opencode_with_session(
@@ -2542,6 +2555,8 @@ srv.close()
   const pyRes = spawnSync('python3', ['-I', '-B', '-c', pyTest, SESSION_SCRIPT], { encoding: 'utf8', timeout: 20000 });
   assert.equal(pyRes.status, 0, pyRes.stderr);
   assert.match(pyRes.stderr, /category=WORKFLOW_DIGEST_MISMATCH.*已中止启动 Builder/);
+  assert.match(pyRes.stderr, /宿主诊断：GitHub Actions REST 返回 HTTP 503/);
+  assert.ok(!pyRes.stderr.includes('ghp_1234567890abcdefghij'), '宿主诊断不得泄漏原始令牌');
   assert.equal(existsSync(marker), false, '严格准入被拒时不得启动任何 Builder CLI');
 
   // 2) run-agent.sh 端到端：--builder-test-require-admission 在无桥接脚本或无控制面时仍以 12 阻断

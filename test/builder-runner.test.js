@@ -263,6 +263,66 @@ with tempfile.TemporaryDirectory(prefix="ast-adm-") as tmp:
         except mod.WrapperError as exc:
             assert exc.category == expected_cat, f"{sc}: {exc.category} != {expected_cat}"
 
+    # 握手阶段瞬态故障：REST/raw 5xx 与网络超时各重试一次，持续失败仍 Fail-Closed
+    state.update({"scenario": "ok", "rest_calls": 0, "jobs_poll": 0, "remaining": 60})
+    sleeps = []
+    transient_once = {"used": False}
+    def raw_503_once(url, *, accept="", timeout=10.0, max_bytes=1024):
+        if url.startswith("https://raw.githubusercontent.com/") and not transient_once["used"]:
+            transient_once["used"] = True
+            return mod.HttpResponse(503, {}, b"")
+        return fake_http(url, accept=accept, timeout=timeout, max_bytes=max_bytes)
+    adm = mod.verify_handshake_admission(
+        {"type": "handshake", "run_id": 9001, "run_attempt": 1}, cfg, http_get=raw_503_once,
+        wall_now=lambda: datetime(2026, 12, 15, 1, 6, 0, tzinfo=timezone.utc), sleep_fn=sleeps.append,
+    )
+    assert adm.stage == "build" and transient_once["used"] and len(sleeps) == 1, sleeps
+
+    state.update({"scenario": "ok", "rest_calls": 0, "jobs_poll": 0, "remaining": 60})
+    sleeps = []
+    transient_once = {"used": False}
+    def run_503_once(url, *, accept="", timeout=10.0, max_bytes=1024):
+        if "/actions/runs/" in url and "/attempts/" not in url and not transient_once["used"]:
+            transient_once["used"] = True
+            return mod.HttpResponse(503, {}, b"")
+        return fake_http(url, accept=accept, timeout=timeout, max_bytes=max_bytes)
+    adm = mod.verify_handshake_admission(
+        {"type": "handshake", "run_id": 9001, "run_attempt": 1}, cfg, http_get=run_503_once,
+        wall_now=lambda: datetime(2026, 12, 15, 1, 6, 0, tzinfo=timezone.utc), sleep_fn=sleeps.append,
+    )
+    assert adm.stage == "build" and adm.rest_calls == 4 and len(sleeps) == 1, (adm.rest_calls, sleeps)
+
+    state.update({"scenario": "ok", "rest_calls": 0, "jobs_poll": 0, "remaining": 60})
+    sleeps = []
+    transient_once = {"used": False}
+    def timeout_once(url, *, accept="", timeout=10.0, max_bytes=1024):
+        if "/attempts/" in url and not transient_once["used"]:
+            transient_once["used"] = True
+            raise mod.WrapperError("ADMISSION_UNAVAILABLE", "HTTPS 请求失败: TimeoutError")
+        return fake_http(url, accept=accept, timeout=timeout, max_bytes=max_bytes)
+    adm = mod.verify_handshake_admission(
+        {"type": "handshake", "run_id": 9001, "run_attempt": 1}, cfg, http_get=timeout_once,
+        wall_now=lambda: datetime(2026, 12, 15, 1, 6, 0, tzinfo=timezone.utc), sleep_fn=sleeps.append,
+    )
+    assert adm.stage == "build" and len(sleeps) == 1, sleeps
+
+    state.update({"scenario": "ok", "rest_calls": 0, "jobs_poll": 0, "remaining": 60})
+    sleeps = []
+    attempts = {"n": 0}
+    def always_503(url, *, accept="", timeout=10.0, max_bytes=1024):
+        if "/actions/runs/" in url and "/attempts/" not in url:
+            attempts["n"] += 1
+            return mod.HttpResponse(503, {}, b"")
+        return fake_http(url, accept=accept, timeout=timeout, max_bytes=max_bytes)
+    try:
+        mod.verify_handshake_admission(
+            {"type": "handshake", "run_id": 9001, "run_attempt": 1}, cfg, http_get=always_503,
+            wall_now=lambda: datetime(2026, 12, 15, 1, 6, 0, tzinfo=timezone.utc), sleep_fn=sleeps.append,
+        )
+        raise AssertionError("持续 503 必须拒绝准入")
+    except mod.WrapperError as exc:
+        assert exc.category == "ADMISSION_UNAVAILABLE" and attempts["n"] == 2 and len(sleeps) == 1, (exc.category, attempts, sleeps)
+
     # Slice 3：按 enabled_seats 白名单匹配 Codex/Antigravity 席位步骤，未开放席位继续拒绝
     import dataclasses
     for scenario, allowed_seats, denied_seats, expected_builder, expected_stage in [
@@ -1036,6 +1096,9 @@ with tempfile.TemporaryDirectory(prefix="ast-exec-", dir="/tmp") as tmp:
         assert eng_live.serve_connection(inp, io.BytesIO(), peer) == 1
     refused = json.loads(journal.getvalue())
     assert refused["category"] == "RATE_LIMITED" and refused["rest_calls"] == 1 and refused["rate_remaining"] == 0
+    assert "触发匿名 GitHub REST 限流" in refused.get("error", ""), refused
+    summary = mod._audit_error_summary("失败 token=ghp_1234567890abcdefghij ::error::注入\\n第二行")
+    assert "ghp_" not in summary and "[已脱敏]" in summary and "\\n" not in summary and "::error::" not in summary, summary
 
 print("EXECUTION_AND_LEDGER_OK")
 `;
