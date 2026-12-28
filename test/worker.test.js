@@ -16,9 +16,7 @@ const pythonProbe = spawnSync('python3', ['-c', 'import sys; print(sys.executabl
 const hasPython = pythonProbe.status === 0;
 const pythonBin = hasPython ? pythonProbe.stdout.trim() : 'python3';
 const tmp = mkdtempSync(join(tmpdir(), 'report-worker-'));
-const cleanups = [];
-after(async () => {
-  for (const fn of cleanups.reverse()) await fn();
+after(() => {
   rmSync(tmp, { recursive: true, force: true });
 });
 
@@ -36,9 +34,9 @@ test('执行器翻译解读回传：400 禁图直接失败，422 格式错误可
   assert.equal(r.status, 0, r.stderr || r.stdout);
 });
 
-test('端到端：翻译解读禁图 400 只调用一次模型并落库失败，格式 422 返工后成功入库', { skip: !hasPython && '未安装 python3', timeout: 60000 }, async () => {
+test('端到端：翻译解读禁图 400 只调用一次模型并落库失败，格式 422 返工后成功入库', { skip: !hasPython && '未安装 python3', timeout: 60000 }, async (t) => {
   const runCase = async (name, mode, expectedStatus, expectedCalls) => {
-    const s = await setup(`interp-${name}`);
+    const s = await setup(`interp-${name}`, t);
     s.app.topics.cancel(s.topicId, 'test');
     const topicId = createInterpTopic(s);
     writeInterpClaude(join(s.bin, 'claude'), mode, s.log);
@@ -217,7 +215,8 @@ json.dump(res, open(os.path.join(d, "sota", "stages", stage + ".json"), "w"), en
 print(json.dumps({"type": "result", "is_error": False, "result": "ok"}))
 `;
 
-async function setup(name) {
+async function setup(name, t) {
+  assert.ok(t && typeof t.after === 'function', 'setup 必须接收 node:test 用例上下文以注册用例级清理');
   const dir = join(tmp, name);
   const home = join(dir, 'home');
   const discussHome = join(dir, 'discuss-home');
@@ -234,11 +233,46 @@ async function setup(name) {
     db, mailer: { send: async () => {} },
   });
   await app.listen({ port: 0, host: '127.0.0.1' });
-  cleanups.push(async () => { await app.close(); db.close(); });
   const { topic } = app.topics.create({ title: '端到端议题', body: '说明', email: 'e2e@example.com' });
   db.run("UPDATE topics SET status = 'pending' WHERE id = :id", { id: topic.id });
   app.topics.approve(topic.id, 'test');
-  return { app, db, topicId: topic.id, home, discussHome, bin, log: join(dir, 'stages.log') };
+  const s = {
+    app, db, topicId: topic.id, home, discussHome, bin, log: join(dir, 'stages.log'),
+    cleanups: [],
+    addCleanup(fn) { s.cleanups.push(fn); },
+  };
+  // 用例结束即释放该用例的常驻 worker、Fastify 服务与内存 SQLite，避免十余个 Python 进程同时存活耗尽容器内存。
+  t.after(async () => {
+    try {
+      for (const fn of s.cleanups.reverse()) await fn();
+    } finally {
+      try {
+        await app.close();
+      } finally {
+        db.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+  return s;
+}
+
+// 终止子进程并等待其真正退出，避免旧 worker 残留到后续用例。
+function stopProcess(proc) {
+  if (proc.exitCode !== null || proc.signalCode !== null) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL');
+    }, 5000);
+    proc.once('exit', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+    if (!proc.kill('SIGTERM')) {
+      clearTimeout(timer);
+      resolve();
+    }
+  });
 }
 
 function startWorker(s, extraEnv = {}) {
@@ -254,7 +288,7 @@ function startWorker(s, extraEnv = {}) {
   let out = '';
   proc.stdout.on('data', (b) => { out += b; });
   proc.stderr.on('data', (b) => { out += b; });
-  cleanups.push(() => { if (proc.exitCode === null) proc.kill('SIGTERM'); });
+  s.addCleanup(() => stopProcess(proc));
   return { proc, output: () => out };
 }
 
@@ -336,7 +370,7 @@ w.run_topic(topic, generation=res.get('maintenanceGeneration'), lease_token=res.
   let out = '';
   proc.stdout.on('data', (b) => { out += b; });
   proc.stderr.on('data', (b) => { out += b; });
-  cleanups.push(() => { if (proc.exitCode === null) proc.kill('SIGTERM'); });
+  s.addCleanup(() => stopProcess(proc));
   return { proc, output: () => out };
 }
 
@@ -371,8 +405,8 @@ print(json.dumps({'is_error': False, 'result': text}, ensure_ascii=False))
   chmodSync(bin, 0o755);
 }
 
-test('端到端：报告再次审议把完整快照交给各阶段，通过后更新原报告', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async () => {
-  const s = await setup('report-review');
+test('端到端：报告再次审议把完整快照交给各阶段，通过后更新原报告', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async (t) => {
+  const s = await setup('report-review', t);
   s.app.topics.cancel(s.topicId, 'test');
   const raw = '# 测试报告\n\n> 版本：v2.3\n\n原报告正文。';
   const seed = s.app.store.createDraft({ raw, sourceName: '测试报告-v2.3.md', overrides: { target: 'new' }, actor: 'test' });
@@ -399,8 +433,8 @@ test('端到端：报告再次审议把完整快照交给各阶段，通过后�
   assert.equal(s.db.get('SELECT COUNT(*) AS n FROM reports').n, 1);
 });
 
-test('端到端：领取议题、按阶段推进、第 4 轮按需跳过、上传终稿', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async () => {
-  const s = await setup('ok');
+test('端到端：领取议题、按阶段推进、第 4 轮按需跳过、上传终稿', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async (t) => {
+  const s = await setup('ok', t);
   const w = startWorker(s);
   const done = await waitFor(() => s.db.get("SELECT * FROM topics WHERE id = :id AND status = 'completed'", { id: s.topicId }));
   assert.ok(done, `讨论未完成：\n${w.output()}`);
@@ -438,8 +472,8 @@ test('端到端：领取议题、按阶段推进、第 4 轮按需跳过、上�
   assert.equal(JSON.parse(hb).agents.claude, '9.9.9');
 });
 
-test('端到端：阶段结束前刷新活动与工具耗时，活动不包含命令和正文', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async () => {
-  const s = await setup('activity');
+test('端到端：阶段结束前刷新活动与工具耗时，活动不包含命令和正文', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async (t) => {
+  const s = await setup('activity', t);
   const w = startWorker(s, { FAKE_ACTIVITY_STAGE: 'r1', WORKER_ACTIVITY_REPORT_SEC: '1', WORKER_HEARTBEAT_SEC: '1' });
   const progress = await waitFor(() => {
     const t = s.db.get('SELECT status, progress FROM topics WHERE id = :id', { id: s.topicId });
@@ -464,8 +498,8 @@ test('端到端：阶段结束前刷新活动与工具耗时，活动不包含�
   }), '完成后清除活动快照');
 });
 
-test('端到端：阶段连续失败后重排续做沿用冻结宿主且告警与归档口径一致', { skip: !hasPython && '未安装 python3', timeout: 45000 }, async () => {
-  const s = await setup('fail');
+test('端到端：阶段连续失败后重排续做沿用冻结宿主且告警与归档口径一致', { skip: !hasPython && '未安装 python3', timeout: 45000 }, async (t) => {
+  const s = await setup('fail', t);
   activateV2(s, { hostModel: 'claude-sonnet-5-5', hostEffort: 'high' });
   let w = startWorker(s, { FAKE_FAIL_STAGE: 'r2', CLAUDE_HOST_MODEL: 'claude-opus-5-5' });
   const failed = await waitFor(() => s.db.get("SELECT * FROM topics WHERE id = :id AND status = 'failed'", { id: s.topicId }));
@@ -512,8 +546,8 @@ test('端到端：阶段连续失败后重排续做沿用冻结宿主且告警�
   }
 });
 
-test('端到端：r4 实质异议重排先修订证据，再复核并终审', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async () => {
-  const s = await setup('r4-resume');
+test('端到端：r4 实质异议重排先修订证据，再复核并终审', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async (t) => {
+  const s = await setup('r4-resume', t);
   const first = startWorker(s, { FAKE_R4_BLOCK: '1' });
   assert.ok(await waitFor(() => s.app.topics.get(s.topicId).status === 'failed'), first.output());
   const last = s.app.topics.events(s.topicId, { includeInternal: true }).findLast((e) => e.kind === 'review-blocked');
@@ -528,8 +562,8 @@ test('端到端：r4 实质异议重排先修订证据，再复核并终审', { 
   assert.deepEqual(readFileSync(s.log, 'utf8').trim().split('\n'), ['resume-r4', 'r4', 'rev4', 'final']);
 });
 
-test('端到端：按讨论组额度检查脚本的结论等待并展示状态，恢复后继续', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async () => {
-  const s = await setup('preflight');
+test('端到端：按讨论组额度检查脚本的结论等待并展示状态，恢复后继续', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async (t) => {
+  const s = await setup('preflight', t);
   // 假的讨论组额度检查脚本：前 2 次报告 Codex 不可用（退出码 2），之后报告有风险（退出码 1）
   mkdirSync(join(s.discussHome, 'scripts'), { recursive: true });
   const counter = join(s.home, 'preflight-count');
@@ -566,8 +600,8 @@ exit 1
   assert.equal(hb.preflight.providers.Codex.level, 0);
 });
 
-test('端到端：讨论组环境检查未通过时暂停，明细仅后台可见且不重复记录，修复后继续', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async () => {
-  const s = await setup('preflight-env');
+test('端到端：讨论组环境检查未通过时暂停，明细仅后台可见且不重复记录，修复后继续', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async (t) => {
+  const s = await setup('preflight-env', t);
   // 假的检查脚本：前 3 次额度都可用但插件配置不通过（退出码 2），之后通过
   mkdirSync(join(s.discussHome, 'scripts'), { recursive: true });
   const counter = join(s.home, 'preflight-count');
@@ -593,8 +627,8 @@ exit 0
   assert.ok(!s.db.get("SELECT 1 AS x FROM topic_events WHERE topic_id = :id AND message LIKE '%额度不可用%'", { id: s.topicId }));
 });
 
-test('端到端：额度检查未完成时等待重查，入口额度不足时等待后重做本阶段，并记录讨论组项目版本', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async () => {
-  const s = await setup('preflight-incomplete');
+test('端到端：额度检查未完成时等待重查，入口额度不足时等待后重做本阶段，并记录讨论组项目版本', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async (t) => {
+  const s = await setup('preflight-incomplete', t);
   // 假的检查脚本：第 1 次按讨论组约定写出超时状态对象并退出 5，之后写出可以开始的判定
   mkdirSync(join(s.discussHome, 'scripts'), { recursive: true });
   const counter = join(s.home, 'preflight-count');
@@ -628,8 +662,8 @@ exit 0
   assert.deepEqual({ commit: hb.discussion.commit, verified: hb.discussion.verified }, { commit, verified: true });
 });
 
-test('端到端：终审连续要求修改超过上限时中断，不上传终稿', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async () => {
-  const s = await setup('review-revise');
+test('端到端：终审连续要求修改超过上限时中断，不上传终稿', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async (t) => {
+  const s = await setup('review-revise', t);
   const w = startWorker(s, { FAKE_REVIEW_MODE: 'revise' });
   const failed = await waitFor(() => s.db.get("SELECT * FROM topics WHERE id = :id AND status = 'failed'", { id: s.topicId }));
   assert.ok(failed, w.output());
@@ -638,9 +672,9 @@ test('端到端：终审连续要求修改超过上限时中断，不上传终�
   assert.ok(s.db.get("SELECT 1 AS x FROM topic_events WHERE topic_id = :id AND internal = 1 AND message LIKE '%超过重新复核上限%'", { id: s.topicId }));
 });
 
-test('端到端：定稿阶段不满足通过门槛或缺少 passed，均中断而不完成', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async () => {
+test('端到端：定稿阶段不满足通过门槛或缺少 passed，均中断而不完成', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async (t) => {
   for (const value of ['false', 'missing']) {
-    const s = await setup(`final-${value}`);
+    const s = await setup(`final-${value}`, t);
     const w = startWorker(s, { FAKE_FINAL_PASSED: value });
     const failed = await waitFor(() => s.db.get("SELECT * FROM topics WHERE id = :id AND status = 'failed'", { id: s.topicId }));
     assert.ok(failed, w.output());
@@ -651,8 +685,8 @@ test('端到端：定稿阶段不满足通过门槛或缺少 passed，均中断�
   }
 });
 
-test('端到端：目录优先与短请求兜底校验后激活，议题和终审采用冻结模型', { skip: !hasPython && '未安装 python3', timeout: 60000 }, async () => {
-  const s = await setup('dynamic-models');
+test('端到端：目录优先与短请求兜底校验后激活，议题和终审采用冻结模型', { skip: !hasPython && '未安装 python3', timeout: 60000 }, async (t) => {
+  const s = await setup('dynamic-models', t);
   writeFileSync(join(s.bin, 'codex'), `#!/usr/bin/env python3
 import sys,json
 if sys.argv[1:] == ['--version']: print('1.0.0');sys.exit(0)
@@ -714,8 +748,8 @@ printf 'Claude：✅ 可用\\n  - 余额正常\\nCodex：✅ 可用\\n  - 余额
 exit 0
 `;
 
-test('端到端：空闲态手工刷新讨论阶段额度并原子写回心跳快照', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async () => {
-  const s = await setup('manual-idle');
+test('端到端：空闲态手工刷新讨论阶段额度并原子写回心跳快照', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async (t) => {
+  const s = await setup('manual-idle', t);
   // 取消已排队议题，让执行器回到空闲；随后通过真实后台路由触发手工刷新。
   s.app.topics.cancel(s.topicId, 'test');
   const argsFile = join(s.home, 'manual-idle.args');
@@ -751,8 +785,8 @@ test('端到端：空闲态手工刷新讨论阶段额度并原子写回心跳�
   assert.ok(body.request.result.providers.Claude);
 });
 
-test('端到端：waiting 暂停态手工刷新回写快照且不修改自动复查与冻结议题', { skip: !hasPython && '未安装 python3', timeout: 40000 }, async () => {
-  const s = await setup('manual-waiting');
+test('端到端：waiting 暂停态手工刷新回写快照且不修改自动复查与冻结议题', { skip: !hasPython && '未安装 python3', timeout: 40000 }, async (t) => {
+  const s = await setup('manual-waiting', t);
   const counter = join(s.home, 'manual-wait.count');
   const running = join(s.home, 'manual-wait.running');
   const cancelled = join(s.home, 'manual-wait.cancelled');
@@ -862,8 +896,8 @@ function activateV2(s, { hostModel = 'claude-sonnet-5-5', hostEffort = 'high' } 
   return { models, cfg };
 }
 
-test('端到端：v2 冻结宿主与部署默认不同时，心跳、阶段摘要与私有归档口径一致且无误报', { skip: !hasPython && '未安装 python3', timeout: 60000 }, async () => {
-  const s = await setup('host-v2-match');
+test('端到端：v2 冻结宿主与部署默认不同时，心跳、阶段摘要与私有归档口径一致且无误报', { skip: !hasPython && '未安装 python3', timeout: 60000 }, async (t) => {
+  const s = await setup('host-v2-match', t);
   activateV2(s, { hostModel: 'claude-sonnet-5-5', hostEffort: 'high' });
   const topicPublicId = s.db.get('SELECT public_id FROM topics WHERE id = :id', { id: s.topicId }).public_id;
   const w = startWorker(s, {
@@ -913,8 +947,8 @@ test('端到端：v2 冻结宿主与部署默认不同时，心跳、阶段摘�
   assert.equal(idle.modelConfig.actualHostTopic, '');
 });
 
-test('端到端：会话偏离冻结宿主且恰好等于部署默认值时仍告警并保留原值归档', { skip: !hasPython && '未安装 python3', timeout: 60000 }, async () => {
-  const s = await setup('host-v2-mismatch');
+test('端到端：会话偏离冻结宿主且恰好等于部署默认值时仍告警并保留原值归档', { skip: !hasPython && '未安装 python3', timeout: 60000 }, async (t) => {
+  const s = await setup('host-v2-mismatch', t);
   activateV2(s, { hostModel: 'claude-sonnet-5-5', hostEffort: 'high' });
   const w = startWorker(s, {
     CLAUDE_HOST_MODEL: 'claude-opus-5-5', FAKE_INIT_MODEL: 'claude-opus-5-5', WORKER_HEARTBEAT_SEC: '1',

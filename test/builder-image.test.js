@@ -806,4 +806,42 @@ sys.exit(0 if rc == 124 else 1)
     { encoding: 'utf8' },
   );
   assert.notEqual(pyLinkRes.status, 0, 'discuss/ 符号链接测试文件必须被拒绝');
+
+  // 8. test-all 失败时读取 memory.events 的 oom_kill 并输出明确 OOM 诊断
+  const cgroupDir = join(dir, 'cgroup');
+  mkdirSync(cgroupDir, { recursive: true });
+  writeFileSync(join(cgroupDir, 'memory.events'), 'low 0\nhigh 0\nmax 17\noom 2\noom_kill 1\noom_group_kill 0\n');
+  const oomProbe = `
+import importlib.util, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("crun", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+events = mod._read_memory_events(Path(sys.argv[2]))
+assert events.get("oom_kill") == 1 and events.get("max") == 17, events
+mod._log_oom_diagnosis(sys.argv[3], int(sys.argv[4]), Path(sys.argv[2]))
+`;
+  const runOomProbe = (op, rc) =>
+    spawnSync('python3', ['-I', '-B', '-c', oomProbe, scriptPath, cgroupDir, op, String(rc)], { encoding: 'utf8' });
+  const oomRes = runOomProbe('test-all', 1);
+  assert.equal(oomRes.status, 0, oomRes.stderr);
+  assert.match(oomRes.stderr, /\[builder-test\] cgroup memory\.events .*oom_kill=1/);
+  assert.match(oomRes.stderr, /CONTAINER_RUN_ERROR: test-all 疑似内存耗尽被 OOM 终止/);
+  assert.equal(runOomProbe('test-all', 0).stderr, '', 'test-all 成功时不输出 OOM 诊断');
+  assert.equal(runOomProbe('test-file', 1).stderr, '', '仅 test-all 失败时输出 OOM 诊断');
+
+  const noOomCgroup = join(dir, 'cgroup-no-oom');
+  mkdirSync(noOomCgroup, { recursive: true });
+  writeFileSync(join(noOomCgroup, 'memory.events'), 'max 0\noom_kill 0\noom_group_kill 0\n');
+  const sigkillProbe = `
+import importlib.util, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("crun", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+mod._log_oom_diagnosis("test-all", 137, Path(sys.argv[2]))
+`;
+  const sigkillRes = spawnSync('python3', ['-I', '-B', '-c', sigkillProbe, scriptPath, noOomCgroup], { encoding: 'utf8' });
+  assert.equal(sigkillRes.status, 0, sigkillRes.stderr);
+  assert.match(sigkillRes.stderr, /退出码 137（SIGKILL），但 memory\.events 未记录 OOM 终止事件/);
 });
