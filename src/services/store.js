@@ -856,27 +856,33 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15, onReportMu
 
   function listReportsByVisibleContent(opts) {
     const terms = [...new Set(String(opts.q || '').trim().toLowerCase().split(/\s+/).filter(Boolean).slice(0, 5))];
-    // 保留 SQL 关键词条件作为候选预筛；按有界批次读取候选并做可见正文复核，避免一次性加载/解析全库正文。
+    // 保留 SQL 关键词条件作为候选预筛，但只执行一次并按既有顺序取得轻量候选 ID；
+    // 随后按固定批次读取对应正文与目录，避免每批重复整库筛选/排序或一次性载入全部正文。
     const { whereSql, params } = reportFilter(opts);
     const pageSize = Math.min(pageInteger(opts.pageSize, 20), 2000);
     const requested = pageInteger(opts.page, 1);
     const clampPage = opts.clampPage !== false;
     const globalHistory = historyRules();
-    const batchSql = `SELECT ${REPORT_COLS}, v.content AS search_content, v.toc AS search_toc
-      FROM reports r LEFT JOIN versions v ON v.id = r.current_version_id
-      ${whereSql} ORDER BY ${reportOrder(opts)} LIMIT :batchLimit OFFSET :batchOffset`;
     const attachVisible = (row, visible) => {
       Object.defineProperty(row, VISIBLE_SEARCH_TEXT, { value: visible, enumerable: false, configurable: true });
     };
+    const candidateIds = db.all(`SELECT r.id AS id
+      FROM reports r LEFT JOIN versions v ON v.id = r.current_version_id
+      ${whereSql} ORDER BY ${reportOrder(opts)}`, params).map((row) => row.id);
     let total = 0;
-    let batchOffset = 0;
     let currentPageRows = [];
     let lastPageRows = [];
-    while (true) {
-      const batch = db.all(batchSql, { ...params, batchLimit: VISIBLE_SEARCH_BATCH_SIZE, batchOffset });
-      if (!batch.length) break;
-      batchOffset += batch.length;
-      for (const row of batch) {
+    for (let offset = 0; offset < candidateIds.length; offset += VISIBLE_SEARCH_BATCH_SIZE) {
+      const ids = candidateIds.slice(offset, offset + VISIBLE_SEARCH_BATCH_SIZE);
+      const placeholders = ids.map((_, index) => `:id${index}`).join(', ');
+      const idParams = Object.fromEntries(ids.map((id, index) => [`id${index}`, id]));
+      const batch = db.all(`SELECT ${REPORT_COLS}, v.content AS search_content, v.toc AS search_toc
+        FROM reports r LEFT JOIN versions v ON v.id = r.current_version_id
+        WHERE r.id IN (${placeholders})`, idParams);
+      const rowsById = new Map(batch.map((row) => [row.id, row]));
+      for (const id of ids) {
+        const row = rowsById.get(id);
+        if (!row) continue;
         const content = row.search_content;
         const toc = row.search_toc;
         delete row.search_content;
@@ -902,7 +908,6 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15, onReportMu
         }
         lastPageRows.push(row);
       }
-      if (batch.length < VISIBLE_SEARCH_BATCH_SIZE) break;
     }
     const pages = Math.max(1, Math.ceil(total / pageSize));
     const page = clampPage ? Math.min(requested, pages) : requested;

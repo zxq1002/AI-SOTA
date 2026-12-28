@@ -2264,10 +2264,17 @@ test('内部站内报告搜索：保留 SQL 预筛、有界批量读取并复用
   const originalAll = db.all;
   const originalGetMeta = db.getMeta;
   const batches = [];
+  const prefilters = [];
   let historyRuleReads = 0;
   db.all = (sql, params = {}) => {
     const rows = originalAll(sql, params);
-    if (sql.includes('v.content AS search_content')) batches.push({ sql, params, rows: rows.length });
+    if (sql.includes('v.content AS search_content')) {
+      const idParams = Object.keys(params).filter((key) => /^id\d+$/.test(key));
+      batches.push({ sql, params, rows: rows.length, idCount: idParams.length });
+    }
+    if (sql.includes('LIKE :q0') && sql.includes('ORDER BY')) {
+      prefilters.push({ sql, params, rows: rows.length });
+    }
     return rows;
   };
   db.getMeta = (key) => {
@@ -2285,38 +2292,50 @@ test('内部站内报告搜索：保留 SQL 预筛、有界批量读取并复用
     assert.equal(pageBody.has_more, true);
     assert.ok(pageBody.items.every((item) => item.snippet.includes('sharedbatch')));
     assert.ok(pageBody.items.every((item) => !item.snippet.includes('HIDDENBATCHTOKEN')));
-    assert.equal(batches.length, 2, '候选应按有界批次读取（不再一次性加载全库正文）');
+    assert.equal(prefilters.length, 1, '跨多批候选时关键词预筛与排序只执行一次');
+    assert.equal(prefilters[0].rows, reportCount);
+    assert.equal(prefilters[0].params.q0, '%sharedbatch%');
+    assert.ok(prefilters[0].sql.includes('r.title LIKE :q0'));
+    assert.ok(prefilters[0].sql.includes('SELECT r.id AS id'), '预筛只读取轻量候选 ID');
+    assert.equal(batches.length, 2, '候选正文应按固定大小分批读取（不再一次性加载全库正文）');
     assert.ok(batches.every((batch) => batch.rows <= VISIBLE_SEARCH_BATCH_SIZE));
-    assert.ok(batches.every((batch) => batch.params.batchLimit === VISIBLE_SEARCH_BATCH_SIZE));
-    assert.ok(batches.every((batch) => batch.sql.includes('LIKE :q0') && batch.params.q0 === '%sharedbatch%'),
-      '保留 SQL 关键词条件作为候选预筛');
+    assert.ok(batches.every((batch) => batch.idCount <= VISIBLE_SEARCH_BATCH_SIZE));
+    assert.ok(batches.every((batch) => !batch.sql.includes('LIKE') && !batch.sql.includes('ORDER BY')),
+      '正文批次不得重复执行整库关键词筛选或排序');
     assert.equal(historyRuleReads, 1, '整次搜索只读取一次历史规则，摘要复用当前页可见正文不再解析');
 
     batches.length = 0;
+    prefilters.length = 0;
     historyRuleReads = 0;
     const hidden = await get('/internal/worker/reports/search?query=HIDDENBATCHTOKEN&limit=10');
     assert.equal(hidden.statusCode, 200);
     assert.equal(hidden.json().total, 0);
     assert.deepEqual(hidden.json().items, []);
+    assert.equal(prefilters.length, 1, '隐藏命中候选的预筛也只执行一次');
     assert.equal(batches.length, 2, '仅隐藏章节命中的候选也按批次复核并全部排除');
     assert.ok(batches.every((batch) => batch.rows <= VISIBLE_SEARCH_BATCH_SIZE));
 
     batches.length = 0;
+    prefilters.length = 0;
     const absent = await get('/internal/worker/reports/search?query=NOSUCHCANDIDATETOKEN');
     assert.equal(absent.statusCode, 200);
     assert.equal(absent.json().total, 0);
     assert.deepEqual(absent.json().items, []);
-    assert.equal(batches.length, 1, '无 SQL 候选时只执行一次空批次查询');
-    assert.equal(batches[0].rows, 0);
-    assert.equal(batches[0].params.q0, '%NOSUCHCANDIDATETOKEN%');
-    assert.ok(batches[0].sql.includes('r.title LIKE :q0'));
+    assert.equal(prefilters.length, 1, '无匹配时只执行一次轻量预筛');
+    assert.equal(prefilters[0].rows, 0);
+    assert.equal(prefilters[0].params.q0, '%NOSUCHCANDIDATETOKEN%');
+    assert.ok(prefilters[0].sql.includes('r.title LIKE :q0'));
+    assert.equal(batches.length, 0, '无候选 ID 时不得读取正文');
 
     batches.length = 0;
+    prefilters.length = 0;
     const beyond = await get('/internal/worker/reports/search?query=sharedbatch&limit=2&page=99');
     assert.equal(beyond.statusCode, 200);
     assert.equal(beyond.json().total, reportCount);
     assert.equal(beyond.json().page, 99);
     assert.deepEqual(beyond.json().items, []);
+    assert.equal(prefilters.length, 1);
+    assert.equal(batches.length, 2);
   } finally {
     db.all = originalAll;
     db.getMeta = originalGetMeta;
