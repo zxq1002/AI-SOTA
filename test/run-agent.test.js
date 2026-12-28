@@ -386,22 +386,28 @@ def serve():
 thread = threading.Thread(target=serve, daemon=True)
 thread.start()
 env = {"HOME": home_dir, "PATH": "/usr/bin:/bin", "LANG": "C", "TRI_AGENT_TIMEOUT_SECONDS": "20"}
-proc = subprocess.run([
-    "bash", run_agent, "antigravity", "builder", prompt, work, out,
-    "--builder-test-stage", "build", "--builder-test-phase", "code",
-    "--builder-test-run-id", "1234", "--builder-test-run-attempt", "1",
-], env=env, capture_output=True, text=True, timeout=30)
+for stage in ("build", "revise", "ci-fix"):
+    stats = os.path.join(home_dir, stage + ".json")
+    proc = subprocess.run([
+        "bash", run_agent, "antigravity", "builder", prompt, work, out,
+        "--builder-test-stage", stage, "--builder-test-phase", "code",
+        "--builder-test-stats-out", stats,
+        "--builder-test-run-id", "1234", "--builder-test-run-attempt", "1",
+    ], env=env, capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 1, (proc.returncode, proc.stdout, proc.stderr)
+    assert "AUTH_EXPIRED" not in proc.stderr, proc.stderr
+    assert "QUOTA_EXHAUSTED" not in proc.stderr, proc.stderr
+    assert "退出码 1" in proc.stderr, proc.stderr
+    log_text = open(out + ".log", encoding="utf-8").read()
+    events = [json.loads(line) for line in log_text.splitlines() if line.startswith("{")]
+    assert any(item.get("event") == "acp_error" and item.get("exit_code") == 1 and item.get("stderr")
+               for item in events), (events, log_text[:2000], proc.stderr)
+    assert not any(item.get("event") == "error" for item in events), events
+    with open(stats, encoding="utf-8") as stream:
+        receipt = json.load(stream)
+    assert receipt["stage"] == stage and receipt["verify_snapshot"] == "MATCH", receipt
 stop.set()
 srv.close()
-assert proc.returncode == 1, (proc.returncode, proc.stdout, proc.stderr)
-assert "AUTH_EXPIRED" not in proc.stderr, proc.stderr
-assert "QUOTA_EXHAUSTED" not in proc.stderr, proc.stderr
-assert "退出码 1" in proc.stderr, proc.stderr
-log_text = open(out + ".log", encoding="utf-8").read()
-events = [json.loads(line) for line in log_text.splitlines() if line.startswith("{")]
-assert any(item.get("event") == "acp_error" and item.get("exit_code") == 1 and item.get("stderr")
-           for item in events), (events, log_text[:2000], proc.stderr)
-assert not any(item.get("event") == "error" for item in events), events
 print("MIXED_RUN_AGENT_OK")
 `;
     const res = spawnSync('python3', ['-I', '-B', '-c', pyDriver, runAgentCopy, fakeAgy, work, prompt, out, ctrlSock, dir, mcpFile], {
@@ -1172,6 +1178,9 @@ assert pass_receipt["category"] == "PASS"
 snap_pass = pass_receipt["snapshot_sha256"]
 assert isinstance(snap_pass, str) and len(snap_pass) == 64 and snap_pass != snap_fail
 assert bridge not in r_pass["result"]["content"][0]["text"]
+if os.environ.get("TEST_CODEX_RETRY"):
+    retry = rpc({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "builder_test", "arguments": test_args}})
+    assert retry["result"]["structuredContent"]["snapshot_sha256"] == snap_pass
 if os.environ.get("TEST_CODEX_STALE_EDIT") == "1":
     with open(source_path, "w", encoding="utf-8") as fh:
         fh.write("export const value = 3; // FIXED again\n")
@@ -1292,6 +1301,8 @@ def serve():
                         "truncated": False,
                         "summary": "ok" if passed else "AssertionError: expected 2",
                     }
+                    if resp["seq"] == 3 and os.environ.get("TEST_CODEX_RETRY"):
+                        resp.update(json.loads(os.environ["TEST_CODEX_RETRY"]))
                     conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
                 elif kind == "verify_snapshot":
                     sha = workspace_sha(work)
@@ -1316,22 +1327,25 @@ write_source(initial_source)
 initial_sha = workspace_sha(work)
 recorded.clear()
 outcomes.clear()
-rc = bts.run_codex_with_session(
-    stats_out=os.path.join(rtemp, "coverage.json"),
-    stage="build",
-    phase="code",
-    run_id=888,
-    run_attempt=1,
-    workdir=work,
-    out_file=out_f,
-    log_file=log_f,
-    prompt_file=prompt,
-    codex_cmd=cmd,
-    runner_temp=rtemp,
-    control_socket=ctrl_path,
-    mcp_script=mcp_path,
-    python_bin=sys.executable,
-)
+def run_coverage():
+    return bts.run_codex_with_session(
+        stats_out=os.path.join(rtemp, "coverage.json"),
+        stage="build",
+        phase="code",
+        run_id=888,
+        run_attempt=1,
+        workdir=work,
+        out_file=out_f,
+        log_file=log_f,
+        prompt_file=prompt,
+        codex_cmd=cmd,
+        runner_temp=rtemp,
+        control_socket=ctrl_path,
+        mcp_script=mcp_path,
+        python_bin=sys.executable,
+    )
+
+rc = run_coverage()
 assert rc == 0, open(log_f, encoding="utf-8").read()
 assert open(out_f, encoding="utf-8").read() == "codex-session-ok\n"
 bridge_dir = open(bridge_log, encoding="utf-8").read()
@@ -1349,6 +1363,19 @@ assert outcomes == [
     ("verify", "MATCH", fixed_sha, None),
 ], outcomes
 assert outcomes[0][2] != outcomes[1][2]
+
+# 同文件同快照再次收到失败或矛盾的 PASS，必须撤销旧回执。
+for override in ({"category": "TEST_FAILED", "ok": False, "exit_code": 1},
+                 {"started": False}, {"exit_code": 1}):
+    write_source(initial_source)
+    outcomes.clear()
+    os.environ["TEST_CODEX_RETRY"] = json.dumps(override)
+    assert run_coverage() == 0, override
+    with open(os.path.join(rtemp, "coverage.json"), encoding="utf-8") as stream:
+        stats = json.load(stream)
+    assert stats["calls"] == 3 and stats["verify_snapshot"] == "MATCH", stats
+    assert stats["passed_files"] == {}, (override, stats)
+del os.environ["TEST_CODEX_RETRY"]
 
 # 2) 通过后再次改动源码：旧快照回执失效，出口复核 MISMATCH 且分列保存上次测试与最终哈希
 write_source(initial_source)
@@ -2382,9 +2409,17 @@ test('导出 Worker 补丁必须有同一运行、同一阶段、最终快照的
   }
   check(0);
   mkdirSync(join(cwd, 'discuss'));
+  writeFileSync(join(cwd, 'discuss/test_worker.py'), '');
+  git('add', 'discuss');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=test@example.org', 'commit', '-m', 'seed');
+  git('rm', 'discuss/test_worker.py');
+  check(0);
+  git('restore', '--source=HEAD', '--staged', '--worktree', 'discuss/test_worker.py');
   writeFileSync(join(cwd, 'discuss/worker.py'), '');
   git('add', 'discuss');
   check(1);
+  check(1, { run_id: 124 });
+  check(1, { phase: 'design' });
   check(1, { run_attempt: 1 });
   check(1, { stage: 'build' });
   check(1, { verify_snapshot: 'MISMATCH' });
