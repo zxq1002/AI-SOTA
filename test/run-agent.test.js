@@ -2467,7 +2467,7 @@ def serve():
     while not stop.is_set():
         try:
             conn, _ = srv.accept()
-        except TimeoutError:
+        except (socket.timeout, TimeoutError):
             continue
         with conn:
             conn.recv(4096)
@@ -2746,7 +2746,7 @@ def serve():
     while not stop.is_set():
         try:
             conn, _ = srv.accept()
-        except TimeoutError:
+        except (socket.timeout, TimeoutError):
             continue
         with conn:
             while True:
@@ -2799,6 +2799,55 @@ print(json.dumps({"returncode": res.returncode, "stderr": res.stderr}))
   assert.equal(readFileSync(ghOutPostHandshake, 'utf8'), '', '握手成功后 CLI 返回 12 不得写 admission_failed');
   assert.doesNotMatch(postRes.stderr, /BUILDER_TEST_ADMISSION_FAILED/);
   assert.match(postRes.stderr, /执行失败（退出码 12）/);
+
+  // 4) Shell 主动阻断兜底：缺少 builder-test-session.py 时三个代码入口均应写出 phase=code 与 admission_failed=true
+  rmSync(sockPath, { force: true });
+  rmSync(mcpPath, { force: true });
+  rmSync(join(controlDir, 'builder-test-session.py'), { force: true });
+  rmSync(join(scriptsCiDir, 'builder-test-session.py'), { force: true });
+  for (const [jobName, stepPrefix, expectedStage] of stepSpecs) {
+    rmSync(marker, { force: true });
+    const step = devWf.jobs[jobName].steps.find((s) => s.name?.startsWith(stepPrefix));
+    assert.ok(step, jobName);
+    const stepScript = step.run
+      .replaceAll('/run/ai-sota-test/control.sock', sockPath)
+      .replaceAll('/usr/local/lib/ai-sota-test/mcp.py', mcpPath);
+    const ghOutSelfAbort = join(dir, `out-missing-session-${jobName}`);
+    writeFileSync(ghOutSelfAbort, '');
+    const res = spawnSync('bash', ['-eo', 'pipefail', '-c', stepScript], {
+      cwd: jobName === 'ci-fix' ? controlDir : work,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        HOME: home,
+        PATH: '/usr/bin:/bin',
+        LANG: 'C',
+        RUNNER_TEMP: rtemp,
+        GITHUB_WORKSPACE: work,
+        GITHUB_OUTPUT: ghOutSelfAbort,
+        GITHUB_RUN_ID: '204',
+        GITHUB_RUN_ATTEMPT: '1',
+        BUILDER: 'opencode',
+        PHASE: 'code',
+        TEST_MODE: 'enabled',
+        TRI_AGENT_OPENCODE_MODEL: 'opencode-go/kimi-k3',
+        CLI_EXIT: '0',
+      },
+      timeout: 20000,
+    });
+    assert.equal(res.status, 12, `missing_session/${jobName}: ${res.stderr}`);
+    assert.equal(existsSync(marker), false, `missing_session/${jobName} 不得启动 CLI`);
+    const stats = JSON.parse(readFileSync(join(rtemp, 'builder-selftest-stats.json'), 'utf8'));
+    assert.equal(stats.stage, expectedStage);
+    assert.equal(stats.phase, 'code');
+    assert.equal(stats.status, 'fallback_plain');
+    assert.equal(stats.fallback_reason, 'missing_session_script');
+    assert.equal(stats.admission_aborted, true);
+    const outText = readFileSync(ghOutSelfAbort, 'utf8');
+    assert.match(outText, /admission_failed=true/, `missing_session/${jobName}`);
+    assert.match(outText, /admission_reason=missing_session_script/, `missing_session/${jobName}`);
+    assert.match(res.stderr, /BUILDER_TEST_ADMISSION_FAILED/);
+  }
 });
 
 

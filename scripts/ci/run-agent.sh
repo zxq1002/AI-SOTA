@@ -178,7 +178,11 @@ write_self_admission_abort() {
   local reason="$1"
   local target="${BUILDER_TEST_STATS_OUT:-}"
   [ -n "$target" ] || return 0
-  printf '{"schema":1,"status":"fallback_plain","fallback_reason":"%s","admission_aborted":true}\n' "$reason" > "$target" 2>/dev/null || true
+  local stage="${BUILDER_TEST_STAGE:-}"
+  local phase="${BUILDER_TEST_PHASE:-}"
+  [[ "$stage" =~ ^[A-Za-z0-9_.-]{1,64}$ ]] || stage=""
+  [[ "$phase" =~ ^[A-Za-z0-9_.-]{1,64}$ ]] || phase=""
+  printf '{"schema":1,"stage":"%s","phase":"%s","status":"fallback_plain","fallback_reason":"%s","admission_aborted":true}\n' "$stage" "$phase" "$reason" > "$target" 2>/dev/null || true
 }
 
 admission_aborted_confirmed() {
