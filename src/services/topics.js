@@ -6,7 +6,7 @@ import { UserError } from './store.js';
 import { sha256, hashPassword, verifyPassword } from '../lib/auth.js';
 import { normEmail } from '../lib/mailer.js';
 import { readVersionState, headOf, reviewInputValid } from '../lib/version-state.js';
-import { computeConfigDigest, RUNNER_TYPES } from './discussion-models.js';
+import { computeConfigDigest, RUNNER_TYPES, inferOrigin } from './discussion-models.js';
 import { readDiscussionMaintenanceGate } from '../lib/discussion-maintenance.js';
 import { countReportBodyWords, validReportBodyMaxWords, REPORT_BODY_DEFAULT, REPORT_BODY_USER_MAX, REPORT_BODY_ADMIN_MAX } from '../lib/report-length.js';
 import { inspectMarkdownInlineImages } from '../lib/inline-images.js';
@@ -53,6 +53,569 @@ export function lastInterruption(topic, events) {
   const previousFinalQueuedAt = fromFinal ? topic.queued_at : null;
   return { reason, review, legacyR4, previousFinalQueuedAt };
 }
+// ---------- 第四轮有限自动续修（二期，站点事务与协议） ----------
+export const R4_AUTO_PROTOCOL = 1;
+export const R4_AUTO_SUCCESS_REASON = 'strong-revise';
+export const R4_ATTEMPT_REASONS = Object.freeze({
+  IDENTITY: 'identity', SOURCE: 'source', EVIDENCE: 'evidence', BUDGET: 'budget', SUCCESS: R4_AUTO_SUCCESS_REASON,
+});
+const R4_SUPPORTED_SOURCES = new Set(['first', 'manual-r4', 'auto']);
+const R4_STRONG_REASON_TEXT = '强席位最终表决为异议';
+const R4_HEX64 = /^[0-9a-f]{64}$/;
+const R4_MAX_ATTEMPT_BYTES = 64 * 1024;
+const R4_MAX_BLOCKING = 32;
+const R4_VOTE_VALUES = new Set(['APPROVE', 'REVISE', 'REJECT', 'BLOCK']);
+const R4_MATERIAL_ROLES = new Set(['report', 'r4-brief', 'r4-body', 'r4-evidence', 'sources']);
+const R4_TOPIC_ID_RE = /^[A-Za-z0-9_-]{1,40}$/;
+const R4_FIVE_SEAT_IDS = ['primary-chair', 'skeptic', 'advisor', 'verifier', 'secondary-chair'];
+const R4_SEAT_ROLES = {
+  'primary-chair': 'chair', skeptic: 'skeptic', advisor: 'advisor', verifier: 'verifier', 'secondary-chair': 'chair',
+};
+const R4_V1_POLICIES = {
+  'primary-chair': 'non_voting', skeptic: 'strong', advisor: 'ordinary_optional', verifier: 'strong', 'secondary-chair': 'non_voting',
+};
+const R4_DEFAULT_PERSONAS = {
+  'primary-chair': 'strategy-analyst', skeptic: 'security-auditor', advisor: 'context-manager',
+  verifier: 'code-reviewer', 'secondary-chair': 'research-synthesizer',
+};
+
+function isPlainObject(v) {
+  return !!v && typeof v === 'object' && !Array.isArray(v);
+}
+const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+
+function canonicalValue(value) {
+  if (value === undefined) return '{"$undefined":true}';
+  if (value === null || typeof value !== 'object') {
+    if (typeof value === 'number' && !Number.isFinite(value)) return JSON.stringify(String(value));
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalValue(item === undefined ? null : item)).join(',')}]`;
+  return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalValue(value[key])}`).join(',')}}`;
+}
+
+function fieldAlias(obj, names) {
+  if (!isPlainObject(obj)) return { present: false, conflict: false, value: undefined };
+  const present = names.filter((name) => hasOwn(obj, name));
+  if (!present.length) return { present: false, conflict: false, value: undefined };
+  const value = obj[present[0]];
+  for (const name of present.slice(1)) {
+    if (canonicalValue(value) !== canonicalValue(obj[name])) return { present: true, conflict: true, value };
+  }
+  return { present: true, conflict: false, value };
+}
+
+function parseAutoR4TopicSet(value) {
+  if (value === undefined || value === null) return new Set();
+  let items;
+  if (value instanceof Set || Array.isArray(value)) items = [...value];
+  else if (typeof value === 'string') {
+    if (!value.trim()) return new Set();
+    items = value.split(',').map((s) => s.trim());
+  } else return new Set();
+  const out = new Set();
+  for (const item of items) {
+    if (typeof item !== 'string') return new Set();
+    const v = item.trim();
+    if (!R4_TOPIC_ID_RE.test(v)) return new Set();
+    out.add(v);
+  }
+  return out;
+}
+
+function frozenSeatPlan(config) {
+  if (!isPlainObject(config)) return null;
+  if (config.protocol === 2) {
+    const councilSeats = config.council?.seats;
+    if (!Array.isArray(councilSeats) || councilSeats.length !== 5 || !isPlainObject(config.bindings)) return null;
+    const seatById = new Map();
+    for (const s of councilSeats) {
+      if (!isPlainObject(s) || !R4_FIVE_SEAT_IDS.includes(s.id) || seatById.has(s.id)) return null;
+      seatById.set(s.id, s);
+    }
+    if (seatById.size !== 5) return null;
+    const out = [];
+    for (let index = 0; index < 5; index += 1) {
+      const id = R4_FIVE_SEAT_IDS[index];
+      const seat = seatById.get(id);
+      const binding = config.bindings?.[seat?.bindingRef];
+      if (!isPlainObject(seat) || !isPlainObject(binding)) return null;
+      const role = seat.role || R4_SEAT_ROLES[id];
+      const persona = seat.persona || R4_DEFAULT_PERSONAS[id];
+      const policy = seat.votingPolicy || binding.votingPolicy || R4_V1_POLICIES[id];
+      const canonicalOriginKey = seat.canonicalOriginKey || binding.canonicalOriginKey
+        || `${binding.originVendor || 'unknown'}:${binding.modelFamily || 'unknown'}`;
+      const canonicalAllowed = new Set([canonicalOriginKey, `${binding.runnerType}:${binding.modelId}`].filter((x) => typeof x === 'string' && x));
+      const originFamily = binding.canonicalOriginKey
+        || `${binding.originVendor || 'unknown'}:${binding.modelFamily || 'unknown'}`;
+      const routeId = binding.routeId || seat.routeId || 'native';
+      const routeRevision = String(binding.routeRevision ?? seat.routeRevision ?? '1');
+      const compat = binding.runnerType === 'claude' && routeId !== 'native' && routeId !== 'route-anthropic-native';
+      let expectedModels = [binding.modelId];
+      let route = null;
+      if (compat) {
+        route = Array.isArray(config.routes) ? config.routes.find((r) => r?.id === routeId) : null;
+        if (!isPlainObject(route)) return null;
+        const mapped = route.models?.[binding.modelId] || route.models?.['*'];
+        if (!isPlainObject(mapped)) return null;
+        const upstream = mapped.upstreamModel;
+        if (typeof upstream === 'string' && upstream && upstream !== '*') {
+          expectedModels = [binding.modelId, upstream];
+        }
+      } else if (binding.runnerType === 'opencode') {
+        const upstream = binding.upstreamProviderId;
+        if (typeof upstream === 'string' && upstream && typeof binding.modelId === 'string' && !binding.modelId.startsWith(`${upstream}/`)) {
+          expectedModels = [binding.modelId, `${upstream}/${binding.modelId}`];
+        }
+      }
+      out.push({
+        index, id, role, persona, policy, canonicalOriginKey, canonicalAllowed, originFamily,
+        runnerType: binding.runnerType, modelId: binding.modelId, expectedModels, routeId, routeRevision, compat, route,
+      });
+    }
+    return out;
+  }
+  if (config.protocol === 1 && Array.isArray(config.rows) && config.rows.length >= 5) {
+    const out = [];
+    for (let index = 0; index < 5; index += 1) {
+      const row = config.rows[index];
+      const id = R4_FIVE_SEAT_IDS[index];
+      if (!isPlainObject(row) || row.id !== id) return null;
+      const role = R4_SEAT_ROLES[id];
+      const policy = R4_V1_POLICIES[id];
+      const persona = R4_DEFAULT_PERSONAS[id];
+      const canonicalOriginKey = `${row.provider}:${row.model}`;
+      const origin = inferOrigin(row.provider, row.model, null, 'native');
+      out.push({
+        index, id, role, persona, policy, canonicalOriginKey, canonicalAllowed: new Set([canonicalOriginKey]),
+        originFamily: `${origin.vendor}:${origin.family}`,
+        runnerType: row.provider, modelId: row.model, expectedModels: [row.model], routeId: 'native', routeRevision: '1',
+        compat: false, route: null,
+      });
+    }
+    return out;
+  }
+  return null;
+}
+
+function validateR4Evidence({ attempt, topic, snapshot, configDigest, gateMode, validation, expectedSource }) {
+  const fail = (reason) => ({ ok: false, reason });
+  if (!isPlainObject(snapshot) || !configDigest || attempt.configDigest !== configDigest) return fail(R4_ATTEMPT_REASONS.IDENTITY);
+  const seats = frozenSeatPlan(snapshot);
+  if (!seats) return fail(R4_ATTEMPT_REASONS.IDENTITY);
+  if (topic.kind !== 'discussion' || topic.report_type !== 'research') return fail(R4_ATTEMPT_REASONS.IDENTITY);
+  if (gateMode !== 'normal' || validation) return fail(R4_ATTEMPT_REASONS.IDENTITY);
+
+  // 来源：服务端事件推导与 Worker 观测必须逐字段一致，且明确没有（而非缺失）终审退回/策略切换等标记。
+  let source = attempt.source;
+  const rawEvidenceField = fieldAlias(attempt, ['evidence', 'facts']);
+  if (!isPlainObject(source) && rawEvidenceField.present && !rawEvidenceField.conflict
+      && isPlainObject(rawEvidenceField.value) && isPlainObject(rawEvidenceField.value.source)) {
+    source = rawEvidenceField.value.source;
+  }
+  if (!isPlainObject(source)) return fail(R4_ATTEMPT_REASONS.SOURCE);
+  const sourceField = (names, type) => {
+    const f = fieldAlias(source, names);
+    if (!f.present || f.conflict) return { ok: false };
+    if (type === 'boolean' && typeof f.value !== 'boolean') return { ok: false };
+    if (type === 'integerOrNull' && !(f.value === null || Number.isInteger(f.value))) return { ok: false };
+    if (type === 'stringOrNull' && !(f.value === null || typeof f.value === 'string')) return { ok: false };
+    if (type === 'string' && typeof f.value !== 'string') return { ok: false };
+    return { ok: true, value: f.value };
+  };
+  const sKind = sourceField(['kind', 'sourceKind'], 'string');
+  const sEvent = sourceField(['eventId', 'sourceEventId'], 'integerOrNull');
+  const sPrevFinal = sourceField(['previousFinalQueuedAt', 'hasPreviousFinalQueuedAt'], 'boolean');
+  let reviewField = fieldAlias(source, ['reviewSource']);
+  if (!reviewField.present && isPlainObject(source.review) && hasOwn(source.review, 'source')) {
+    reviewField = { present: true, conflict: false, value: source.review.source };
+  }
+  const sReviewSource = reviewField.conflict || !reviewField.present
+    || !(reviewField.value === null || typeof reviewField.value === 'string')
+    ? { ok: false } : { ok: true, value: reviewField.value };
+  const sFinalReview = sourceField(['finalReview'], 'boolean');
+  const sFinalCouncil = sourceField(['finalCouncilHit', 'final_council_hit'], 'boolean');
+  const sStrategy = sourceField(['strategySwitch'], 'boolean');
+  const sLegacy = sourceField(['legacy'], 'boolean');
+  if (![sKind, sEvent, sPrevFinal, sReviewSource, sFinalReview, sFinalCouncil, sStrategy, sLegacy].every((x) => x.ok)) {
+    return fail(R4_ATTEMPT_REASONS.SOURCE);
+  }
+  const src = {
+    kind: sKind.value, eventId: sEvent.value, previousFinalQueuedAt: sPrevFinal.value,
+    reviewSource: sReviewSource.value, finalReview: sFinalReview.value, finalCouncilHit: sFinalCouncil.value,
+    strategySwitch: sStrategy.value, legacy: sLegacy.value,
+  };
+  if (!R4_SUPPORTED_SOURCES.has(expectedSource.kind) || !R4_SUPPORTED_SOURCES.has(src.kind)) return fail(R4_ATTEMPT_REASONS.SOURCE);
+  if (expectedSource.previousFinalQueuedAt || expectedSource.finalReview || expectedSource.strategySwitch || expectedSource.legacy) {
+    return fail(R4_ATTEMPT_REASONS.SOURCE);
+  }
+  if (expectedSource.reviewSource === 'final-review') return fail(R4_ATTEMPT_REASONS.SOURCE);
+  if (src.kind !== expectedSource.kind || src.eventId !== expectedSource.eventId
+      || src.previousFinalQueuedAt !== Boolean(expectedSource.previousFinalQueuedAt)
+      || src.reviewSource !== (expectedSource.reviewSource ?? null)
+      || src.finalReview !== false || src.finalReview !== Boolean(expectedSource.finalReview)
+      || src.finalCouncilHit !== false
+      || src.strategySwitch !== Boolean(expectedSource.strategySwitch)
+      || src.legacy !== Boolean(expectedSource.legacy)) {
+    return fail(R4_ATTEMPT_REASONS.SOURCE);
+  }
+
+  if (Buffer.byteLength(JSON.stringify(attempt), 'utf8') > R4_MAX_ATTEMPT_BYTES) return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+  const evidenceField = rawEvidenceField;
+  if (!evidenceField.present || evidenceField.conflict || !isPlainObject(evidenceField.value)) {
+    return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+  }
+  const ev = evidenceField.value;
+  const read = (obj, names, { required = true } = {}) => {
+    const f = fieldAlias(obj, names);
+    if (f.conflict) return { ok: false, present: true };
+    if (!f.present) return required ? { ok: false, present: false } : { ok: true, value: undefined, present: false };
+    return { ok: true, value: f.value, present: true };
+  };
+  const exactBool = (v) => typeof v === 'boolean';
+  const exactInt = (v) => typeof v === 'number' && Number.isInteger(v);
+  const nonEmptyString = (v) => typeof v === 'string' && v.trim().length > 0;
+  const stringArray = (v) => Array.isArray(v) && v.every((x) => typeof x === 'string');
+  const hexArray = (v) => Array.isArray(v) && v.every((x) => typeof x === 'string' && R4_HEX64.test(x));
+
+  // 任务与轮次：正常第四轮已完成，并在 rev4 前由门禁阻断（支持扁平或嵌套 stage 对象）。
+  const nestedStage = isPlainObject(ev.stage) ? ev.stage : null;
+  const evStage = nestedStage
+    ? { ok: true, value: nestedStage.name ?? nestedStage.stage ?? nestedStage.key }
+    : read(ev, ['stage']);
+  const evStageStatus = nestedStage
+    ? read(nestedStage, ['status', 'stage_status', 'stageStatus'])
+    : read(ev, ['stage_status', 'stageStatus']);
+  const evEntered = nestedStage
+    ? read(nestedStage, ['entered', 'entered_r4', 'enteredR4'])
+    : read(ev, ['entered_r4', 'enteredR4']);
+  const evBlockedBefore = nestedStage
+    ? read(nestedStage, ['blocked_before', 'blockedBefore', 'blockedBeforeStage'])
+    : read(ev, ['blocked_before', 'blockedBefore']);
+  const evPrepFailed = nestedStage
+    ? read(nestedStage, ['preparation_failed', 'preparationFailed'])
+    : read(ev, ['preparation_failed', 'preparationFailed']);
+  if (!evStage.ok || evStage.value !== 'r4'
+      || !evStageStatus.ok || evStageStatus.value !== 'done'
+      || !evEntered.ok || evEntered.value !== true
+      || !evBlockedBefore.ok || evBlockedBefore.value !== 'rev4'
+      || !evPrepFailed.ok || evPrepFailed.value !== false) {
+    return fail(R4_ATTEMPT_REASONS.IDENTITY);
+  }
+
+  const v = read(ev, ['verdict']);
+  const verdict = v.ok && isPlainObject(v.value)
+    ? v.value
+    : (hasOwn(ev, 'seat_verdicts') || hasOwn(ev, 'seatVerdicts') || hasOwn(ev, 'strong_objections') ? ev : null);
+  if (!isPlainObject(verdict)) return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+
+  // 完整性
+  const status = read(verdict, ['status']);
+  const pluginExit = read(verdict, ['plugin_exit', 'pluginExit']);
+  const depth = read(verdict, ['depth']);
+  const complete = read(verdict, ['complete']);
+  const quorumMet = read(verdict, ['quorum_met', 'quorumMet']);
+  const collectedOnly = read(verdict, ['collected_only', 'collectedOnly']);
+  const localQuorumMet = read(verdict, ['local_quorum_met', 'localQuorumMet']);
+  const votingMode = read(verdict, ['voting_mode', 'votingMode']);
+  if (!status.ok || status.value !== 'completed'
+      || !pluginExit.ok || !exactInt(pluginExit.value) || pluginExit.value !== 0
+      || !depth.ok || !['standard', 'deep'].includes(depth.value)
+      || !complete.ok || complete.value !== true
+      || !quorumMet.ok || quorumMet.value !== true
+      || !collectedOnly.ok || collectedOnly.value !== false
+      || !localQuorumMet.ok || localQuorumMet.value !== true
+      || !votingMode.ok || votingMode.value !== null) {
+    return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+  }
+
+  // 交付：实际独立意见、互评、综合稿与对应深度交付。
+  let deliveryField = read(ev, ['delivery', 'deliveries']);
+  if (!deliveryField.ok || !isPlainObject(deliveryField.value)) {
+    deliveryField = read(verdict, ['delivery', 'deliveries']);
+  }
+  if (!deliveryField.ok || !isPlainObject(deliveryField.value)) return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+  const delivery = deliveryField.value;
+  const dResponses = read(delivery, ['responses']);
+  const dCritiques = read(delivery, ['critiques']);
+  const dSynthesis = read(delivery, ['synthesis']);
+  const dRevisions = read(delivery, ['revisions']);
+  const dParsed = read(delivery, ['summary_parsed', 'summaryParsed']);
+  const dSeatArtifacts = read(delivery, ['seat_artifacts', 'seatArtifacts']);
+  if (!dResponses.ok || dResponses.value !== true
+      || !dCritiques.ok || dCritiques.value !== true
+      || !dSynthesis.ok || dSynthesis.value !== true
+      || !dRevisions.ok || !exactBool(dRevisions.value)
+      || (depth.value === 'deep' && dRevisions.value !== true)
+      || !dParsed.ok || dParsed.value !== true
+      || !dSeatArtifacts.ok || !exactInt(dSeatArtifacts.value) || dSeatArtifacts.value !== 5) {
+    return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+  }
+
+  // 独立门禁与阻断数组
+  const requiredDeliveryMet = read(verdict, ['required_delivery_met', 'requiredDeliveryMet']);
+  const passable = read(verdict, ['passable']);
+  const reasons = read(verdict, ['not_passable_reasons', 'notPassableReasons']);
+  const problems = read(verdict, ['problems']);
+  const degradedSeats = read(verdict, ['degraded_seats', 'degradedSeats']);
+  const strongUnparsed = read(verdict, ['strong_unparsed', 'strongUnparsed']);
+  const contractProblems = read(verdict, ['voting_contract_problems', 'votingContractProblems']);
+  const ordinaryObjections = read(verdict, ['ordinary_objections', 'ordinaryObjections']);
+  for (const arr of [reasons, problems, degradedSeats, strongUnparsed, contractProblems, ordinaryObjections]) {
+    if (!arr.ok || !Array.isArray(arr.value)) return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+  }
+  if (requiredDeliveryMet.ok !== true || requiredDeliveryMet.value !== true
+      || passable.ok !== true || passable.value !== false
+      || problems.value.length !== 0 || degradedSeats.value.length !== 0
+      || strongUnparsed.value.length !== 0 || contractProblems.value.length !== 0
+      || ordinaryObjections.value.length !== 0) {
+    return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+  }
+  if (!reasons.value.length || !reasons.value.every((x) => x === R4_STRONG_REASON_TEXT)) {
+    return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+  }
+
+  // 席位明细、票源与证明
+  const seatVerdicts = read(verdict, ['seat_verdicts', 'seatVerdicts']);
+  const proofs = read(verdict, ['seat_origin_proofs', 'seatOriginProofs']);
+  const approvingOrigins = read(verdict, ['approving_origins', 'approvingOrigins']);
+  const strongObjections = read(verdict, ['strong_objections', 'strongObjections']);
+  let blocking = read(verdict, ['blocking']);
+  if (!blocking.ok) blocking = read(ev, ['blocking']);
+  if (!blocking.ok) blocking = read(ev, ['blocking_items', 'blockingItems']);
+  if (!seatVerdicts.ok || !Array.isArray(seatVerdicts.value) || seatVerdicts.value.length !== 5
+      || !proofs.ok || !Array.isArray(proofs.value) || proofs.value.length !== 5
+      || !strongObjections.ok || !Array.isArray(strongObjections.value) || strongObjections.value.length === 0 || strongObjections.value.length > 5
+      || !blocking.ok || !Array.isArray(blocking.value) || blocking.value.length === 0 || blocking.value.length > R4_MAX_BLOCKING
+      || !approvingOrigins.ok || !exactInt(approvingOrigins.value)
+      || approvingOrigins.value < 2 || approvingOrigins.value > 5) {
+    return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+  }
+
+  // 计数覆盖：完整数组逐项传送，原始条目数必须一致。
+  let countsField = read(verdict, ['counts']);
+  if (!countsField.ok) countsField = read(ev, ['counts']);
+  if (!countsField.ok || !isPlainObject(countsField.value)) return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+  const counts = countsField.value;
+  const countPairs = [
+    [['seat_verdicts', 'seatVerdicts'], seatVerdicts.value.length],
+    [['seat_origin_proofs', 'seatOriginProofs'], proofs.value.length],
+    [['strong_objections', 'strongObjections'], strongObjections.value.length],
+    [['strong_unparsed', 'strongUnparsed'], strongUnparsed.value.length],
+    [['ordinary_objections', 'ordinaryObjections'], ordinaryObjections.value.length],
+    [['degraded_seats', 'degradedSeats'], degradedSeats.value.length],
+    [['problems'], problems.value.length],
+    [['voting_contract_problems', 'votingContractProblems'], contractProblems.value.length],
+    [['not_passable_reasons', 'notPassableReasons'], reasons.value.length],
+    [['blocking'], blocking.value.length],
+  ];
+  for (const [names, len] of countPairs) {
+    const c = read(counts, names);
+    if (!c.ok || !exactInt(c.value) || c.value !== len) return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+  }
+
+  // 逐席核对冻结五席（index/seat/persona/策略/规范来源/实际模型）。
+  const seenSeatIndexes = new Set();
+  for (const rawSeat of seatVerdicts.value) {
+    if (!isPlainObject(rawSeat)) return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+    const index = read(rawSeat, ['index']);
+    if (!index.ok || !exactInt(index.value) || index.value < 0 || index.value > 4 || seenSeatIndexes.has(index.value)) {
+      return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+    }
+    seenSeatIndexes.add(index.value);
+    const plan = seats[index.value];
+    const seatField = read(rawSeat, ['seat']);
+    const persona = read(rawSeat, ['persona']);
+    const policy = read(rawSeat, ['policy']);
+    const origin = read(rawSeat, ['canonicalOriginKey', 'canonical_origin_key']);
+    const responses = read(rawSeat, ['responses']);
+    const critiques = read(rawSeat, ['critiques']);
+    const finalPhase = read(rawSeat, ['final_phase', 'finalPhase']);
+    const final = read(rawSeat, ['final']);
+    if (!seatField.ok || seatField.value !== plan.role
+        || !persona.ok || persona.value !== plan.persona
+        || !policy.ok || policy.value !== plan.policy
+        || !origin.ok || typeof origin.value !== 'string' || !plan.canonicalAllowed.has(origin.value)
+        || !responses.ok || typeof responses.value !== 'string' || !R4_VOTE_VALUES.has(responses.value)
+        || !critiques.ok || typeof critiques.value !== 'string' || !R4_VOTE_VALUES.has(critiques.value)
+        || !finalPhase.ok || !['critiques', 'revisions'].includes(finalPhase.value)
+        || !final.ok || typeof final.value !== 'string' || !R4_VOTE_VALUES.has(final.value)) {
+      return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+    }
+    if (depth.value === 'standard') {
+      if (finalPhase.value !== 'critiques' || final.value !== critiques.value) return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+    } else {
+      const revisions = read(rawSeat, ['revisions']);
+      if (!revisions.ok || typeof revisions.value !== 'string' || !R4_VOTE_VALUES.has(revisions.value)
+          || finalPhase.value !== 'revisions' || final.value !== revisions.value) {
+        return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+      }
+    }
+  }
+  if (seenSeatIndexes.size !== 5) return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+
+  // 票源证明：逐席绑定冻结计划；兼容席核对路由/映射/请求/产物，原生席核对来源与实际模型。
+  const seenProofSeats = new Set();
+  for (const proof of proofs.value) {
+    if (!isPlainObject(proof)) return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+    const seatId = read(proof, ['seatId', 'seat_id']);
+    if (!seatId.ok || typeof seatId.value !== 'string') return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+    const plan = seats.find((s) => s.id === seatId.value);
+    if (!plan || seenProofSeats.has(seatId.value)) return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+    seenProofSeats.add(seatId.value);
+    const proofSeat = read(proof, ['seat'], { required: plan.compat ? false : true });
+    const proofPersona = read(proof, ['persona'], { required: plan.compat ? false : true });
+    const expectedOrigin = read(proof, ['expectedOrigin', 'expected_origin']);
+    const actualModel = read(proof, ['actualModel', 'actual_model']);
+    const verified = read(proof, ['verified']);
+    const correlations = read(proof, ['requestCorrelationIds', 'request_correlation_ids'], { required: false });
+    if ((plan.compat ? (proofSeat.present && (!proofSeat.ok || proofSeat.value !== plan.role))
+        : (!proofSeat.ok || proofSeat.value !== plan.role))
+        || (plan.compat ? (proofPersona.present && (!proofPersona.ok || proofPersona.value !== plan.persona))
+          : (!proofPersona.ok || proofPersona.value !== plan.persona))
+        || !expectedOrigin.ok || typeof expectedOrigin.value !== 'string' || !plan.canonicalAllowed.has(expectedOrigin.value)
+        || !actualModel.ok || typeof actualModel.value !== 'string' || !plan.expectedModels.includes(actualModel.value)
+        || !verified.ok || verified.value !== true) {
+      return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+    }
+    if (correlations.present && (!correlations.ok || !stringArray(correlations.value))) return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+    if (plan.compat) {
+      const routeId = read(proof, ['routeId', 'route_id']);
+      const routeRevision = read(proof, ['routeRevision', 'route_revision']);
+      const responseSha = read(proof, ['responseSha256', 'response_sha256']);
+      const artifactSha = read(proof, ['artifactSha256', 'artifact_sha256']);
+      const artifactsOk = artifactSha.ok && (
+        (Array.isArray(artifactSha.value) && artifactSha.value.length > 0 && hexArray(artifactSha.value))
+        || (isPlainObject(artifactSha.value) && Object.keys(artifactSha.value).length > 0
+          && Object.values(artifactSha.value).every((x) => typeof x === 'string' && R4_HEX64.test(x)))
+      );
+      if (!routeId.ok || routeId.value !== plan.routeId
+          || !routeRevision.ok || String(routeRevision.value) !== plan.routeRevision
+          || !correlations.ok || correlations.value.length === 0
+          || !responseSha.ok || !hexArray(responseSha.value) || responseSha.value.length === 0
+          || !artifactsOk) {
+        return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+      }
+    }
+  }
+  if (seenProofSeats.size !== 5) return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+
+  // 计算入口聚合赞成来源数与有计票权的有效赞成来源数（两者分别核验，不要求相等）。
+  const seatByIndex = new Map(seatVerdicts.value.map((s) => [s.index, s]));
+  const approveOriginFamilies = new Set();
+  const votingApproveOrigins = new Set();
+  for (const seat of seatVerdicts.value) {
+    const plan = seats[seat.index];
+    if (seat.final === 'APPROVE') {
+      approveOriginFamilies.add(plan.originFamily);
+      if (plan.policy !== 'non_voting') votingApproveOrigins.add(plan.canonicalOriginKey);
+    }
+  }
+  if (approveOriginFamilies.size !== approvingOrigins.value || votingApproveOrigins.size < 2) {
+    return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+  }
+
+  // 强席与内容：原始 strong_objections 非空、精确 REVISE，与 strong policy 的非赞成终票双向全等。
+  for (const seat of seatVerdicts.value) {
+    const plan = seats[seat.index];
+    if (plan.policy !== 'strong' && seat.final !== 'APPROVE') return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+  }
+  const expectedStrong = new Map();
+  for (const seat of seatVerdicts.value) {
+    const plan = seats[seat.index];
+    if (plan.policy === 'strong' && seat.final !== 'APPROVE') {
+      if (seat.final !== 'REVISE') return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+      expectedStrong.set(`${seat.index}|${plan.role}|${seat.finalPhase || seat.final_phase}`, seat);
+    }
+  }
+  const strongKeys = new Set();
+  for (const item of strongObjections.value) {
+    if (!isPlainObject(item)) return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+    for (const key of ['index', 'seat', 'phase', 'verdict']) {
+      if (!hasOwn(item, key)) return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+    }
+    if (!exactInt(item.index) || item.index < 0 || item.index > 4
+        || typeof item.seat !== 'string' || typeof item.phase !== 'string'
+        || typeof item.verdict !== 'string' || item.verdict !== 'REVISE') {
+      return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+    }
+    const seat = seatByIndex.get(item.index);
+    const plan = seats[item.index];
+    if (!seat || !plan || plan.policy !== 'strong' || item.seat !== plan.role
+        || item.phase !== (seat.final_phase || seat.finalPhase)
+        || seat.final !== 'REVISE') {
+      return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+    }
+    const key = `${item.index}|${item.seat}|${item.phase}`;
+    if (strongKeys.has(key) || !expectedStrong.has(key)) return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+    strongKeys.add(key);
+  }
+  if (strongKeys.size !== expectedStrong.size) return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+
+  // 报告内容阻塞项：逐项核对定位、原文、摘要与校验结果；每票至少一项、每项恰归一票、无额外阻断。
+  const strongCoverage = new Map([...strongKeys].map((key) => [key, 0]));
+  const ordinals = new Set();
+  for (const item of blocking.value) {
+    if (!isPlainObject(item)) return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+    const ordinal = read(item, ['ordinal', 'index']);
+    const seatIndex = read(item, ['seatIndex', 'seat_index']);
+    const seatRole = read(item, ['seat']);
+    const phase = read(item, ['phase']);
+    const materialRole = read(item, ['materialRole', 'material_role']);
+    const startLine = read(item, ['startLine', 'start_line']);
+    const endLine = read(item, ['endLine', 'end_line']);
+    const quote = read(item, ['quote']);
+    const quoteDigest = read(item, ['quoteDigest', 'quote_digest']);
+    const targetDigest = read(item, ['targetDigest', 'target_digest']);
+    const requirement = read(item, ['requirementSummary', 'requirement_summary', 'issue']);
+    const origin = read(item, ['origin']);
+    const verification = read(item, ['verification']);
+    if (!ordinal.ok || !exactInt(ordinal.value) || ordinal.value < 0 || ordinals.has(ordinal.value)
+        || !seatIndex.ok || !exactInt(seatIndex.value) || seatIndex.value < 0 || seatIndex.value > 4
+        || !seatRole.ok || typeof seatRole.value !== 'string'
+        || !phase.ok || typeof phase.value !== 'string'
+        || !materialRole.ok || !R4_MATERIAL_ROLES.has(materialRole.value)
+        || !startLine.ok || !exactInt(startLine.value) || startLine.value < 1
+        || !endLine.ok || !exactInt(endLine.value) || endLine.value < startLine.value
+        || !quote.ok || !nonEmptyString(quote.value) || quote.value.length > 4000
+        || !quoteDigest.ok || typeof quoteDigest.value !== 'string' || !R4_HEX64.test(quoteDigest.value)
+        || quoteDigest.value !== sha256(quote.value)
+        || !targetDigest.ok || typeof targetDigest.value !== 'string' || !R4_HEX64.test(targetDigest.value)
+        || !requirement.ok || !nonEmptyString(requirement.value) || requirement.value.length > 1000
+        || !origin.ok || origin.value !== 'stage'
+        || !verification.ok || !isPlainObject(verification.value)) {
+      return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+    }
+    ordinals.add(ordinal.value);
+    const verifyNames = [
+      ['quoteMatched', 'quote_matched'], ['rangeValid', 'range_valid'],
+      ['targetLocated', 'target_located'], ['digestValid', 'digest_valid'],
+    ];
+    for (const names of verifyNames) {
+      const flag = read(verification.value, names);
+      if (!flag.ok || flag.value !== true) return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+    }
+    const key = `${seatIndex.value}|${seatRole.value}|${phase.value}`;
+    if (!strongCoverage.has(key)) return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+    strongCoverage.set(key, strongCoverage.get(key) + 1);
+  }
+  if (blocking.value.length === 0 || [...strongCoverage.values()].some((count) => count < 1)) {
+    return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+  }
+
+  return {
+    ok: true,
+    reason: R4_AUTO_SUCCESS_REASON,
+    review: {
+      stage: 'r4',
+      approvingOrigins: approvingOrigins.value,
+      strongObjections: strongObjections.value.map(({ seat, verdict }) => ({ seat, verdict })),
+      issues: [],
+      substantive: true,
+    },
+  };
+}
+
 export const TOPIC_STATUS = {
   unverified: '待邮箱校验', pending: '待审批', rejected: '未通过', queued: '待讨论', discussing: '讨论中',
   completed: '已完成', failed: '讨论中断', cancelled: '已取消',
@@ -105,7 +668,8 @@ function cleanText(v, max, { multiline = false } = {}) {
   return { text: s, tooLong: [...s].length > max };
 }
 
-export function createTopicStore(db, { audit, discussionModels }) {
+export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [] }) {
+  const autoR4TopicSet = parseAutoR4TopicSet(autoR4Topics);
   db.run(`
     CREATE TABLE IF NOT EXISTS topic_execution_leases (
       topic_id INTEGER PRIMARY KEY,
@@ -126,6 +690,38 @@ export function createTopicStore(db, { audit, discussionModels }) {
       created_at TEXT NOT NULL
     )
   `);
+  // 第四轮自动续修：与 topics 同库同事务；失败即抛错阻止启动，绝不在内存中继续自动授权。
+  db.run(`
+    CREATE TABLE IF NOT EXISTS topic_r4_attempts (
+      topic_id INTEGER NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+      public_id TEXT NOT NULL,
+      resubmits INTEGER NOT NULL DEFAULT 0,
+      start_event_id INTEGER NOT NULL,
+      queued_at TEXT,
+      resume_event_id INTEGER,
+      config_digest TEXT,
+      generation INTEGER,
+      lease_hash TEXT,
+      attempt_id TEXT,
+      archive_digest TEXT,
+      result_digest TEXT,
+      outcome TEXT CHECK(outcome IS NULL OR outcome IN ('queued', 'failed')),
+      reason TEXT,
+      settled_at TEXT,
+      auto_no INTEGER CHECK(auto_no IS NULL OR auto_no IN (1, 2)),
+      next_resume_id INTEGER,
+      next_queued_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (topic_id, start_event_id)
+    )
+  `);
+  db.run(`CREATE UNIQUE INDEX IF NOT EXISTS idx_topic_r4_attempts_attempt
+    ON topic_r4_attempts(topic_id, attempt_id) WHERE attempt_id IS NOT NULL`);
+  db.run(`CREATE UNIQUE INDEX IF NOT EXISTS idx_topic_r4_attempts_archive
+    ON topic_r4_attempts(topic_id, archive_digest) WHERE archive_digest IS NOT NULL`);
+  db.run(`CREATE UNIQUE INDEX IF NOT EXISTS idx_topic_r4_attempts_auto_no
+    ON topic_r4_attempts(topic_id, auto_no) WHERE auto_no IS NOT NULL`);
 
   function isValidationTopic(topicId, publicId = null) {
     if (!topicId) return false;
@@ -154,23 +750,200 @@ export function createTopicStore(db, { audit, discussionModels }) {
   const getByPublicId = (pid) => db.get('SELECT * FROM topics WHERE public_id = :pid', { pid: String(pid || '').slice(0, 40) }) || null;
 
   function event(topicId, { kind, stage = null, message, internal = false }) {
-    db.run('INSERT INTO topic_events(topic_id, at, kind, stage, message, internal) VALUES(:id, :at, :kind, :stage, :message, :internal)', {
+    const res = db.run('INSERT INTO topic_events(topic_id, at, kind, stage, message, internal) VALUES(:id, :at, :kind, :stage, :message, :internal)', {
       id: topicId, at: now(), kind, stage: stage ? String(stage).slice(0, 40) : null, message: ['resume', 'review-blocked'].includes(kind) ? message : String(message || '').slice(0, 8000), internal: internal ? 1 : 0,
     });
+    return Number(res.lastInsertRowid);
   }
 
   function events(topicId, { includeInternal = false } = {}) {
     return db.all(`SELECT * FROM topic_events WHERE topic_id = :id ${includeInternal ? '' : 'AND internal = 0'} ORDER BY id`, { id: topicId });
   }
 
+  function parseEventJson(message) {
+    try { return JSON.parse(message); } catch { return null; }
+  }
+
+  function allEvents(topicId) {
+    return db.all('SELECT * FROM topic_events WHERE topic_id = :id ORDER BY id', { id: Number(topicId) });
+  }
+
+  function latestStartEventId(topicId) {
+    const row = db.get(`SELECT id FROM topic_events WHERE topic_id = :id AND kind = 'status'
+      AND message IN ('开始讨论', '开始翻译解读') ORDER BY id DESC LIMIT 1`, { id: Number(topicId) });
+    return row ? Number(row.id) : null;
+  }
+
+  function finalReviewHistory(evts) {
+    let seen = false;
+    let previousFinalQueuedAt = null;
+    for (const e of evts) {
+      if (e.kind === 'resume') {
+        const g = parseEventJson(e.message);
+        if (!isPlainObject(g)) continue;
+        if (typeof g.previousFinalQueuedAt === 'string' && g.previousFinalQueuedAt) {
+          seen = true;
+          if (!previousFinalQueuedAt) previousFinalQueuedAt = g.previousFinalQueuedAt;
+        }
+        if (g.review?.source === 'final-review' || g.finalReview === true || g.source === 'final-review') seen = true;
+      } else if (e.kind === 'review-blocked') {
+        const r = parseEventJson(e.message);
+        if (r?.source === 'final-review') seen = true;
+      } else if (e.kind === 'error' && e.stage === 'final') {
+        seen = true;
+      }
+    }
+    return { seen, previousFinalQueuedAt };
+  }
+
+  function attemptsForTopic(topicId) {
+    return db.all('SELECT * FROM topic_r4_attempts WHERE topic_id = :id ORDER BY start_event_id', { id: Number(topicId) });
+  }
+
+  function autoUsedCount(topicId) {
+    return db.get("SELECT COUNT(*) AS n FROM topic_r4_attempts WHERE topic_id = :id AND outcome = 'queued'", { id: Number(topicId) }).n;
+  }
+
+  function topicRequiresAutoWorker(topic) {
+    if (!topic) return false;
+    if (db.get('SELECT 1 AS x FROM topic_r4_attempts WHERE topic_id = :id LIMIT 1', { id: topic.id })) return true;
+    return allEvents(topic.id).some((e) => {
+      if (e.kind !== 'resume') return false;
+      const g = parseEventJson(e.message);
+      return isPlainObject(g) && (g.mode === 'auto' || g.autoResumeId || g.autoNo);
+    });
+  }
+
+  function resumeEventForQueued(topic) {
+    const evts = allEvents(topic.id);
+    for (let i = evts.length - 1; i >= 0; i -= 1) {
+      const e = evts[i];
+      if (e.kind === 'status' && e.message === '开始讨论') break;
+      if (e.kind !== 'resume') continue;
+      const g = parseEventJson(e.message);
+      if (!isPlainObject(g)) continue;
+      if (g.queuedAt === topic.queued_at) return { id: Number(e.id), guidance: g };
+      break;
+    }
+    return null;
+  }
+
+  function sourceResult(overrides = {}) {
+    return {
+      kind: 'unknown', eventId: null, previousFinalQueuedAt: false, reviewSource: null,
+      finalReview: false, strategySwitch: false, legacy: false, ...overrides,
+    };
+  }
+
+  /**
+   * 判定当前（或即将开始的）队列批次的续做来源。
+   * queuedTopic=true 时在 queued→discussing 前调用；否则按 discussing 的开始事件求值。
+   */
+  function classifyBatchSource(topic, { startEventId = null, queued = false, resumeEventIdHint = null } = {}) {
+    const evts = allEvents(topic.id);
+    const starts = evts.filter((e) => e.kind === 'status' && ['开始讨论', '开始翻译解读'].includes(e.message));
+    let prevStartId = null;
+    if (queued) {
+      prevStartId = starts.length ? Number(starts[starts.length - 1].id) : null;
+    } else {
+      if (!startEventId || !starts.some((e) => Number(e.id) === Number(startEventId))) return sourceResult();
+      const before = starts.filter((e) => Number(e.id) < Number(startEventId));
+      prevStartId = before.length ? Number(before[before.length - 1].id) : null;
+    }
+    const limitId = queued ? Infinity : Number(startEventId);
+    const resumes = evts.filter((e) => e.kind === 'resume' && (!prevStartId || Number(e.id) > prevStartId) && Number(e.id) < limitId);
+    const history = finalReviewHistory(evts);
+    if (!resumes.length) {
+      const priorStart = queued ? starts.length > 0 : prevStartId !== null;
+      const anyResume = evts.some((e) => e.kind === 'resume');
+      const hasAttempts = startEventId
+        ? !!db.get('SELECT 1 AS x FROM topic_r4_attempts WHERE topic_id = :id AND start_event_id <> :sid LIMIT 1', { id: topic.id, sid: Number(startEventId) })
+        : !!db.get('SELECT 1 AS x FROM topic_r4_attempts WHERE topic_id = :id LIMIT 1', { id: topic.id });
+      if (!priorStart && !anyResume && !hasAttempts && !history.seen) {
+        return sourceResult({ kind: 'first', eventId: null });
+      }
+      return sourceResult({ previousFinalQueuedAt: history.seen, reviewSource: history.seen ? 'final-review' : null });
+    }
+    const resumeEvt = resumes[resumes.length - 1];
+    const resumeId = Number(resumeEvt.id);
+    const guidance = parseEventJson(resumeEvt.message);
+    if (!isPlainObject(guidance)) return sourceResult({ previousFinalQueuedAt: history.seen });
+    if (resumeEventIdHint !== null && resumeEventIdHint !== undefined && Number(resumeEventIdHint) !== resumeId) {
+      return sourceResult({ previousFinalQueuedAt: history.seen || Boolean(guidance.previousFinalQueuedAt) });
+    }
+    if (guidance.queuedAt !== topic.queued_at) {
+      return sourceResult({ previousFinalQueuedAt: history.seen || Boolean(guidance.previousFinalQueuedAt) });
+    }
+    const reviewSource = typeof guidance.review?.source === 'string' ? guidance.review.source : null;
+    const baseFlags = {
+      previousFinalQueuedAt: history.seen || Boolean(guidance.previousFinalQueuedAt),
+      reviewSource: history.seen && reviewSource === 'final-review' ? 'final-review' : reviewSource,
+      finalReview: guidance.finalReview === true,
+      strategySwitch: guidance.strategySwitch === true,
+      legacy: guidance.legacy === true,
+    };
+    if (history.seen || history.previousFinalQueuedAt || guidance.previousFinalQueuedAt
+        || reviewSource === 'final-review' || baseFlags.finalReview || baseFlags.strategySwitch || baseFlags.legacy) {
+      const kind = history.seen || guidance.previousFinalQueuedAt || reviewSource === 'final-review' ? 'final-review' : 'unknown';
+      return sourceResult({ ...baseFlags, kind, eventId: resumeId });
+    }
+    if (guidance.mode === 'auto') {
+      const row = db.get(`SELECT * FROM topic_r4_attempts WHERE topic_id = :id AND public_id = :pid
+        AND outcome = 'queued' AND next_resume_id = :rid`, { id: topic.id, pid: topic.public_id, rid: resumeId });
+      if (!row || !(row.auto_no === 1 || row.auto_no === 2) || guidance.autoNo !== row.auto_no
+          || guidance.parentAttemptId !== row.attempt_id || row.next_queued_at !== topic.queued_at
+          || guidance.stage !== 'r4' || guidance.revise !== true) {
+        return sourceResult({ ...baseFlags, kind: 'unknown', eventId: resumeId });
+      }
+      return sourceResult({ ...baseFlags, kind: 'auto', eventId: resumeId });
+    }
+    if (guidance.mode === 'manual' || guidance.mode === undefined) {
+      if (guidance.autoResumeId !== undefined && guidance.autoResumeId !== null) {
+        const row = db.get(`SELECT * FROM topic_r4_attempts WHERE topic_id = :id AND public_id = :pid
+          AND outcome = 'queued' AND next_resume_id = :rid`, { id: topic.id, pid: topic.public_id, rid: Number(guidance.autoResumeId) });
+        if (!row || !(row.auto_no === 1 || row.auto_no === 2) || guidance.autoNo !== row.auto_no
+            || guidance.parentAttemptId !== row.attempt_id || guidance.stage !== 'r4' || guidance.revise !== true) {
+          return sourceResult({ ...baseFlags, kind: 'unknown', eventId: resumeId });
+        }
+        return sourceResult({ ...baseFlags, kind: 'auto', eventId: resumeId });
+      }
+      if (guidance.source && !['manual-r4', 'manual-other', 'cancelled', 'final-review'].includes(guidance.source)) {
+        return sourceResult({ ...baseFlags, kind: 'unknown', eventId: resumeId });
+      }
+      if (guidance.source === 'manual-other' || guidance.source === 'cancelled') {
+        return sourceResult({ ...baseFlags, kind: 'unknown', eventId: resumeId });
+      }
+      if (guidance.stage !== 'r4' || guidance.revise !== true || !isPlainObject(guidance.review)
+          || guidance.review.stage !== 'r4' || guidance.review.substantive !== true
+          || guidance.review.source === 'final-review') {
+        return sourceResult({ ...baseFlags, kind: 'unknown', eventId: resumeId });
+      }
+      if (prevStartId === null) return sourceResult({ ...baseFlags, kind: 'unknown', eventId: resumeId });
+      const cycle = evts.filter((e) => Number(e.id) > prevStartId && Number(e.id) < resumeId);
+      const errors = cycle.filter((e) => e.kind === 'error');
+      if (!errors.length || errors.some((e) => e.stage && !['r4', 'rev4'].includes(e.stage))) {
+        return sourceResult({ ...baseFlags, kind: 'unknown', eventId: resumeId });
+      }
+      const blocked = cycle.filter((e) => e.kind === 'review-blocked').map((e) => parseEventJson(e.message)).filter(isPlainObject);
+      const lastBlocked = blocked.length ? blocked[blocked.length - 1] : null;
+      if (!lastBlocked || lastBlocked.stage !== 'r4' || lastBlocked.substantive !== true
+          || lastBlocked.source === 'final-review') {
+        return sourceResult({ ...baseFlags, kind: 'unknown', eventId: resumeId });
+      }
+      return sourceResult({ ...baseFlags, kind: 'manual-r4', eventId: resumeId });
+    }
+    return sourceResult({ ...baseFlags, kind: 'unknown', eventId: resumeId });
+  }
+
   // 状态迁移：from 为允许的当前状态；不满足时报错，避免并发操作把议题推到错误状态
-  function transition(id, from, to, patch = {}, message = null) {
+  function transition(id, from, to, patch = {}, message = null, eventMeta = null) {
     const t = get(id);
     if (!t) throw new UserError('议题不存在', 404);
     if (!from.includes(t.status)) throw new UserError(`议题当前状态为“${TOPIC_STATUS[t.status]}”，不能执行该操作`, 409);
     const sets = ['status = :to', 'updated_at = :t', ...Object.keys(patch).map((k) => `${k} = :${k}`)];
     db.run(`UPDATE topics SET ${sets.join(', ')} WHERE id = :id AND status = :from`, { ...patch, to, t: now(), id: t.id, from: t.status });
-    event(t.id, { kind: 'status', message: message || `状态：${TOPIC_STATUS[t.status]} → ${TOPIC_STATUS[to]}` });
+    const eventId = event(t.id, { kind: 'status', message: message || `状态：${TOPIC_STATUS[t.status]} → ${TOPIC_STATUS[to]}` });
+    if (eventMeta && typeof eventMeta === 'object') eventMeta.eventId = eventId;
     return get(t.id);
   }
 
@@ -724,17 +1497,74 @@ export function createTopicStore(db, { audit, discussionModels }) {
       if (reportType !== undefined && reportType !== '' && !strategySwitch) {
         throw new UserError('仅可在重新排队时将未设置报告类型的议题设为务虚研讨');
       }
-      const last = current ? lastInterruption(current, events(current.id, { includeInternal: true })) : null;
+      const evts = events(current.id, { includeInternal: true });
+      const last = current.status === 'failed' ? lastInterruption(current, evts) : null;
+      const history = finalReviewHistory(evts);
+      let autoIdentity = null;
+      if (current.status === 'failed') {
+        const bound = evts.findLast((e) => {
+          if (e.kind !== 'resume') return false;
+          const g = parseEventJson(e.message);
+          return isPlainObject(g) && g.queuedAt === current.queued_at;
+        });
+        const boundGuidance = bound ? parseEventJson(bound.message) : null;
+        if (isPlainObject(boundGuidance)) {
+          const autoResumeId = boundGuidance.mode === 'auto' ? Number(bound.id)
+            : (boundGuidance.autoResumeId !== undefined && boundGuidance.autoResumeId !== null ? Number(boundGuidance.autoResumeId) : null);
+          if (autoResumeId) {
+            const row = db.get(`SELECT * FROM topic_r4_attempts WHERE topic_id = :id AND public_id = :pid
+              AND outcome = 'queued' AND next_resume_id = :rid`, { id: current.id, pid: current.public_id, rid: autoResumeId });
+            if (row && row.auto_no === boundGuidance.autoNo && row.attempt_id === boundGuidance.parentAttemptId) {
+              autoIdentity = {
+                autoResumeId, parentAttemptId: boundGuidance.parentAttemptId,
+                autoNo: boundGuidance.autoNo, review: boundGuidance.review || null,
+              };
+            }
+          }
+        }
+      }
+      let stage = last?.review?.stage ?? (last?.legacyR4 ? 'r4' : null);
+      let review = last?.review ?? null;
+      let revise = last?.review?.substantive === true;
+      let legacy = last?.legacyR4 === true && !last?.review;
+      if (current.status === 'cancelled') {
+        stage = null;
+        review = null;
+        revise = false;
+        legacy = false;
+        autoIdentity = null;
+      } else if (autoIdentity && stage && review) {
+        // 已裁决的内容中断按新人工动作处理，不再沿用原自动续做身份。
+        autoIdentity = null;
+      } else if (autoIdentity && (!stage || !review)) {
+        // 自动续修在途因技术错误中断后，管理员空说明重排仍沿用原 r4 前修身份，不丢前修绑定。
+        stage = 'r4';
+        revise = true;
+        review = review || autoIdentity.review;
+        legacy = false;
+      }
+      const prevFinal = (history.seen || history.previousFinalQueuedAt || last?.previousFinalQueuedAt
+        || review?.source === 'final-review')
+        ? (last?.previousFinalQueuedAt || history.previousFinalQueuedAt || current.queued_at) : null;
+      const source = (history.seen || history.previousFinalQueuedAt || review?.source === 'final-review' || prevFinal)
+        ? 'final-review'
+        : autoIdentity ? 'auto-continuation'
+          : (stage === 'r4' && revise && review ? 'manual-r4' : (current.status === 'cancelled' ? 'cancelled' : 'manual-other'));
       const t = transition(id, ['failed', 'cancelled'], 'queued', {
         queued_at: now(), finished_at: null, ...(strategySwitch ? { report_type: 'strategy' } : {}),
       }, '管理员已重新排队');
       event(t.id, { kind: 'resume', internal: true, message: JSON.stringify({
         queuedAt: t.queued_at, note: clean.text,
-        stage: last?.review?.stage ?? (last?.legacyR4 ? 'r4' : null),
-        review: last?.review ?? null,
+        mode: 'manual',
+        source,
+        stage,
+        review,
         ...(strategySwitch ? { strategySwitch: true } : {}),
-        ...(last?.previousFinalQueuedAt ? { previousFinalQueuedAt: last.previousFinalQueuedAt } : {}),
-        revise: last?.review?.substantive === true, legacy: last?.legacyR4 === true && !last?.review,
+        ...(prevFinal ? { previousFinalQueuedAt: prevFinal } : {}),
+        ...(autoIdentity ? {
+          autoResumeId: autoIdentity.autoResumeId, parentAttemptId: autoIdentity.parentAttemptId, autoNo: autoIdentity.autoNo,
+        } : {}),
+        revise, legacy,
       }) });
       audit(actor, 'topic.requeue', t.public_id, { title: t.title, hasResumeNote: Boolean(clean.text),
         ...(strategySwitch ? { reportType: { from: null, to: 'strategy' } } : {}) });
@@ -746,8 +1576,12 @@ export function createTopicStore(db, { audit, discussionModels }) {
     if (t.status !== 'discussing') return null;
     const row = db.get("SELECT id, message FROM topic_events WHERE topic_id = :id AND kind = 'resume' ORDER BY id DESC LIMIT 1", { id: t.id });
     if (!row) return null;
-    const guidance = JSON.parse(row.message);
-    return guidance.queuedAt === t.queued_at && (guidance.note || guidance.revise || guidance.legacy || guidance.previousFinalQueuedAt || guidance.strategySwitch) ? { ...guidance, id: row.id } : null;
+    let guidance;
+    try { guidance = JSON.parse(row.message); } catch { return null; }
+    if (!isPlainObject(guidance) || guidance.queuedAt !== t.queued_at) return null;
+    return (guidance.note || guidance.revise || guidance.legacy || guidance.previousFinalQueuedAt
+      || guidance.strategySwitch || guidance.mode === 'auto' || guidance.autoResumeId)
+      ? { ...guidance, id: row.id } : null;
   }
 
   function remove(id, actor) {
@@ -765,6 +1599,7 @@ export function createTopicStore(db, { audit, discussionModels }) {
       }
       db.run('DELETE FROM topic_execution_leases WHERE topic_id = :id', { id: t.id });
       db.run('DELETE FROM topic_validation_records WHERE topic_id = :id', { id: t.id });
+      db.run('DELETE FROM topic_r4_attempts WHERE topic_id = :id', { id: t.id });
       db.run('DELETE FROM topic_model_configs WHERE topic_id = :id', { id: t.id });
       db.run('DELETE FROM topics WHERE id = :id', { id: t.id });
     });
@@ -890,11 +1725,75 @@ export function createTopicStore(db, { audit, discussionModels }) {
     return Array.isArray(allowlist) && allowlist.some((item) => matchValidationItem(item, t, digest));
   }
 
-  function claim({ interpretationProtocol = 0, readiness = null, protocolIncompatible = false, needsRevalidation = false, councilReady = true, requiredProtocol = 2 } = {}) {
+  function prepareAutoR4Binding({ topic, startEventId, freshStart, resumeEventId, configDigest, leaseToken, generation, isValidation, workerSupports }) {
+    if (!workerSupports || isValidation) return null;
+    if (!startEventId) return null;
+    if (topic.kind !== 'discussion' || topic.report_type !== 'research') return null;
+    const source = freshStart
+      ? classifyBatchSource(topic, { startEventId, queued: false, resumeEventIdHint: resumeEventId })
+      : classifyBatchSource(topic, { startEventId, queued: false, resumeEventIdHint: resumeEventId });
+    const used = autoUsedCount(topic.id);
+    const gray = autoR4TopicSet.has(topic.public_id);
+    const leaseHash = sha256(leaseToken);
+    const canSubmit = R4_SUPPORTED_SOURCES.has(source.kind) && gray && used < 2
+      && !source.previousFinalQueuedAt && !source.finalReview && !source.strategySwitch && !source.legacy
+      && source.reviewSource !== 'final-review';
+    if (freshStart) {
+      const committedAuto = source.kind === 'auto';
+      if (!gray && !committedAuto) return null;
+      if (!configDigest) return null;
+      // 只在双方协商且允许取证或需恢复已承诺自动续做时登记未结算批次。
+      db.run(`INSERT INTO topic_r4_attempts(topic_id, public_id, resubmits, start_event_id, queued_at, resume_event_id,
+          config_digest, generation, lease_hash, created_at, updated_at)
+        VALUES(:topic_id, :public_id, :resubmits, :start_event_id, :queued_at, :resume_event_id,
+          :config_digest, :generation, :lease_hash, :now, :now)`, {
+        topic_id: topic.id, public_id: topic.public_id, resubmits: Number(topic.resubmits) || 0,
+        start_event_id: Number(startEventId), queued_at: topic.queued_at || null,
+        resume_event_id: source.eventId === null || source.eventId === undefined ? null : Number(source.eventId),
+        config_digest: configDigest, generation, lease_hash: leaseHash, now: now(),
+      });
+    } else {
+      const row = db.get('SELECT * FROM topic_r4_attempts WHERE topic_id = :id AND start_event_id = :sid', {
+        id: topic.id, sid: Number(startEventId),
+      });
+      if (!row || row.outcome !== null) return null;
+      if (row.public_id !== topic.public_id || Number(row.resubmits || 0) !== (Number(topic.resubmits) || 0)
+          || row.queued_at !== (topic.queued_at || null)) {
+        throw new UserError('任务批次绑定与当前议题不一致，不能继续领取', 409);
+      }
+      if (!configDigest) throw new UserError('已承诺的自动续修缺少匹配的冻结模型快照，请人工处理', 409);
+      db.run(`UPDATE topic_r4_attempts SET config_digest = :config_digest, generation = :generation,
+          lease_hash = :lease_hash, updated_at = :now
+        WHERE topic_id = :id AND start_event_id = :sid AND outcome IS NULL`, {
+        config_digest: configDigest, generation, lease_hash: leaseHash, now: now(), id: topic.id, sid: Number(startEventId),
+      });
+    }
+    return {
+      version: R4_AUTO_PROTOCOL,
+      startEventId: Number(startEventId),
+      resumeEventId: source.eventId === null || source.eventId === undefined ? null : Number(source.eventId),
+      configDigest,
+      used,
+      usedCount: used,
+      remaining: Math.max(0, 2 - used),
+      source: source.kind,
+      canSubmit,
+      allowSubmit: canSubmit,
+      previousFinalQueuedAt: Boolean(source.previousFinalQueuedAt),
+      reviewSource: source.reviewSource ?? null,
+      finalReview: Boolean(source.finalReview),
+      strategySwitch: Boolean(source.strategySwitch),
+      legacy: Boolean(source.legacy),
+    };
+  }
+
+  function claim({ interpretationProtocol = 0, autoR4Protocol = 0, readiness = null, protocolIncompatible = false, needsRevalidation = false, councilReady = true, requiredProtocol = 2 } = {}) {
     return db.tx(() => {
       const gate = getMaintenanceGate();
       if (gate.mode === 'maintenance') return null;
       const newInterpreter = Number(interpretationProtocol) >= 1;
+      const newAuto = Number.isInteger(autoR4Protocol) && autoR4Protocol === R4_AUTO_PROTOCOL;
+      const autoProtocolError = () => new UserError('有任务已协商第四轮自动续修协议，旧版执行器无法续做；请升级执行器后重试', 409);
       const protocolError = () => new UserError(`执行器模型配置协议版本不兼容（需要 protocol ${requiredProtocol}），请升级执行器后重试`, 409);
       const revalidationError = () => new UserError('账号或认证环境已变化，请在后台重新保存并校验模型配置', 409);
       // 未领取到任何就绪任务时，按各自原因返回 409；执行器未就绪（councilReady=false）保持空任务轮询。
@@ -925,6 +1824,21 @@ export function createTopicStore(db, { audit, discussionModels }) {
       let chosenConfig = null;
       let chosenDigest = null;
       let isValidation = false;
+      let autoStartEventId = null;
+      let autoResumeEventId = null;
+      let autoFreshStart = false;
+      const autoMetaOf = (t) => {
+        const evts = allEvents(t.id);
+        for (let i = evts.length - 1; i >= 0; i -= 1) {
+          const e = evts[i];
+          if (e.kind === 'status' && e.message === '开始讨论') break;
+          if (e.kind !== 'resume') continue;
+          const g = parseEventJson(e.message);
+          if (isPlainObject(g) && g.queuedAt === t.queued_at) return Number(e.id);
+          break;
+        }
+        return null;
+      };
 
       if (gate.mode === 'validation') {
         if (!gate.allowlist || gate.allowlist.length === 0) return null;
@@ -943,6 +1857,7 @@ export function createTopicStore(db, { audit, discussionModels }) {
             if (!councilReady) return null;
             if (protocolIncompatible) throw protocolError();
             if (needsRevalidation) throw revalidationError();
+            if (topicRequiresAutoWorker(active) && !newAuto) throw autoProtocolError();
             const saved = db.get('SELECT * FROM topic_model_configs WHERE topic_id = :id', { id: active.id });
             let cfg = saved ? JSON.parse(saved.snapshot) : null;
             if (!cfg) cfg = discussionModels?.snapshot(active);
@@ -982,18 +1897,34 @@ export function createTopicStore(db, { audit, discussionModels }) {
             }
             if (!councilReady) continue;
             if (protocolIncompatible || needsRevalidation) continue;
+            if (topicRequiresAutoWorker(q) && !newAuto) continue;
+            const preSource = newAuto ? classifyBatchSource(q, { queued: true }) : null;
+            const committedAuto = preSource?.kind === 'auto';
             const saved = db.get('SELECT * FROM topic_model_configs WHERE topic_id = :id', { id: q.id });
-            const candidateDigest = saved
-              ? computeConfigDigest(JSON.parse(saved.snapshot))
-              : activeDigest;
-
+            let savedCfg = null;
+            if (saved) {
+              if (saved.public_id !== q.public_id) {
+                if (committedAuto) throw new UserError('已承诺的自动续修缺少匹配的冻结模型快照，请人工处理', 409);
+              } else {
+                savedCfg = JSON.parse(saved.snapshot);
+              }
+            }
+            if (committedAuto && !savedCfg) {
+              throw new UserError('已承诺的自动续修缺少匹配的冻结模型快照，请人工处理', 409);
+            }
+            const candidateDigest = savedCfg ? computeConfigDigest(savedCfg) : activeDigest;
             if (gate.allowlist.some((item) => matchValidationItem(item, q, candidateDigest))) {
-              // 匹配成功时，仅对最终选中的任务原子创建快照并转入 discussing
+              // 匹配成功时，仅对最终选中的任务原子创建快照并转入 discussing；已承诺续做禁止 fresh 重建。
               isResumed = Boolean(q.started_at || q.workdir);
-              chosenConfig = discussionModels?.snapshot(q, { fresh: true });
+              chosenConfig = committedAuto ? savedCfg : (savedCfg || discussionModels?.snapshot(q, { fresh: true }));
               chosenDigest = computeConfigDigest(chosenConfig);
               if (chosenConfig) chosenConfig.configDigest = chosenDigest;
-              chosen = transition(q.id, ['queued'], 'discussing', { started_at: now(), finished_at: null }, '开始讨论');
+              const startMeta = {};
+              const queuedResumeId = autoMetaOf(q);
+              chosen = transition(q.id, ['queued'], 'discussing', { started_at: now(), finished_at: null }, '开始讨论', startMeta);
+              autoStartEventId = startMeta.eventId || null;
+              autoFreshStart = true;
+              autoResumeEventId = queuedResumeId;
               isFresh = true;
               isValidation = true;
               break;
@@ -1020,12 +1951,19 @@ export function createTopicStore(db, { audit, discussionModels }) {
             if (!councilReady) return null;
             if (protocolIncompatible) throw protocolError();
             if (needsRevalidation) throw revalidationError();
+            if (topicRequiresAutoWorker(active) && !newAuto) throw autoProtocolError();
             chosen = active;
             isFresh = false;
             chosenConfig = discussionModels?.snapshot(active);
             chosenDigest = computeConfigDigest(chosenConfig);
             if (chosenConfig) chosenConfig.configDigest = chosenDigest;
             isValidation = isValidationTopic(active.id, active.public_id);
+            autoStartEventId = latestStartEventId(active.id);
+            autoFreshStart = false;
+            const bound = autoStartEventId
+              ? db.get('SELECT resume_event_id FROM topic_r4_attempts WHERE topic_id = :id AND start_event_id = :sid', { id: active.id, sid: autoStartEventId })
+              : null;
+            autoResumeEventId = bound ? bound.resume_event_id : null;
           }
         } else {
           const queuedList = db.all("SELECT * FROM topics WHERE status = 'queued' ORDER BY queued_at, id");
@@ -1045,11 +1983,31 @@ export function createTopicStore(db, { audit, discussionModels }) {
             }
             if (!councilReady) continue;
             if (protocolIncompatible || needsRevalidation) continue;
+            if (topicRequiresAutoWorker(next) && !newAuto) continue;
+            const preSource = newAuto ? classifyBatchSource(next, { queued: true }) : null;
+            const committedAuto = preSource?.kind === 'auto';
+            const saved = db.get('SELECT * FROM topic_model_configs WHERE topic_id = :id', { id: next.id });
+            let savedCfg = null;
+            if (saved) {
+              if (saved.public_id !== next.public_id) {
+                if (committedAuto) throw new UserError('已承诺的自动续修缺少匹配的冻结模型快照，请人工处理', 409);
+              } else {
+                savedCfg = JSON.parse(saved.snapshot);
+              }
+            }
+            if (committedAuto && !savedCfg) {
+              throw new UserError('已承诺的自动续修缺少匹配的冻结模型快照，请人工处理', 409);
+            }
             isResumed = resumed;
-            chosenConfig = discussionModels?.snapshot(next, { fresh: !resumed });
+            chosenConfig = committedAuto ? savedCfg : discussionModels?.snapshot(next, { fresh: !resumed });
             chosenDigest = computeConfigDigest(chosenConfig);
             if (chosenConfig) chosenConfig.configDigest = chosenDigest;
-            chosen = transition(next.id, ['queued'], 'discussing', { started_at: now(), finished_at: null }, '开始讨论');
+            const startMeta = {};
+            const queuedResumeId = autoMetaOf(next);
+            chosen = transition(next.id, ['queued'], 'discussing', { started_at: now(), finished_at: null }, '开始讨论', startMeta);
+            autoStartEventId = startMeta.eventId || null;
+            autoFreshStart = true;
+            autoResumeEventId = queuedResumeId;
             isFresh = true;
             isValidation = isValidationTopic(chosen.id, chosen.public_id);
             break;
@@ -1085,8 +2043,14 @@ export function createTopicStore(db, { audit, discussionModels }) {
         }
       );
 
+      const autoR4 = prepareAutoR4Binding({
+        topic: chosen, startEventId: autoStartEventId, freshStart: autoFreshStart,
+        resumeEventId: autoResumeEventId, configDigest: chosenDigest, leaseToken,
+        generation: gate.maintenanceGeneration, isValidation, workerSupports: newAuto,
+      });
+
       return {
-        topic: chosen,
+        topic: autoR4 ? { ...chosen, autoR4 } : chosen,
         fresh: isFresh,
         resumed: isResumed,
         validation: isValidation,
@@ -1094,6 +2058,7 @@ export function createTopicStore(db, { audit, discussionModels }) {
         maintenanceGeneration: gate.maintenanceGeneration,
         leaseToken,
         modelConfig: chosenConfig,
+        autoR4,
       };
     });
   }
@@ -1217,7 +2182,59 @@ export function createTopicStore(db, { audit, discussionModels }) {
     return res;
   }
 
-  function fail(id, message, { generation, leaseToken, reviewFailure } = {}) {
+  function reviewBlockedEvent(topicId, reviewFailure) {
+    if (!(reviewFailure?.stage === 'r4' || reviewFailure?.stage === 'r3')) return;
+    const strong = Array.isArray(reviewFailure.strongObjections) ? reviewFailure.strongObjections.filter(
+      (o) => ['verifier', 'skeptic'].includes(o?.seat) && ['REVISE', 'REJECT', 'BLOCK'].includes(o?.verdict)
+    ).slice(0, 5).map(({ seat, verdict }) => ({ seat, verdict })) : [];
+    const issues = Array.isArray(reviewFailure.issues)
+      ? reviewFailure.issues.filter((x) => typeof x === 'string').slice(0, 5).map((x) => x.slice(0, 240))
+      : [];
+    const count = reviewFailure.approvingOrigins;
+    event(topicId, { kind: 'review-blocked', stage: reviewFailure.stage, internal: true, message: JSON.stringify({
+      stage: reviewFailure.stage,
+      ...(reviewFailure.stage === 'r4' && reviewFailure.source === 'final-review' ? { source: 'final-review' } : {}),
+      approvingOrigins: Number.isInteger(count) && count >= 0 && count <= 5 ? count : null,
+      strongObjections: strong, issues, substantive: reviewFailure.substantive === true,
+    }) });
+  }
+
+  function nextQueuedTimestamp(topic) {
+    const nowIso = now();
+    const nowMs = Date.parse(nowIso);
+    const queuedRows = db.all("SELECT queued_at FROM topics WHERE status = 'queued' AND queued_at IS NOT NULL");
+    const queuedMs = queuedRows.map((r) => Date.parse(r.queued_at)).filter((x) => Number.isFinite(x));
+    const ownMs = Date.parse(topic.queued_at);
+    const candidates = [nowMs];
+    if (queuedMs.length) candidates.push(Math.max(...queuedMs) + 1);
+    if (Number.isFinite(ownMs)) candidates.push(ownMs + 1);
+    return new Date(Math.max(...candidates)).toISOString();
+  }
+
+  function clearedAutoProgress(raw, forIso) {
+    if (!raw) return raw;
+    let progress;
+    try { progress = JSON.parse(raw); } catch { return raw; }
+    if (!isPlainObject(progress)) return raw;
+    progress.activity = null;
+    progress.waiting = null;
+    progress.current = null;
+    if (Array.isArray(progress.stages)) {
+      progress.stages = progress.stages.map((stage) => {
+        if (!isPlainObject(stage) || !['r4', 'rev4', 'final', 'resume-r4'].includes(stage.key)) return stage;
+        if (['done', 'failed', 'running', 'waiting', 'paused'].includes(stage.status)) {
+          const next = { ...stage, status: 'pending' };
+          delete next.summary;
+          return next;
+        }
+        return stage;
+      });
+    }
+    progress.updated_at = forIso;
+    return JSON.stringify(progress);
+  }
+
+  function fail(id, message, { generation, leaseToken, reviewFailure, r4Attempt, businessPayload } = {}) {
     const gate = getMaintenanceGate();
     if (gate.mode === 'maintenance') {
       throw new UserError('系统维护中，禁止提交任务失败状态', 503);
@@ -1226,57 +2243,233 @@ export function createTopicStore(db, { audit, discussionModels }) {
     const t = get(id);
     if (!t) throw new UserError('议题不存在', 404);
 
-    // 强制要求并严格验证维护代际、非空租约 token、topic/publicId 和有效租约
-    if (generation === undefined || generation === null || !leaseToken || typeof leaseToken !== 'string') {
-      throw new UserError('缺少任务维护代际或租约凭证', 409);
+    if (r4Attempt === undefined || r4Attempt === null) {
+      return db.tx(() => {
+        const gateNow = getMaintenanceGate();
+        if (gateNow.mode === 'maintenance') throw new UserError('系统维护中，禁止提交任务失败状态', 503);
+        const cur = get(id);
+        if (!cur) throw new UserError('议题不存在', 404);
+        // 强制要求并严格验证维护代际、非空租约 token、topic/publicId 和有效租约
+        if (generation === undefined || generation === null || !leaseToken || typeof leaseToken !== 'string') {
+          throw new UserError('缺少任务维护代际或租约凭证', 409);
+        }
+        const lease = db.get('SELECT * FROM topic_execution_leases WHERE topic_id = :id AND public_id = :pid', {
+          id: cur.id, pid: cur.public_id,
+        });
+        if (!lease) throw new UserError('未找到有效的任务执行租约', 409);
+        if (lease.lease_token !== leaseToken) throw new UserError('任务租约不匹配', 409);
+        if (gateNow.mode === 'validation') {
+          const cfg = db.get('SELECT snapshot FROM topic_model_configs WHERE topic_id = :id', { id: cur.id });
+          const targetDigest = cfg ? computeConfigDigest(JSON.parse(cfg.snapshot)) : lease.config_digest;
+          const isAllowed = cur.kind === 'interpretation'
+            ? interpretationValidationAllowed(cur, gateNow.allowlist)
+            : gateNow.allowlist?.some((item) => matchValidationItem(item, cur, targetDigest));
+          if (!isAllowed) throw new UserError('系统处于封闭验收状态，非白名单议题禁止提交任务状态', 503);
+        }
+        if (lease.generation !== gateNow.maintenanceGeneration || Number(generation) !== gateNow.maintenanceGeneration) {
+          throw new UserError('任务所属维护代际已过期', 409);
+        }
+        const isValidation = isValidationTopic(cur.id, cur.public_id) || lease.is_validation === 1 || gateNow.mode === 'validation';
+        const res = transition(cur.id, ['discussing'], 'failed', { finished_at: now() }, '讨论中断，等待管理员处理');
+        if (message) event(cur.id, { kind: 'error', message, internal: true });
+        reviewBlockedEvent(cur.id, reviewFailure);
+        res.validation = isValidation;
+        return res;
+      });
     }
 
-    const lease = db.get('SELECT * FROM topic_execution_leases WHERE topic_id = :id AND public_id = :pid', {
-      id: t.id,
-      pid: t.public_id,
-    });
-    if (!lease) {
-      throw new UserError('未找到有效的任务执行租约', 409);
+    // 新协议：第一优先级核对协议外壳与已结算回执（之后才检查当前租约）。
+    const shellInvalid = () => {
+      console.warn('topic-r4: 拒绝身份缺失或冲突的第四轮自动续修请求（不输出请求内容）');
+      throw new UserError('第四轮自动续修请求身份无效或已过期', 409);
+    };
+    const shell = r4Attempt;
+    if (!isPlainObject(shell) || shell.version !== R4_AUTO_PROTOCOL
+        || !Number.isInteger(shell.topicId) || shell.topicId !== Number(t.id)
+        || typeof shell.publicId !== 'string' || shell.publicId !== t.public_id
+        || !Number.isInteger(shell.startEventId) || shell.startEventId < 1
+        || !(shell.resumeEventId === null || (Number.isInteger(shell.resumeEventId) && shell.resumeEventId >= 1))
+        || typeof shell.attemptId !== 'string' || !/^[\x21-\x7e]{1,200}$/.test(shell.attemptId)
+        || typeof shell.archiveDigest !== 'string' || !R4_HEX64.test(shell.archiveDigest)
+        || typeof shell.configDigest !== 'string' || !R4_HEX64.test(shell.configDigest)
+        || shell.stage !== 'r4') {
+      shellInvalid();
     }
-    if (lease.lease_token !== leaseToken) {
-      throw new UserError('任务租约不匹配', 409);
-    }
+    const digestInput = isPlainObject(businessPayload)
+      ? businessPayload
+      : {
+          ...(hasOwn({ message }, 'message') ? { message: message ?? '' } : {}),
+          ...(reviewFailure !== undefined ? { reviewFailure } : {}),
+          r4Attempt: shell,
+        };
+    const resultDigest = sha256(canonicalValue(digestInput));
 
-    if (gate.mode === 'validation') {
-      const cfg = db.get('SELECT snapshot FROM topic_model_configs WHERE topic_id = :id', { id: t.id });
-      const targetDigest = cfg ? computeConfigDigest(JSON.parse(cfg.snapshot)) : lease.config_digest;
-      // 翻译解读不写 Council 模型快照，验收模式按议题身份白名单核对
-      const isAllowed = t.kind === 'interpretation'
-        ? interpretationValidationAllowed(t, gate.allowlist)
-        : gate.allowlist?.some((item) => matchValidationItem(item, t, targetDigest));
-      if (!isAllowed) {
-        throw new UserError('系统处于封闭验收状态，非白名单议题禁止提交任务状态', 503);
+    return db.tx(() => {
+      const gateNow = getMaintenanceGate();
+      if (gateNow.mode === 'maintenance') throw new UserError('系统维护中，禁止提交任务失败状态', 503);
+      const cur = get(id);
+      if (!cur) throw new UserError('议题不存在', 404);
+      if (cur.public_id !== shell.publicId) shellInvalid();
+
+      const settled = db.get(`SELECT * FROM topic_r4_attempts
+        WHERE topic_id = :id AND attempt_id = :aid AND outcome IS NOT NULL`, { id: cur.id, aid: shell.attemptId });
+      if (settled) {
+        if (settled.public_id !== cur.public_id || settled.result_digest !== resultDigest
+            || settled.archive_digest !== shell.archiveDigest || Number(settled.start_event_id) !== shell.startEventId
+            || (settled.resume_event_id === null ? null : Number(settled.resume_event_id)) !== shell.resumeEventId
+            || settled.config_digest !== shell.configDigest
+            || Number(settled.resubmits || 0) !== (Number(cur.resubmits) || 0)
+            || Number(settled.generation) !== Number(generation)
+            || settled.lease_hash !== sha256(String(leaseToken || ''))) {
+          throw new UserError('同一尝试标识与历史第四轮自动续修结果或凭证不一致', 409);
+        }
+        const replay = get(cur.id) || cur;
+        return {
+          ...replay,
+          status: settled.outcome === 'queued' ? 'queued' : 'failed',
+          validation: true,
+          firstFailed: false,
+          replayed: true,
+          outcome: settled.outcome,
+          attemptId: shell.attemptId,
+          reason: settled.reason,
+          ...(settled.outcome === 'queued' ? { autoNo: settled.auto_no, resumeId: settled.next_resume_id } : {}),
+        };
       }
-    }
+      const archiveConflict = db.get(`SELECT 1 AS x FROM topic_r4_attempts
+        WHERE topic_id = :id AND archive_digest = :ad AND (attempt_id IS NULL OR attempt_id <> :aid)`, {
+        id: cur.id, ad: shell.archiveDigest, aid: shell.attemptId,
+      });
+      if (archiveConflict) throw new UserError('该第四轮归档已被其他批次或尝试消费，不能换键重复提交', 409);
 
-    if (lease.generation !== gate.maintenanceGeneration || Number(generation) !== gate.maintenanceGeneration) {
-      throw new UserError('任务所属维护代际已过期', 409);
-    }
-    const isValidation = isValidationTopic(t.id, t.public_id) || (lease && lease.is_validation === 1) || gate.mode === 'validation';
-    const res = transition(id, ['discussing'], 'failed', { finished_at: now() }, '讨论中断，等待管理员处理');
-    if (message) event(t.id, { kind: 'error', message, internal: true });
-    if (reviewFailure?.stage === 'r4' || reviewFailure?.stage === 'r3') {
-      const strong = Array.isArray(reviewFailure.strongObjections) ? reviewFailure.strongObjections.filter(
-        (o) => ['verifier', 'skeptic'].includes(o?.seat) && ['REVISE', 'REJECT', 'BLOCK'].includes(o?.verdict)
-      ).slice(0, 5).map(({ seat, verdict }) => ({ seat, verdict })) : [];
-      const issues = Array.isArray(reviewFailure.issues)
-        ? reviewFailure.issues.filter((x) => typeof x === 'string').slice(0, 5).map((x) => x.slice(0, 240))
-        : [];
-      const count = reviewFailure.approvingOrigins;
-      event(t.id, { kind: 'review-blocked', stage: reviewFailure.stage, internal: true, message: JSON.stringify({
-        stage: reviewFailure.stage,
-        ...(reviewFailure.stage === 'r4' && reviewFailure.source === 'final-review' ? { source: 'final-review' } : {}),
-        approvingOrigins: Number.isInteger(count) && count >= 0 && count <= 5 ? count : null,
-        strongObjections: strong, issues, substantive: reviewFailure.substantive === true,
-      }) });
-    }
-    res.validation = isValidation;
-    return res;
+      // 第二优先级：当前 discussing、租约、代际、批次绑定、冻结快照与配置摘要。
+      if (generation === undefined || generation === null || !leaseToken || typeof leaseToken !== 'string') {
+        throw new UserError('缺少任务维护代际或租约凭证', 409);
+      }
+      const lease = db.get('SELECT * FROM topic_execution_leases WHERE topic_id = :id AND public_id = :pid', {
+        id: cur.id, pid: cur.public_id,
+      });
+      if (!lease) throw new UserError('未找到有效的任务执行租约', 409);
+      if (lease.lease_token !== leaseToken) throw new UserError('任务租约不匹配', 409);
+      if (gateNow.mode === 'validation') {
+        const cfg = db.get('SELECT snapshot FROM topic_model_configs WHERE topic_id = :id', { id: cur.id });
+        const targetDigest = cfg ? computeConfigDigest(JSON.parse(cfg.snapshot)) : lease.config_digest;
+        const isAllowed = gateNow.allowlist?.some((item) => matchValidationItem(item, cur, targetDigest));
+        if (!isAllowed) throw new UserError('系统处于封闭验收状态，非白名单议题禁止提交任务状态', 503);
+      }
+      if (lease.generation !== gateNow.maintenanceGeneration || Number(generation) !== gateNow.maintenanceGeneration) {
+        throw new UserError('任务所属维护代际已过期', 409);
+      }
+      if (cur.status !== 'discussing') {
+        throw new UserError(`议题当前状态为“${TOPIC_STATUS[cur.status]}”，不能提交讨论结果`, 409);
+      }
+      const startEventId = latestStartEventId(cur.id);
+      if (!startEventId || Number(startEventId) !== shell.startEventId) shellInvalid();
+      const binding = db.get('SELECT * FROM topic_r4_attempts WHERE topic_id = :id AND start_event_id = :sid', {
+        id: cur.id, sid: startEventId,
+      });
+      if (!binding) shellInvalid();
+      if (binding.outcome !== null) throw new UserError('该第四轮开始批次已经结算，不能再次提交', 409);
+      if (binding.public_id !== cur.public_id
+          || Number(binding.resubmits || 0) !== (Number(cur.resubmits) || 0)
+          || (binding.queued_at || null) !== (cur.queued_at || null)
+          || (binding.resume_event_id === null ? null : Number(binding.resume_event_id)) !== shell.resumeEventId
+          || binding.config_digest !== shell.configDigest
+          || Number(binding.generation) !== Number(generation)
+          || binding.lease_hash !== sha256(String(leaseToken))) {
+        shellInvalid();
+      }
+      const cfgRow = db.get('SELECT * FROM topic_model_configs WHERE topic_id = :id', { id: cur.id });
+      if (!cfgRow || cfgRow.public_id !== cur.public_id) shellInvalid();
+      let snapshot;
+      try { snapshot = JSON.parse(cfgRow.snapshot); } catch { shellInvalid(); }
+      const snapshotDigest = computeConfigDigest(snapshot);
+      if (!snapshotDigest || snapshotDigest !== shell.configDigest || lease.config_digest !== snapshotDigest) {
+        throw new UserError('第四轮自动续修配置摘要与冻结快照不一致', 409);
+      }
+
+      // 第三优先级：当前有效提交重算来源、证据与预算；不满足沿原失败路径转人工并写失败回执。
+      const isValidation = isValidationTopic(cur.id, cur.public_id) || lease.is_validation === 1 || gateNow.mode === 'validation';
+      const sourceInfo = classifyBatchSource(cur, {
+        startEventId, queued: false, resumeEventIdHint: shell.resumeEventId,
+      });
+      const expectedSource = {
+        kind: sourceInfo.kind, eventId: sourceInfo.eventId ?? null,
+        previousFinalQueuedAt: Boolean(sourceInfo.previousFinalQueuedAt), reviewSource: sourceInfo.reviewSource ?? null,
+        finalReview: Boolean(sourceInfo.finalReview), strategySwitch: Boolean(sourceInfo.strategySwitch),
+        legacy: Boolean(sourceInfo.legacy),
+      };
+      let assessment = validateR4Evidence({
+        attempt: shell, topic: cur, snapshot, configDigest: snapshotDigest,
+        gateMode: gateNow.mode, validation: isValidation, expectedSource,
+      });
+      const used = autoUsedCount(cur.id);
+      const gray = autoR4TopicSet.has(cur.public_id);
+      if (assessment.ok && (!gray || used >= 2)) {
+        assessment = { ok: false, reason: R4_ATTEMPT_REASONS.BUDGET };
+      }
+      if (assessment.ok && sourceInfo.kind && !R4_SUPPORTED_SOURCES.has(sourceInfo.kind)) {
+        assessment = { ok: false, reason: R4_ATTEMPT_REASONS.SOURCE };
+      }
+
+      if (assessment.ok) {
+        const nextAutoNo = used + 1;
+        const nextQueuedAt = nextQueuedTimestamp(cur);
+        const nextProgress = clearedAutoProgress(cur.progress, nextQueuedAt);
+        const queuedTopic = transition(cur.id, ['discussing'], 'queued', {
+          queued_at: nextQueuedAt, finished_at: null, progress: nextProgress,
+        });
+        const resumeId = event(cur.id, {
+          kind: 'resume', internal: true, message: JSON.stringify({
+            queuedAt: nextQueuedAt, note: '', mode: 'auto', stage: 'r4', revise: true,
+            review: assessment.review, parentAttemptId: shell.attemptId, autoNo: nextAutoNo,
+            reason: R4_AUTO_SUCCESS_REASON,
+          }),
+        });
+        const updated = db.run(`UPDATE topic_r4_attempts SET
+            attempt_id = :aid, archive_digest = :ad, result_digest = :rd, outcome = 'queued',
+            reason = :reason, settled_at = :now, auto_no = :auto_no, next_resume_id = :rid,
+            next_queued_at = :nq, config_digest = :cd, generation = :gen, lease_hash = :lh, updated_at = :now
+          WHERE topic_id = :id AND start_event_id = :sid AND outcome IS NULL`, {
+          aid: shell.attemptId, ad: shell.archiveDigest, rd: resultDigest, reason: R4_AUTO_SUCCESS_REASON,
+          now: now(), auto_no: nextAutoNo, rid: resumeId, nq: nextQueuedAt,
+          cd: snapshotDigest, gen: gateNow.maintenanceGeneration, lh: sha256(leaseToken),
+          id: cur.id, sid: startEventId,
+        });
+        if (Number(updated.changes) !== 1) throw new Error('第四轮自动续修结算写入未命中');
+        const deleted = db.run(`DELETE FROM topic_execution_leases
+          WHERE topic_id = :id AND public_id = :pid AND generation = :gen AND lease_token = :token`, {
+          id: cur.id, pid: cur.public_id, gen: gateNow.maintenanceGeneration, token: leaseToken,
+        });
+        if (Number(deleted.changes) !== 1) throw new Error('第四轮自动续修释放原租约失败');
+        audit('system', 'topic.auto_requeue', cur.public_id, {
+          autoNo: nextAutoNo, reason: R4_AUTO_SUCCESS_REASON, resumeEventId: resumeId,
+          startEventId, attemptId: shell.attemptId, archiveDigest: shell.archiveDigest,
+        });
+        return {
+          ...(get(cur.id) || queuedTopic),
+          status: 'queued', validation: isValidation, firstFailed: false,
+          replayed: false, outcome: 'queued', attemptId: shell.attemptId,
+          reason: R4_AUTO_SUCCESS_REASON, autoNo: nextAutoNo, resumeId,
+        };
+      }
+
+      const failed = transition(cur.id, ['discussing'], 'failed', { finished_at: now() }, '讨论中断，等待管理员处理');
+      if (message) event(cur.id, { kind: 'error', message, internal: true });
+      reviewBlockedEvent(cur.id, reviewFailure);
+      const settledFailed = db.run(`UPDATE topic_r4_attempts SET
+          attempt_id = :aid, archive_digest = :ad, result_digest = :rd, outcome = 'failed',
+          reason = :reason, settled_at = :now, updated_at = :now
+        WHERE topic_id = :id AND start_event_id = :sid AND outcome IS NULL`, {
+        aid: shell.attemptId, ad: shell.archiveDigest, rd: resultDigest, reason: assessment.reason,
+        now: now(), id: cur.id, sid: startEventId,
+      });
+      if (Number(settledFailed.changes) !== 1) throw new Error('第四轮自动续修失败回执写入未命中');
+      return {
+        ...failed, validation: isValidation, firstFailed: true, replayed: false,
+        outcome: 'failed', attemptId: shell.attemptId, reason: assessment.reason,
+      };
+    });
   }
 
   function linkReport(id, reportId) {
@@ -1304,6 +2497,7 @@ export function createTopicStore(db, { audit, discussionModels }) {
       for (const item of items) {
         db.run('DELETE FROM topic_execution_leases WHERE topic_id = :id', { id: item.id });
         db.run('DELETE FROM topic_validation_records WHERE topic_id = :id', { id: item.id });
+        db.run('DELETE FROM topic_r4_attempts WHERE topic_id = :id', { id: item.id });
         db.run('DELETE FROM topic_model_configs WHERE topic_id = :id', { id: item.id });
       }
       return Number(db.run("DELETE FROM topics WHERE status = 'unverified' AND created_at < :cutoff", { cutoff }).changes);
@@ -1318,6 +2512,7 @@ export function createTopicStore(db, { audit, discussionModels }) {
       for (const t of db.all("SELECT id, public_id, title FROM topics WHERE status = 'rejected' AND kind IN ('discussion', 'interpretation') AND reviewed_at < :cutoff", { cutoff })) {
         db.run('DELETE FROM topic_execution_leases WHERE topic_id = :id', { id: t.id });
         db.run('DELETE FROM topic_validation_records WHERE topic_id = :id', { id: t.id });
+        db.run('DELETE FROM topic_r4_attempts WHERE topic_id = :id', { id: t.id });
         db.run('DELETE FROM topic_model_configs WHERE topic_id = :id', { id: t.id });
         if (!Number(db.run("DELETE FROM topics WHERE id = :id AND status = 'rejected' AND reviewed_at < :cutoff", { id: t.id, cutoff }).changes)) continue;
         audit('system', 'topic.expire', t.public_id, { title: t.title });
@@ -1356,5 +2551,11 @@ export function createTopicStore(db, { audit, discussionModels }) {
     setPublicVisible,
     getMaintenanceGate, setMaintenanceGate, isMaintenanceBlocked,
     isValidationTopic, recordValidationTopic,
+    r4Attempts: attemptsForTopic,
+    autoR4UsedCount: autoUsedCount,
+    autoR4SourceForTopic: (topic, opts = {}) => {
+      const cur = typeof topic === 'object' ? topic : get(topic);
+      return cur ? classifyBatchSource(cur, opts) : null;
+    },
   };
 }

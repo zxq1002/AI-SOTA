@@ -1,0 +1,204 @@
+{
+  "description": "第四轮有限自动续修双端共用合成正例：正常 standard r4、五席双阶段齐全、核验席唯一明确内容类 REVISE，另有两条有效计票来源赞成。archiveDigest 为合成清单摘要；configDigest 由冻结配置计算。",
+  "commit": "5b228194e990cb848513e4eb55d771062977d825",
+  "frozenConfig": {
+    "protocol": 1,
+    "id": "default",
+    "createdAt": null,
+    "rows": [
+      { "id": "primary-chair", "provider": "claude", "model": "claude-sonnet-5-5", "effort": "high" },
+      { "id": "skeptic", "provider": "codex", "model": "gpt-6.1-sol", "effort": "high" },
+      { "id": "advisor", "provider": "agy", "model": "gemini-3.8-flash-high", "effort": "high" },
+      { "id": "verifier", "provider": "claude", "model": "claude-opus-5-5", "effort": "high" },
+      { "id": "secondary-chair", "provider": "codex", "model": "gpt-6-sol", "effort": "medium" },
+      { "id": "final-review", "provider": "codex", "model": "gpt-6.1-sol", "effort": "high" }
+    ]
+  },
+  "attemptId": "run-0001-r4-1",
+  "archiveDigest": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+  "source": {
+    "kind": "first",
+    "eventId": null,
+    "previousFinalQueuedAt": false,
+    "reviewSource": null,
+    "finalReview": false,
+    "finalCouncilHit": false,
+    "strategySwitch": false,
+    "legacy": false
+  },
+  "evidence": {
+    "stage": "r4",
+    "stage_status": "done",
+    "entered_r4": true,
+    "blocked_before": "rev4",
+    "preparation_failed": false,
+    "delivery": {
+      "responses": true,
+      "critiques": true,
+      "revisions": false,
+      "synthesis": true,
+      "summary_parsed": true,
+      "seat_artifacts": 5
+    },
+    "verdict": {
+      "status": "completed",
+      "plugin_exit": 0,
+      "depth": "standard",
+      "complete": true,
+      "quorum_met": true,
+      "local_quorum_met": true,
+      "collected_only": false,
+      "voting_mode": null,
+      "required_delivery_met": true,
+      "passable": false,
+      "not_passable_reasons": ["强席位最终表决为异议"],
+      "problems": [],
+      "degraded_seats": [],
+      "strong_unparsed": [],
+      "voting_contract_problems": [],
+      "ordinary_objections": [],
+      "strong_objections": [
+        { "index": 3, "seat": "verifier", "phase": "critiques", "verdict": "REVISE" }
+      ],
+      "seat_verdicts": [
+        {
+          "index": 0,
+          "seat": "chair",
+          "persona": "strategy-analyst",
+          "policy": "non_voting",
+          "canonicalOriginKey": "claude:claude-sonnet-5-5",
+          "responses": "APPROVE",
+          "critiques": "APPROVE",
+          "final_phase": "critiques",
+          "final": "APPROVE"
+        },
+        {
+          "index": 1,
+          "seat": "skeptic",
+          "persona": "security-auditor",
+          "policy": "strong",
+          "canonicalOriginKey": "codex:gpt-6.1-sol",
+          "responses": "APPROVE",
+          "critiques": "APPROVE",
+          "final_phase": "critiques",
+          "final": "APPROVE"
+        },
+        {
+          "index": 2,
+          "seat": "advisor",
+          "persona": "context-manager",
+          "policy": "ordinary_optional",
+          "canonicalOriginKey": "agy:gemini-3.8-flash-high",
+          "responses": "APPROVE",
+          "critiques": "APPROVE",
+          "final_phase": "critiques",
+          "final": "APPROVE"
+        },
+        {
+          "index": 3,
+          "seat": "verifier",
+          "persona": "code-reviewer",
+          "policy": "strong",
+          "canonicalOriginKey": "claude:claude-opus-5-5",
+          "responses": "APPROVE",
+          "critiques": "REVISE",
+          "final_phase": "critiques",
+          "final": "REVISE"
+        },
+        {
+          "index": 4,
+          "seat": "chair",
+          "persona": "research-synthesizer",
+          "policy": "non_voting",
+          "canonicalOriginKey": "codex:gpt-6-sol",
+          "responses": "APPROVE",
+          "critiques": "APPROVE",
+          "final_phase": "critiques",
+          "final": "APPROVE"
+        }
+      ],
+      "seat_origin_proofs": [
+        {
+          "seatId": "primary-chair",
+          "seat": "chair",
+          "persona": "strategy-analyst",
+          "expectedOrigin": "claude:claude-sonnet-5-5",
+          "actualModel": "claude-sonnet-5-5",
+          "requestCorrelationIds": [],
+          "verified": true
+        },
+        {
+          "seatId": "skeptic",
+          "seat": "skeptic",
+          "persona": "security-auditor",
+          "expectedOrigin": "codex:gpt-6.1-sol",
+          "actualModel": "gpt-6.1-sol",
+          "requestCorrelationIds": [],
+          "verified": true
+        },
+        {
+          "seatId": "advisor",
+          "seat": "advisor",
+          "persona": "context-manager",
+          "expectedOrigin": "agy:gemini-3.8-flash-high",
+          "actualModel": "gemini-3.8-flash-high",
+          "requestCorrelationIds": [],
+          "verified": true
+        },
+        {
+          "seatId": "verifier",
+          "seat": "verifier",
+          "persona": "code-reviewer",
+          "expectedOrigin": "claude:claude-opus-5-5",
+          "actualModel": "claude-opus-5-5",
+          "requestCorrelationIds": [],
+          "verified": true
+        },
+        {
+          "seatId": "secondary-chair",
+          "seat": "chair",
+          "persona": "research-synthesizer",
+          "expectedOrigin": "codex:gpt-6-sol",
+          "actualModel": "gpt-6-sol",
+          "requestCorrelationIds": [],
+          "verified": true
+        }
+      ],
+      "approving_origins": 3,
+      "blocking": [
+        {
+          "ordinal": 0,
+          "seatIndex": 3,
+          "seat": "verifier",
+          "phase": "critiques",
+          "materialRole": "report",
+          "startLine": 1,
+          "endLine": 1,
+          "quote": "abc",
+          "quoteDigest": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+          "targetDigest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "requirementSummary": "按合成正例修订报告中的可核实内容缺口",
+          "origin": "stage",
+          "verification": {
+            "quoteMatched": true,
+            "rangeValid": true,
+            "targetLocated": true,
+            "digestValid": true
+          }
+        }
+      ],
+      "counts": {
+        "seat_verdicts": 5,
+        "seat_origin_proofs": 5,
+        "strong_objections": 1,
+        "strong_unparsed": 0,
+        "ordinary_objections": 0,
+        "degraded_seats": 0,
+        "problems": 0,
+        "voting_contract_problems": 0,
+        "not_passable_reasons": 1,
+        "blocking": 1
+      }
+    }
+  }
+}

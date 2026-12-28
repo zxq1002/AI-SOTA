@@ -1,14 +1,15 @@
 // 议题：申请、邮箱校验、访问码、审批、执行器接口、上架
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDb } from '../src/db.js';
 import { buildApp } from '../src/app.js';
 import { VISIBLE_SEARCH_BATCH_SIZE } from '../src/services/store.js';
 import { maskEmail, normEmail } from '../src/lib/mailer.js';
-import { newAccessCode } from '../src/services/topics.js';
+import { newAccessCode, createTopicStore } from '../src/services/topics.js';
+import { createDiscussionModels, computeConfigDigest } from '../src/services/discussion-models.js';
 import { spawnSync } from 'node:child_process';
 import { trustedSiteOrigin } from '../src/lib/site-url.js';
 import { undoV17, undoV30 } from './helpers/undo-migrations.js';
@@ -2407,3 +2408,530 @@ test('执行器领取真实透传重提代次，重提后旧代次登记隔离�
   assert.equal(info.statusCode, 200);
   assert.equal(info.json().topic.resubmits, 1);
 });
+
+// ---------- 第四轮有限自动续修（二期）站点契约 ----------
+const r4Fixture = JSON.parse(readFileSync(new URL('./fixtures/r4-auto-revision.json', import.meta.url), 'utf8'));
+
+async function makeAutoApp(autoPids, extra = {}) {
+  const db = openDb(':memory:');
+  const sent = [];
+  const app = buildApp({
+    config: { ...base, discussAutoR4Topics: autoPids, ...extra }, db,
+    mailer: { send: async (msg) => { sent.push(msg); } },
+  });
+  await app.ready();
+  apps.push({ app, db });
+  return { app, db, sent };
+}
+
+function seedQueuedTopic(db, { publicId, kind = 'discussion', reportType = 'research', queuedAt = '2026-12-29T00:00:00.000Z' }) {
+  const res = db.run(`INSERT INTO topics(public_id, title, body, email, status, access_hash, kind, report_type,
+      queued_at, created_at, updated_at)
+    VALUES(:pid, :title, '说明', 'auto@example.com', 'queued', 'hash', :kind, :rtype, :t, :t, :t)`, {
+    pid: publicId, title: `自动续修-${publicId}`, kind, rtype: reportType, t: queuedAt,
+  });
+  return Number(res.lastInsertRowid);
+}
+
+const claimAuto = async (app, extra = {}) => {
+  const res = await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker, payload: { autoR4Protocol: 1, ...extra } });
+  assert.equal(res.statusCode, 200, res.body);
+  return res.json();
+};
+
+function attemptPayload(claim, overrides = {}) {
+  return {
+    version: 1,
+    topicId: claim.topic.id,
+    publicId: claim.topic.publicId,
+    startEventId: claim.topic.autoR4.startEventId,
+    resumeEventId: claim.topic.autoR4.resumeEventId,
+    configDigest: claim.topic.autoR4.configDigest,
+    attemptId: r4Fixture.attemptId,
+    archiveDigest: r4Fixture.archiveDigest,
+    stage: 'r4',
+    source: structuredClone(r4Fixture.source),
+    evidence: structuredClone(r4Fixture.evidence),
+    ...overrides,
+  };
+}
+
+const failAttempt = (app, claim, r4Attempt, extra = {}) => app.inject({
+  method: 'POST', url: `/internal/worker/topics/${claim.topic.id}/fail`, headers: worker,
+  payload: {
+    message: '第四轮强席意见要求修订',
+    generation: claim.maintenanceGeneration, leaseToken: claim.leaseToken,
+    reviewFailure: { stage: 'r4', approvingOrigins: 3, strongObjections: [{ seat: 'verifier', verdict: 'REVISE' }], issues: ['补齐证据'], substantive: true },
+    r4Attempt,
+    ...extra,
+  },
+});
+
+test('第四轮自动续修正例：同事务队尾重排、无中断通知、回执重放与两次预算上限', async () => {
+  const { app, db, sent } = await makeAutoApp(['p-auto-ok', 'p-auto-other']);
+  const id = seedQueuedTopic(db, { publicId: 'p-auto-ok' });
+  const otherId = seedQueuedTopic(db, { publicId: 'p-auto-other', queuedAt: '2026-12-29T00:00:00.000Z' });
+  const first = await claimAuto(app);
+  assert.equal(first.topic.id, id);
+  assert.equal(first.topic.kind, 'discussion');
+  assert.equal(first.topic.reportType, 'research');
+  assert.equal(first.topic.autoR4.version, 1);
+  assert.equal(first.topic.autoR4.source, 'first');
+  assert.equal(first.topic.autoR4.used, 0);
+  assert.equal(first.topic.autoR4.canSubmit, true);
+  assert.equal(first.topic.resumeGuidance, null);
+  assert.equal(sent.length, 1);
+  const beforeLease = { ...db.get('SELECT * FROM topic_execution_leases WHERE topic_id=:id', { id }) };
+
+  const attempt1 = attemptPayload(first, { attemptId: 'run-a1', archiveDigest: 'c'.repeat(64) });
+  const beforeAudit = db.get('SELECT COUNT(*) AS n FROM audit').n;
+  const ok = await failAttempt(app, first, attempt1);
+  assert.equal(ok.statusCode, 200, ok.body);
+  const okBody = ok.json();
+  assert.equal(okBody.status, 'queued');
+  assert.equal(okBody.replayed, false);
+  assert.equal(okBody.reason, 'strong-revise');
+  assert.equal(okBody.autoNo, 1);
+  assert.ok(Number.isInteger(okBody.resumeId) && okBody.resumeId > 0);
+  const queued = db.get('SELECT * FROM topics WHERE id=:id', { id });
+  assert.equal(queued.status, 'queued');
+  assert.equal(queued.queued_at, db.get('SELECT queued_at FROM topics WHERE id=:id', { id }).queued_at);
+  assert.ok(queued.queued_at > '2026-12-29T00:00:00.000Z');
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM topic_execution_leases WHERE topic_id=:id', { id }).n, 0);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM topic_r4_attempts WHERE topic_id=:id AND outcome=\'queued\' AND auto_no=1', { id }).n, 1);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM audit WHERE action=\'topic.auto_requeue\' AND target=\'p-auto-ok\'').n, 1);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM audit').n, beforeAudit + 1);
+  const resumeRows = db.all("SELECT * FROM topic_events WHERE topic_id=:id AND kind='resume'", { id });
+  assert.equal(resumeRows.length, 1);
+  const resume = JSON.parse(resumeRows[0].message);
+  assert.equal(resume.mode, 'auto');
+  assert.equal(resume.stage, 'r4');
+  assert.equal(resume.revise, true);
+  assert.equal(resume.note, '');
+  assert.equal(resume.autoNo, 1);
+  assert.equal(resume.parentAttemptId, 'run-a1');
+  assert.equal(resume.reason, 'strong-revise');
+  assert.ok(!JSON.stringify(resume).includes('第四轮强席意见要求修订'));
+  assert.equal(db.get("SELECT COUNT(*) AS n FROM topic_events WHERE topic_id=:id AND kind='error' AND internal=1", { id }).n, 0);
+  assert.equal(sent.length, 1, '自动入队不发送中断邮件');
+  assert.ok(!JSON.stringify(queued.progress || '').includes('"activity":{'));
+
+  // 队尾：另一个更早排队的任务先被领取；自动续做不能占用原租约等待
+  const nextOther = await claimAuto(app);
+  assert.equal(nextOther.topic.id, otherId);
+  assert.equal(db.get('SELECT status FROM topics WHERE id=:id', { id }).status, 'queued');
+  // 清理另一任务的 discussing，便于后续重领本议题
+  db.run("UPDATE topics SET status='completed' WHERE id=:id", { id: otherId });
+
+  // 同键同摘要重放：不要求原租约仍存在，返回历史 queued 回执且无新副作用
+  const resumeCount = db.get('SELECT COUNT(*) AS n FROM topic_events WHERE topic_id=:id', { id }).n;
+  const replay = await failAttempt(app, first, attempt1);
+  assert.equal(replay.statusCode, 200, replay.body);
+  assert.equal(replay.json().status, 'queued');
+  assert.equal(replay.json().replayed, true);
+  assert.equal(replay.json().autoNo, 1);
+  assert.equal(replay.json().resumeId, okBody.resumeId);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM topic_events WHERE topic_id=:id', { id }).n, resumeCount);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM audit WHERE action=\'topic.auto_requeue\'').n, 1);
+  assert.equal(sent.length, 2, '只有另一任务的开始邮件，重放无通知');
+
+  // 同键不同结果 / 错凭证 / 同归档换键均 409 且无新写入
+  const conflict = await failAttempt(app, first, attempt1, { message: '另一份业务摘要' });
+  assert.equal(conflict.statusCode, 409);
+  const wrongLease = await failAttempt(app, { ...first, leaseToken: 'wrong-token' }, attempt1);
+  assert.equal(wrongLease.statusCode, 409);
+  const wrongGen = await failAttempt(app, { ...first, maintenanceGeneration: 999 }, attempt1);
+  assert.equal(wrongGen.statusCode, 409);
+
+  // 第二次自动续修：新开始事件与新尝试/归档身份，独立 resume id
+  const second = await claimAuto(app);
+  assert.equal(second.topic.id, id);
+  assert.equal(second.resumed, true);
+  assert.equal(second.topic.autoR4.source, 'auto');
+  assert.equal(second.topic.autoR4.used, 1);
+  assert.equal(second.topic.autoR4.canSubmit, true);
+  assert.notEqual(second.topic.autoR4.startEventId, first.topic.autoR4.startEventId);
+  assert.equal(second.topic.autoR4.resumeEventId, okBody.resumeId);
+  assert.equal(second.topic.resumeGuidance.mode, 'auto');
+  assert.equal(second.topic.resumeGuidance.id, okBody.resumeId);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.match(sent.at(-1).subject, /继续讨论/);
+  assert.doesNotMatch(sent.at(-1).text, /中断/);
+  const attempt2 = attemptPayload(second, {
+    attemptId: 'run-a2', archiveDigest: 'd'.repeat(64),
+    source: { ...structuredClone(r4Fixture.source), kind: 'auto', eventId: okBody.resumeId },
+  });
+  // 同归档换新键（跨批次）409 且不改变当前 discussing/租约
+  const crossBatch = await failAttempt(app, second, attemptPayload(second, {
+    attemptId: 'run-a2-cross', archiveDigest: attempt1.archiveDigest,
+    source: { ...structuredClone(r4Fixture.source), kind: 'auto', eventId: okBody.resumeId },
+  }));
+  assert.equal(crossBatch.statusCode, 409);
+  assert.equal(db.get('SELECT status FROM topics WHERE id=:id', { id }).status, 'discussing');
+  const sentBeforeSecondAuto = sent.length;
+  const ok2 = await failAttempt(app, second, attempt2);
+  assert.equal(ok2.statusCode, 200, ok2.body);
+  assert.equal(ok2.json().autoNo, 2);
+  assert.notEqual(ok2.json().resumeId, okBody.resumeId);
+  assert.equal(sent.length, sentBeforeSecondAuto, '自动成功不新增通知');
+  const sentBeforeThird = sent.length;
+
+  // 第三次：可领取但预算耗尽，失败落 failed 且只发送一次中断通知，不再扣次
+  const third = await claimAuto(app);
+  assert.equal(third.topic.id, id);
+  assert.equal(third.topic.autoR4.used, 2);
+  assert.equal(third.topic.autoR4.canSubmit, false);
+  const attempt3 = attemptPayload(third, {
+    attemptId: 'run-a3', archiveDigest: 'e'.repeat(64),
+    source: { ...structuredClone(r4Fixture.source), kind: 'auto', eventId: ok2.json().resumeId },
+  });
+  const noBudget = await failAttempt(app, third, attempt3);
+  assert.equal(noBudget.statusCode, 200, noBudget.body);
+  assert.equal(noBudget.json().status, 'failed');
+  assert.equal(noBudget.json().reason, 'budget');
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM topic_r4_attempts WHERE topic_id=:id AND outcome=\'queued\'', { id }).n, 2);
+  assert.equal(db.get('SELECT outcome, reason FROM topic_r4_attempts WHERE topic_id=:id AND attempt_id=\'run-a3\'', { id }).reason, 'budget');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(sent.length, sentBeforeThird + 2, '续做恢复一封 + 本次失败中断一封');
+  assert.match(sent.at(-1).subject, /讨论中断/);
+  // 管理员人工重排不增加也不重置预算
+  app.topics.requeue(id, 'admin', '补充说明');
+  const afterManual = await claimAuto(app);
+  assert.equal(afterManual.topic.id, id);
+  assert.equal(afterManual.topic.autoR4.used, 2);
+  assert.equal(afterManual.topic.autoR4.canSubmit, false);
+  assert.equal(afterManual.topic.autoR4.source, 'manual-r4');
+  assert.ok(beforeLease.lease_token);
+});
+
+test('第四轮自动续修表驱动负例：类型、来源、证据、票源、内容与阻塞项异常均不进入新路径', async () => {
+  const pids = Array.from({ length: 50 }, (_, i) => `p-neg-${i}`);
+  const { app, db, sent } = await makeAutoApp(pids);
+  let caseIndex = 0;
+  const run = async (name, mutate, expectedReason = 'evidence', setup = null) => {
+    const pid = pids[caseIndex++];
+    const id = seedQueuedTopic(db, { publicId: pid });
+    if (setup) setup(id);
+    const claim = await claimAuto(app);
+    assert.equal(claim.topic.id, id, name);
+    if (expectedReason === 'no-auto') {
+      assert.equal(claim.topic.autoR4, undefined, name);
+      assert.equal(db.get('SELECT COUNT(*) AS n FROM topic_r4_attempts WHERE topic_id=:id', { id }).n, 0, name);
+      db.run("UPDATE topics SET status='failed' WHERE id=:id", { id });
+      return;
+    }
+    const attempt = attemptPayload(claim);
+    if (mutate) mutate(attempt, claim);
+    const beforeAudit = db.get('SELECT COUNT(*) AS n FROM audit WHERE action=\'topic.auto_requeue\'').n;
+    const res = await failAttempt(app, claim, attempt);
+    assert.equal(res.statusCode, 200, `${name}: ${res.body}`);
+    assert.equal(res.json().status, 'failed', name);
+    assert.equal(res.json().reason, expectedReason, `${name}: ${res.json().reason}`);
+    assert.equal(db.get('SELECT status FROM topics WHERE id=:id', { id }).status, 'failed', name);
+    assert.equal(db.get('SELECT COUNT(*) AS n FROM topic_r4_attempts WHERE topic_id=:id AND outcome=\'failed\' AND reason=:r', { id, r: expectedReason }).n, 1, name);
+    assert.equal(db.get('SELECT COUNT(*) AS n FROM audit WHERE action=\'topic.auto_requeue\'').n, beforeAudit, name);
+    assert.equal(db.get("SELECT COUNT(*) AS n FROM topic_events WHERE topic_id=:id AND kind='resume'", { id }).n, 0, name);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.match(sent.at(-1).subject, /讨论中断/, name);
+  };
+
+  // 类型与冻结原值：仅 discussion + research 才协商自动取证
+  await run('kind report_review', null, 'no-auto', (id) => db.run("UPDATE topics SET kind='report_review' WHERE id=:id", { id }));
+  await run('type strategy', null, 'no-auto', (id) => db.run("UPDATE topics SET report_type='strategy' WHERE id=:id", { id }));
+  await run('type implementation', null, 'no-auto', (id) => db.run("UPDATE topics SET report_type='implementation' WHERE id=:id", { id }));
+  await run('type NULL', null, 'no-auto', (id) => db.run("UPDATE topics SET report_type=NULL WHERE id=:id", { id }));
+
+  // 证据完整性/门禁/票源/内容
+  await run('missing plugin_exit', (a) => { delete a.evidence.verdict.plugin_exit; });
+  await run('plugin_exit wrong type', (a) => { a.evidence.verdict.plugin_exit = '0'; });
+  await run('local quorum false', (a) => { a.evidence.verdict.local_quorum_met = false; });
+  await run('collected_only true', (a) => { a.evidence.verdict.collected_only = true; });
+  await run('depth quick', (a) => { a.evidence.verdict.depth = 'quick'; });
+  await run('missing synthesis delivery', (a) => { a.evidence.delivery.synthesis = false; });
+  await run('missing critiques delivery', (a) => { a.evidence.delivery.critiques = false; });
+  await run('preparation failed', (a) => { a.evidence.preparation_failed = true; }, 'identity');
+  await run('blocked before wrong', (a) => { a.evidence.blocked_before = 'r3'; }, 'identity');
+  await run('strong unparsed nonempty', (a) => { a.evidence.verdict.strong_unparsed = [{ index: 1 }]; a.evidence.verdict.counts.strong_unparsed = 1; });
+  await run('degraded seats nonempty', (a) => { a.evidence.verdict.degraded_seats = [{ index: 2 }]; a.evidence.verdict.counts.degraded_seats = 1; });
+  await run('problems nonempty', (a) => { a.evidence.verdict.problems = ['运行问题']; a.evidence.verdict.counts.problems = 1; });
+  await run('extra not_passable reason', (a) => { a.evidence.verdict.not_passable_reasons.push('交付失败'); a.evidence.verdict.counts.not_passable_reasons = 2; });
+  await run('passable contradiction', (a) => { a.evidence.verdict.passable = true; });
+  await run('missing strong verdict', (a) => { delete a.evidence.verdict.strong_objections[0].verdict; });
+  await run('lowercase verdict', (a) => { a.evidence.verdict.strong_objections[0].verdict = 'revise'; });
+  await run('filtered malformed strong item', (a) => { a.evidence.verdict.strong_objections[0].verdict = 1; });
+  await run('mixed reject strong', (a) => {
+    const v = a.evidence.verdict;
+    v.seat_verdicts[1].critiques = 'REJECT';
+    v.seat_verdicts[1].final = 'REJECT';
+    v.strong_objections.push({ index: 1, seat: 'skeptic', phase: 'critiques', verdict: 'REJECT' });
+    v.counts.strong_objections = 2;
+  });
+  await run('ordinary negative final', (a) => { a.evidence.verdict.seat_verdicts[2].final = 'REVISE'; });
+  await run('duplicate seat index', (a) => { a.evidence.verdict.seat_verdicts[1].index = 0; });
+  await run('wrong phase', (a) => { a.evidence.verdict.strong_objections[0].phase = 'responses'; });
+  await run('approving origins mismatch', (a) => { a.evidence.verdict.approving_origins = 1; });
+  await run('empty blocking', (a) => { a.evidence.verdict.blocking = []; a.evidence.verdict.counts.blocking = 0; });
+  await run('worker supplemented blocking', (a) => { a.evidence.verdict.blocking[0].origin = 'worker'; });
+  await run('blocking empty quote', (a) => { a.evidence.verdict.blocking[0].quote = '   '; a.evidence.verdict.blocking[0].quoteDigest = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'; });
+  await run('blocking verification false', (a) => { a.evidence.verdict.blocking[0].verification.targetLocated = false; });
+  await run('blocking runtime material', (a) => { a.evidence.verdict.blocking[0].materialRole = 'runtime'; });
+  await run('source finalReview true', (a) => { a.source.finalReview = true; }, 'source');
+  await run('source event mismatch', (a) => { a.source.eventId = 99; }, 'source');
+  await run('source missing explicit false', (a) => { delete a.source.finalCouncilHit; }, 'source');
+  await run('old protocol missing evidence', (a) => { delete a.evidence; });
+});
+
+test('第四轮自动续修来源核对、开关关闭、取消与人工重排边界', async () => {
+  const { app, db, sent } = await makeAutoApp(['p-src-manual', 'p-src-final', 'p-src-cancel']);
+  const claim = async () => claimAuto(app);
+  // 人工空说明 r4 续做：来源可证明为 manual-r4，允许自动续修
+  const manualId = seedQueuedTopic(db, { publicId: 'p-src-manual' });
+  const c1 = await claim();
+  assert.equal(c1.topic.id, manualId);
+  const failRes = await app.inject({ method: 'POST', url: `/internal/worker/topics/${manualId}/fail`, headers: worker,
+    payload: { generation: c1.maintenanceGeneration, leaseToken: c1.leaseToken, message: '第四轮强席要求修订',
+      reviewFailure: { stage: 'r4', approvingOrigins: 3, strongObjections: [{ seat: 'verifier', verdict: 'REVISE' }], issues: ['补证'], substantive: true } } });
+  assert.equal(failRes.statusCode, 200);
+  app.topics.requeue(manualId, 'admin', '');
+  const c2 = await claim();
+  assert.equal(c2.topic.id, manualId);
+  assert.equal(c2.topic.autoR4.source, 'manual-r4');
+  assert.equal(c2.topic.autoR4.canSubmit, true);
+  assert.ok(Number.isInteger(c2.topic.resumeGuidance.id));
+  const manualAttempt = attemptPayload(c2, {
+    attemptId: 'run-manual-1', archiveDigest: 'f'.repeat(64),
+    source: { ...structuredClone(r4Fixture.source), kind: 'manual-r4', eventId: c2.topic.resumeGuidance.id },
+  });
+  const autoOk = await failAttempt(app, c2, manualAttempt);
+  assert.equal(autoOk.statusCode, 200, autoOk.body);
+  assert.equal(autoOk.json().status, 'queued');
+  db.run("UPDATE topics SET status='completed' WHERE id=:id", { id: manualId });
+
+  // 终审退回：requeue 保留 previousFinalQueuedAt，后续再次失败也不能洗掉
+  const finalId = seedQueuedTopic(db, { publicId: 'p-src-final' });
+  const f1 = await claim();
+  assert.equal(f1.topic.id, finalId);
+  const fFail = await app.inject({ method: 'POST', url: `/internal/worker/topics/${finalId}/fail`, headers: worker,
+    payload: { generation: f1.maintenanceGeneration, leaseToken: f1.leaseToken, message: '终审要求全员复审',
+      reviewFailure: { stage: 'r4', source: 'final-review', substantive: true, issues: ['按终审意见修订'] } } });
+  assert.equal(fFail.statusCode, 200);
+  app.topics.requeue(finalId, 'admin', '');
+  const f2 = await claim();
+  assert.equal(f2.topic.id, finalId);
+  assert.equal(f2.topic.autoR4.source, 'final-review');
+  assert.equal(f2.topic.autoR4.canSubmit, false);
+  assert.equal(f2.topic.resumeGuidance.previousFinalQueuedAt, c1.topic.queuedAt);
+  await app.inject({ method: 'POST', url: `/internal/worker/topics/${finalId}/fail`, headers: worker,
+    payload: { generation: f2.maintenanceGeneration, leaseToken: f2.leaseToken, message: '技术重试失败' } });
+  app.topics.requeue(finalId, 'admin', '');
+  const f3 = await claim();
+  assert.equal(f3.topic.id, finalId);
+  assert.equal(f3.topic.autoR4.source, 'final-review');
+  assert.equal(f3.topic.autoR4.canSubmit, false);
+  assert.ok(f3.topic.resumeGuidance.previousFinalQueuedAt);
+  db.run("UPDATE topics SET status='completed' WHERE id=:id", { id: finalId });
+
+  // 取消不复活；显式重排来源不明仍可人工续做但不自动
+  const cancelId = seedQueuedTopic(db, { publicId: 'p-src-cancel' });
+  const cc = await claim();
+  assert.equal(cc.topic.id, cancelId);
+  app.topics.cancel(cancelId, 'admin');
+  const lateFail = await failAttempt(app, cc, attemptPayload(cc, { attemptId: 'run-cancel-late', archiveDigest: '1'.repeat(64) }));
+  assert.equal(lateFail.statusCode, 409);
+  assert.equal(db.get('SELECT status FROM topics WHERE id=:id', { id: cancelId }).status, 'cancelled');
+  app.topics.requeue(cancelId, 'admin', '');
+  const cAgain = await claim();
+  assert.equal(cAgain.topic.id, cancelId);
+  assert.equal(cAgain.topic.autoR4.source, 'unknown');
+  assert.equal(cAgain.topic.autoR4.canSubmit, false);
+  const cancelAttempt = attemptPayload(cAgain, {
+    attemptId: 'run-cancel-1', archiveDigest: '2'.repeat(64),
+    source: { ...structuredClone(r4Fixture.source), kind: 'unknown' },
+  });
+  const cancelFail = await failAttempt(app, cAgain, cancelAttempt);
+  assert.equal(cancelFail.statusCode, 200);
+  assert.equal(cancelFail.json().status, 'failed');
+  assert.equal(cancelFail.json().reason, 'source');
+
+  // 灰度关闭：不协商新取证、不扣次；旧人工流程照常
+  const closed = await makeAutoApp([]);
+  const cid = seedQueuedTopic(closed.db, { publicId: 'p-closed' });
+  const closedClaim = await claimAuto(closed.app);
+  assert.equal(closedClaim.topic.id, cid);
+  assert.equal(closedClaim.topic.autoR4, undefined);
+  const closedFail = await closed.app.inject({ method: 'POST', url: `/internal/worker/topics/${cid}/fail`, headers: worker,
+    payload: { message: '普通中断', generation: closedClaim.maintenanceGeneration, leaseToken: closedClaim.leaseToken } });
+  assert.equal(closedFail.statusCode, 200);
+  assert.equal(closedFail.json().status, 'failed');
+  assert.equal(closed.db.get('SELECT COUNT(*) AS n FROM topic_r4_attempts WHERE topic_id=:id', { id: cid }).n, 0);
+  assert.ok(sent.length >= 0);
+});
+
+test('第四轮自动续修事务回滚、维护期别名与兼容协商', async () => {
+  const db = openDb(':memory:');
+  let throwAudit = true;
+  const events = [];
+  const audit = (actor, action, target, detail) => {
+    if (throwAudit && action === 'topic.auto_requeue') throw new Error('audit inject failure');
+    events.push([actor, action, target, detail]);
+  };
+  const discussionModels = createDiscussionModels(db, { audit });
+  const topics = createTopicStore(db, { audit, discussionModels, autoR4Topics: ['p-rollback'] });
+  const id = seedQueuedTopic(db, { publicId: 'p-rollback' });
+  const claimed = topics.claim({ autoR4Protocol: 1 });
+  assert.equal(claimed.topic.id, id);
+  assert.equal(claimed.autoR4.canSubmit, true);
+  const attempt = {
+    ...attemptPayload({
+      topic: { ...claimed.topic, publicId: claimed.topic.public_id, autoR4: claimed.autoR4 },
+      maintenanceGeneration: claimed.maintenanceGeneration, leaseToken: claimed.leaseToken,
+    }),
+    attemptId: 'run-rollback', archiveDigest: 'a'.repeat(64),
+  };
+  assert.throws(() => topics.fail(id, '强席修订', {
+    generation: claimed.maintenanceGeneration, leaseToken: claimed.leaseToken,
+    reviewFailure: { stage: 'r4', substantive: true, strongObjections: [{ seat: 'verifier', verdict: 'REVISE' }] },
+    r4Attempt: attempt,
+  }), /audit inject failure/);
+  assert.equal(topics.get(id).status, 'discussing');
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM topic_execution_leases WHERE topic_id=:id AND lease_token=:tok', { id, tok: claimed.leaseToken }).n, 1);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM topic_r4_attempts WHERE topic_id=:id AND outcome IS NULL', { id }).n, 1);
+  assert.equal(db.get("SELECT COUNT(*) AS n FROM topic_events WHERE topic_id=:id AND kind='resume'", { id }).n, 0);
+  assert.equal(topics.autoR4UsedCount(id), 0);
+  throwAudit = false;
+  const ok = topics.fail(id, '强席修订', {
+    generation: claimed.maintenanceGeneration, leaseToken: claimed.leaseToken,
+    reviewFailure: { stage: 'r4', substantive: true, strongObjections: [{ seat: 'verifier', verdict: 'REVISE' }] },
+    r4Attempt: attempt,
+  });
+  assert.equal(ok.status, 'queued');
+  assert.equal(ok.autoNo, 1);
+  assert.equal(topics.autoR4UsedCount(id), 1);
+
+  // 维护代际变化 / 维护模式：旧凭证被拒绝且无新写入
+  const id2 = seedQueuedTopic(db, { publicId: 'p-maint' });
+  const c2 = topics.claim({ autoR4Protocol: 1 });
+  assert.equal(c2.topic.id, id2);
+  assert.equal(c2.autoR4, null); // 不在灰度，不登记
+  topics.setMaintenanceGate({ mode: 'maintenance' }, 'admin');
+  assert.throws(() => topics.fail(id2, '维护期提交', { generation: c2.maintenanceGeneration, leaseToken: c2.leaseToken }), /系统维护中/);
+  assert.equal(topics.get(id2).status, 'discussing');
+  topics.setMaintenanceGate({ mode: 'normal' }, 'admin');
+  assert.throws(() => topics.fail(id2, '旧代际', { generation: c2.maintenanceGeneration, leaseToken: c2.leaseToken }), /维护代际已过期/);
+  assert.equal(topics.get(id2).status, 'discussing');
+  db.close();
+
+  // 旧 Worker 不抢已承诺的自动续做；新站点要求协议能力
+  const { app, db: db2 } = await makeAutoApp(['p-compat']);
+  const cid = seedQueuedTopic(db2, { publicId: 'p-compat' });
+  const a = await claimAuto(app);
+  assert.equal(a.topic.id, cid);
+  // 制造一个已承诺的自动复核排队（通过成功回执后回到 queued）
+  const attemptOk = attemptPayload(a, { attemptId: 'run-compat-1', archiveDigest: '3'.repeat(64) });
+  const okRes = await failAttempt(app, a, attemptOk);
+  assert.equal(okRes.statusCode, 200, okRes.body);
+  assert.equal(db2.get('SELECT status FROM topics WHERE id=:id', { id: cid }).status, 'queued');
+  const oldClaim = await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker, payload: {} });
+  assert.equal(oldClaim.statusCode, 200);
+  assert.equal(oldClaim.json().topic, null, '旧 Worker 跳过已承诺的自动续做');
+  assert.equal(db2.get('SELECT status FROM topics WHERE id=:id', { id: cid }).status, 'queued');
+});
+
+test('第四轮自动续修：快照缺失不重冻、旧 Worker 拒领、代际重领与在途技术失败人工续做', async () => {
+  const { app, db } = await makeAutoApp(['p-snap', 'p-gen', 'p-tech', 'p-cancelq']);
+  // 快照缺失：normal 与 validation 都不得 fresh 重建
+  const snapId = seedQueuedTopic(db, { publicId: 'p-snap' });
+  const s1 = await claimAuto(app);
+  const sFail = await failAttempt(app, s1, attemptPayload(s1, { attemptId: 'snap-1', archiveDigest: '4'.repeat(64) }));
+  assert.equal(sFail.statusCode, 200, sFail.body);
+  db.run('DELETE FROM topic_model_configs WHERE topic_id = :id', { id: snapId });
+  const missingNormal = await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker, payload: { autoR4Protocol: 1 } });
+  assert.equal(missingNormal.statusCode, 409);
+  assert.match(missingNormal.json().error, /冻结模型快照/);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM topic_model_configs WHERE topic_id = :id', { id: snapId }).n, 0);
+  app.topics.setMaintenanceGate({
+    mode: 'validation', validationRunId: 'val-r4', allowlist: [{
+      topicId: snapId, publicId: 'p-snap', configDigest: s1.topic.autoR4.configDigest,
+      expiresAt: new Date(Date.now() + 3600000).toISOString(),
+    }],
+  }, 'admin');
+  const missingVal = await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker, payload: { autoR4Protocol: 1, modelConfigProtocol: 1 } });
+  assert.equal(missingVal.statusCode, 409);
+  assert.match(missingVal.json().error, /冻结模型快照/);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM topic_model_configs WHERE topic_id = :id', { id: snapId }).n, 0);
+  app.topics.setMaintenanceGate({ mode: 'normal' }, 'admin');
+  db.run("UPDATE topics SET status='completed' WHERE id=:id", { id: snapId });
+
+  // 维护代际变化与旧 Worker 拒领
+  const genId = seedQueuedTopic(db, { publicId: 'p-gen' });
+  const g1 = await claimAuto(app);
+  const g1Fail = await failAttempt(app, g1, attemptPayload(g1, { attemptId: 'gen-1', archiveDigest: '5'.repeat(64) }));
+  assert.equal(g1Fail.statusCode, 200, g1Fail.body);
+  const resume1 = g1Fail.json().resumeId;
+  const g2 = await claimAuto(app);
+  assert.equal(g2.topic.id, genId);
+  assert.equal(g2.topic.autoR4.source, 'auto');
+  assert.equal(g2.topic.autoR4.used, 1);
+  const leaseBefore = db.get('SELECT lease_token FROM topic_execution_leases WHERE topic_id=:id', { id: genId }).lease_token;
+  const oldActive = await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker, payload: {} });
+  assert.equal(oldActive.statusCode, 409);
+  assert.equal(db.get('SELECT lease_token FROM topic_execution_leases WHERE topic_id=:id', { id: genId }).lease_token, leaseBefore, '拒绝旧 Worker 时不得轮换令牌');
+  app.topics.setMaintenanceGate({ mode: 'normal' }, 'admin');
+  const stale = await failAttempt(app, g2, attemptPayload(g2, {
+    attemptId: 'gen-stale', archiveDigest: '6'.repeat(64),
+    source: { ...structuredClone(r4Fixture.source), kind: 'auto', eventId: resume1 },
+  }));
+  assert.equal(stale.statusCode, 409);
+  assert.equal(db.get('SELECT status FROM topics WHERE id=:id', { id: genId }).status, 'discussing');
+  const g3 = await claimAuto(app);
+  assert.equal(g3.topic.id, genId);
+  assert.equal(g3.topic.autoR4.startEventId, g2.topic.autoR4.startEventId);
+  assert.equal(g3.topic.autoR4.resumeEventId, resume1);
+  assert.notEqual(g3.leaseToken, g2.leaseToken);
+  const g3Ok = await failAttempt(app, g3, attemptPayload(g3, {
+    attemptId: 'gen-2', archiveDigest: '7'.repeat(64),
+    source: { ...structuredClone(r4Fixture.source), kind: 'auto', eventId: resume1 },
+  }));
+  assert.equal(g3Ok.statusCode, 200, g3Ok.body);
+  assert.equal(g3Ok.json().autoNo, 2);
+  db.run("UPDATE topics SET status='completed' WHERE id=:id", { id: genId });
+
+  // 自动续做在途技术失败后，管理员空说明重排沿用原自动续做身份与预算
+  const techId = seedQueuedTopic(db, { publicId: 'p-tech' });
+  const t1 = await claimAuto(app);
+  const t1Fail = await failAttempt(app, t1, attemptPayload(t1, { attemptId: 'tech-1', archiveDigest: '8'.repeat(64) }));
+  assert.equal(t1Fail.statusCode, 200, t1Fail.body);
+  const techResume = t1Fail.json().resumeId;
+  const t2 = await claimAuto(app);
+  assert.equal(t2.topic.id, techId);
+  assert.equal(t2.topic.autoR4.source, 'auto');
+  const techFail = await app.inject({ method: 'POST', url: `/internal/worker/topics/${techId}/fail`, headers: worker,
+    payload: { generation: t2.maintenanceGeneration, leaseToken: t2.leaseToken, message: '网络瞬断' } });
+  assert.equal(techFail.statusCode, 200);
+  app.topics.requeue(techId, 'admin', '');
+  const t3 = await claimAuto(app);
+  assert.equal(t3.topic.id, techId);
+  assert.equal(t3.topic.autoR4.source, 'auto');
+  assert.equal(t3.topic.autoR4.used, 1);
+  assert.equal(t3.topic.autoR4.canSubmit, true);
+  assert.equal(t3.topic.resumeGuidance.stage, 'r4');
+  assert.equal(t3.topic.resumeGuidance.revise, true);
+  assert.equal(t3.topic.resumeGuidance.autoResumeId, techResume);
+  db.run("UPDATE topics SET status='completed' WHERE id=:id", { id: techId });
+
+  // 自动排队后取消：不复活、不扣新次数，人工重排保留已扣次数
+  const cancelId = seedQueuedTopic(db, { publicId: 'p-cancelq' });
+  const q1 = await claimAuto(app);
+  const q1Fail = await failAttempt(app, q1, attemptPayload(q1, { attemptId: 'cancelq-1', archiveDigest: '9'.repeat(64) }));
+  assert.equal(q1Fail.statusCode, 200, q1Fail.body);
+  app.topics.cancel(cancelId, 'admin');
+  assert.equal((await claimAuto(app)).topic, null);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM topic_r4_attempts WHERE topic_id=:id AND outcome=\'queued\'', { id: cancelId }).n, 1);
+  app.topics.requeue(cancelId, 'admin', '');
+  const q2 = await claimAuto(app);
+  assert.equal(q2.topic.id, cancelId);
+  assert.equal(q2.topic.autoR4.used, 1);
+  assert.equal(q2.topic.autoR4.canSubmit, false);
+  assert.equal(q2.topic.autoR4.source, 'unknown');
+});
+

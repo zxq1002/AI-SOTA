@@ -319,7 +319,54 @@ function runnerSelect(options, selected = '', extra = {}) {
   </div>`;
 }
 
-export function topicAdminPage({ topic: t, events, revisions = [], deadline = '', position, draft, resultHtml, worker, runnerOptions = null, csrf, maintenanceMode = 'normal', ...rest }) {
+const AUTO_R4_REASON_LABELS = {
+  'strong-revise': '强席内容类 REVISE',
+  identity: '身份核验未通过',
+  source: '来源不可核验',
+  evidence: '证据不足',
+  budget: '额度已用尽或未开启灰度',
+};
+
+function autoR4Panel(t, events, attempts, position) {
+  const rows = Array.isArray(attempts) ? attempts : [];
+  const autoResumes = [];
+  for (const e of events || []) {
+    if (e.kind !== 'resume') continue;
+    try {
+      const g = JSON.parse(e.message);
+      if (g && (g.mode === 'auto' || g.autoResumeId)) autoResumes.push({ id: e.id, ...g });
+    } catch { /* ignore malformed legacy resume note */ }
+  }
+  if (!rows.length && !autoResumes.length) return '';
+  const used = rows.filter((r) => r.outcome === 'queued' && Number.isInteger(r.auto_no)).length;
+  const latestSuccess = rows.filter((r) => r.outcome === 'queued').sort((a, b) => (a.auto_no || 0) - (b.auto_no || 0)).at(-1) || null;
+  const latestAttempt = rows.at(-1) || null;
+  const latestResume = (events || []).filter((e) => e.kind === 'resume').at(-1);
+  let guidance = null;
+  if (latestResume && latestResume.message) {
+    try { guidance = JSON.parse(latestResume.message); } catch { guidance = null; }
+  }
+  const autoResume = guidance && (guidance.mode === 'auto' || guidance.autoResumeId) && guidance.queuedAt === t.queued_at;
+  let progress = {};
+  try { progress = JSON.parse(t.progress || '{}') || {}; } catch { progress = {}; }
+  let state = '人工或未知';
+  if (t.status === 'cancelled') state = '已取消';
+  else if (t.status === 'completed') state = '已完成';
+  else if (t.status === 'failed' && used >= 2) state = '转人工 · 次数已用完';
+  else if (t.status === 'failed') state = `转人工 · ${AUTO_R4_REASON_LABELS[latestAttempt?.reason] || '保留中断'}`;
+  else if (t.status === 'queued' && used > 0) state = `自动续修 ${used}/2 · 等待重新领取`;
+  else if (t.status === 'discussing' && autoResume) {
+    state = progress.current === 'r4' ? '第四轮追加复核' : '续做前修订';
+  }
+  const reason = latestAttempt?.reason ? (AUTO_R4_REASON_LABELS[latestAttempt.reason] || latestAttempt.reason) : '无';
+  return html`<section class="panel" data-r4-auto>
+    <h2>第四轮自动续修</h2>
+    <p class="desc">最近入队方式：${latestSuccess || autoResume ? '自动' : '人工或未知'} · 累计自动续修：${used}/2 · 固定原因：${reason}${position ? ` · 队列第 ${position} 位` : ''} · 当前状态：${state}</p>
+    <p class="hint">仅正常技术调研第四轮、经协议核实且满足强席内容类 REVISE 与独立票源门槛时自动排到队尾；终审退回、来源不明、已取消与次数用尽转人工处理。</p>
+  </section>`;
+}
+
+export function topicAdminPage({ topic: t, events, revisions = [], deadline = '', position, draft, resultHtml, autoR4Attempts = [], worker, runnerOptions = null, csrf, maintenanceMode = 'normal', ...rest }) {
   const interruption = lastInterruption(t, events);
   const isReview = t.kind === 'report_review';
   const isInterpretation = t.kind === 'interpretation';
@@ -344,6 +391,7 @@ export function topicAdminPage({ topic: t, events, revisions = [], deadline = ''
   ${isInterpretation && waiting ? html`<div class="flash warn">${waiting.kind === 'env' ? `讨论环境检查未通过，已暂停（明细见下方动态），修复后 ${dateTime(waiting.until)} 复查。` : `${waiting.reason || '等待额度重置'}，预计 ${dateTime(waiting.until)} 继续。`}</div>` : ''}
 
   ${isReview ? html`<div class="flash">审议输入：${t.source_report_id ? html`<a href="/admin/reports/${t.source_report_id}">${source.title}</a>` : `${source.title || '原报告'}（已删除）`}，${source.label || '未标注文档版本'} · r${source.seq || 0}。通过后更新原报告，旧版本自动归档。</div>` : ''}
+  ${[t.kind === 'discussion' ? autoR4Panel(t, events, autoR4Attempts, position) : '']}
   ${isInterpretation ? html`<div class="flash">来源：${interpSource.briefingSlug ? html`<a href="/briefings/${encodeURIComponent(interpSource.briefingSlug)}#${interpSource.itemId || ''}" target="_blank" rel="noopener">${interpSource.briefingSeries || interpSource.briefingTitle || '科技资讯'}</a>` : '科技资讯'} · 原文：<a href="${interpSource.sourceUrl || t.source_url_norm || '#'}" target="_blank" rel="noopener noreferrer nofollow ugc">${interpSource.sourceUrl || t.source_url_norm || '—'}</a>
     ${t.body ? html`<div class="desc">读者关注点：${t.body}</div>` : ''}
     ${t.runner_type ? html`<div class="desc">已冻结执行器：<strong>${t.runner_type}</strong>${(() => { try { const snap = JSON.parse(t.runner_snapshot || 'null'); return snap?.modelId ? ` · ${snap.modelId}${snap.routeId && snap.routeId !== 'native' ? `（路由 ${snap.routeId}）` : ''}` : ''; } catch { return ''; } })()}</div>` : ''}</div>` : ''}

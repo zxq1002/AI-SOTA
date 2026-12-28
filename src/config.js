@@ -26,6 +26,36 @@ function list(v) {
   return String(v || '').split(/[,\s]+/).map((s) => s.trim()).filter(Boolean);
 }
 
+// 第四轮有限自动续修灰度：逗号分隔的完整 publicId，去两端空白后精确匹配。
+// 任意非法条目整组关闭，告警只说明配置无效，不输出配置值。
+export const AUTO_R4_TOPIC_ID_RE = /^[A-Za-z0-9_-]{1,40}$/;
+export function parseAutoR4Topics(raw) {
+  if (raw === undefined || raw === null) return { topics: [], valid: true };
+  if (Array.isArray(raw) || raw instanceof Set) {
+    const out = new Set();
+    for (const item of raw) {
+      if (typeof item !== 'string') return { topics: [], valid: false };
+      const v = item.trim();
+      if (!AUTO_R4_TOPIC_ID_RE.test(v)) return { topics: [], valid: false };
+      out.add(v);
+    }
+    return { topics: [...out], valid: true };
+  }
+  if (typeof raw !== 'string') return { topics: [], valid: false };
+  if (!raw.trim()) return { topics: [], valid: true };
+  const out = new Set();
+  for (const part of raw.split(',')) {
+    const v = part.trim();
+    if (!AUTO_R4_TOPIC_ID_RE.test(v)) return { topics: [], valid: false };
+    out.add(v);
+  }
+  return { topics: [...out], valid: true };
+}
+const autoR4Parsed = parseAutoR4Topics(env.DISCUSS_AUTO_R4_TOPICS);
+if (!autoR4Parsed.valid) {
+  console.warn('DISCUSS_AUTO_R4_TOPICS 配置无效，第四轮自动续修已整组关闭（不输出配置值）');
+}
+
 export const config = {
   port: Number(env.PORT || 3000),
   host: env.HOST || '0.0.0.0',
@@ -99,6 +129,8 @@ export const config = {
   mailDevLog: env.NODE_ENV !== 'production' && bool(env.MAIL_DEV_LOG),
   // 讨论执行器（宿主机上的 discuss/worker.py）调用内部接口的令牌；未配置时内部接口不可用
   workerToken: env.DISCUSS_WORKER_TOKEN || '',
+  // 第四轮有限自动续修按议题灰度（默认关闭；修改后需重启站点生效）
+  discussAutoR4Topics: autoR4Parsed.topics,
   draftTtlDays: Number(env.DRAFT_TTL_DAYS || 14),
   logLevel: env.LOG_LEVEL || 'info',
 };

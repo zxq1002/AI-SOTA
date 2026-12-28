@@ -127,13 +127,22 @@ ${detailUrl ? `查看进度：${detailUrl}` : '请使用提交时保存的固定
   };
 }
 
-/** 重新排队后恢复讨论（断点续做）：与中断通知配对，区别于首次开始的措辞 */
-export function resumedMail({ topic, detailUrl }) {
+/** 重新排队后恢复讨论（断点续做）：与中断通知配对，区别于首次开始的措辞。
+ * 自动续修没有发出中途中断通知，使用中性进展表述避免误导提交人。 */
+export function resumedMail({ topic, detailUrl, auto = false }) {
   if (topic.kind === 'interpretation') return {
     subject: `【${config.brandName}】翻译解读已恢复执行：${topic.title}`.slice(0, 160),
     text: `你好，
 
 你提交的翻译解读${quoteTitle(topic)}已恢复执行，已完成的阶段不会重做，无需重新提交。
+
+${detailUrl ? `查看进度：${detailUrl}` : '请使用提交时保存的固定链接查看进度。'}${sign()}`,
+  };
+  if (auto) return {
+    subject: `【${config.brandName}】议题继续讨论：${topic.title}`.slice(0, 160),
+    text: `你好，
+
+你提交的议题${quoteTitle(topic)}正在按讨论组规约继续复核，已完成的阶段会保留，无需重新提交。讨论完成后会再通知你。
 
 ${detailUrl ? `查看进度：${detailUrl}` : '请使用提交时保存的固定链接查看进度。'}${sign()}`,
   };

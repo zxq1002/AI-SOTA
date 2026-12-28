@@ -977,7 +977,7 @@ const AUDIT_LABEL = {
   'settings.discussion-models': '提交模型配置校验', 'settings.discussion-models.activate': '激活模型配置',
   'settings.discussion-models.refresh': '刷新模型与账号信息', 'topic.models.recover': '恢复议题模型快照',
   'subscription.create': '新增订阅', 'subscription.delete': '读者退订', 'subscription.remove': '移除订阅者', 'settings.subscriptions': '修改订阅开关',
-  'topic.approve': '通过议题', 'topic.reject': '拒绝议题', 'topic.cancel': '取消议题讨论', 'topic.requeue': '议题重新排队', 'topic.delete': '删除议题', 'topic.publish': '议题报告上架',
+  'topic.approve': '通过议题', 'topic.reject': '拒绝议题', 'topic.cancel': '取消议题讨论', 'topic.requeue': '议题重新排队', 'topic.auto_requeue': '议题自动续修排队', 'topic.delete': '删除议题', 'topic.publish': '议题报告上架',
   'login.ok': '登录', 'login.fail.2fa': '验证码错误', 'logout': '退出登录', '2fa.enable': '启用两步验证', '2fa.disable': '停用两步验证', 'session.revoke': '退出会话', 'unlock.locked': '私密报告暂停解锁', 'login.fail': '登录失败', 'logout.all': '退出所有设备', 'password.change': '修改密码', 'password.change.fail': '修改密码失败', 'backup.create': '手动备份',
   'settings.cloudflare': '修改 Cloudflare 缓存刷新开关', 'settings.cloudflare.views': '修改 Cloudflare 访问统计开关',
   'cloudflare.purge.auto': '自动刷新 Cloudflare 缓存', 'cloudflare.purge.manual': '手工刷新 Cloudflare 缓存',

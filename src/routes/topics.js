@@ -673,7 +673,7 @@ export function createTopicRoutes(d) {
       const resultHtml = t.result_md ? renderMarkdown(t.result_md, { title: t.result_title || t.title, allowDataImages: false }).html : '';
       return sendHtml(reply, atv.topicAdminPage({
         topic: t, events: topics.events(t.id, { includeInternal: true }), revisions: topics.revisions(t.id), deadline: rejectDeadline(t), position: topics.queuePosition(t), draft, resultHtml,
-        worker: workerStatus(), runnerOptions: t.kind === 'interpretation' ? runnerOptions() : null,
+        autoR4Attempts: topics.r4Attempts(t.id), worker: workerStatus(), runnerOptions: t.kind === 'interpretation' ? runnerOptions() : null,
         maintenanceMode: topics.getMaintenanceGate().mode, ...ctx(req, reply),
       }));
     });
@@ -876,8 +876,8 @@ export function createTopicRoutes(d) {
 
       const brief = (t) => t && ({ id: t.id, publicId: t.public_id, title: t.title, body: t.body, status: t.status, workdir: t.workdir, createdAt: t.created_at, queuedAt: t.queued_at,
         reportBodyMaxWords: t.report_body_max_words, reportType: t.report_type,
+        kind: t.kind || 'discussion',
         ...(Number.isInteger(t.resubmits) && t.resubmits >= 0 ? { resubmits: t.resubmits } : {}),
-        ...(t.kind && t.kind !== 'discussion' ? { kind: t.kind } : {}),
         ...(t.kind === 'report_review' ? { review: JSON.parse(t.source_snapshot), sourceReportId: t.source_report_id } : {}),
       });
 
@@ -1074,6 +1074,7 @@ export function createTopicRoutes(d) {
         const councilReady = req.body?.readiness?.council?.ok !== false;
         const res = topics.claim({
           interpretationProtocol: req.body?.interpretationProtocol || 0,
+          autoR4Protocol: req.body?.autoR4Protocol,
           readiness: req.body?.readiness && typeof req.body.readiness === 'object' ? req.body.readiness : null,
           protocolIncompatible,
           needsRevalidation,
@@ -1081,10 +1082,11 @@ export function createTopicRoutes(d) {
           requiredProtocol: activeProto,
         });
         if (!res) return { topic: null };
+        const guidance = topics.resumeGuidance(res.topic);
         if (res.fresh && !res.validation && !topics.isValidationTopic(res.topic.id, res.topic.public_id)) {
           // 首次开始发开始通知；重新排队续做发恢复通知，避免把断点续做误报为“已开始讨论”
           notify(res.topic, res.resumed
-            ? mail.resumedMail({ topic: res.topic, detailUrl: detailUrl(res.topic) })
+            ? mail.resumedMail({ topic: res.topic, detailUrl: detailUrl(res.topic), auto: guidance?.mode === 'auto' || Boolean(guidance?.autoResumeId) })
             : mail.startedMail({ topic: res.topic, detailUrl: detailUrl(res.topic) }));
         }
         const claimed = brief(res.topic);
@@ -1118,7 +1120,10 @@ export function createTopicRoutes(d) {
           };
         }
         return {
-          topic: { ...claimed, modelConfig: res.modelConfig || null, resumeGuidance: topics.resumeGuidance(res.topic) },
+          topic: {
+            ...claimed, modelConfig: res.modelConfig || null, resumeGuidance: guidance,
+            ...(res.autoR4 ? { autoR4: res.autoR4 } : {}),
+          },
           fresh: res.fresh,
           resumed: !!res.resumed,
           validation: !!res.validation,
@@ -1228,15 +1233,33 @@ export function createTopicRoutes(d) {
 
       w.post('/internal/worker/topics/:id/fail', async (req) => {
         const b = req.body || {};
-        const t = topics.fail(req.params.id, String((req.body || {}).message || '').slice(0, 8000), {
-          generation: b.generation, leaseToken: b.leaseToken, reviewFailure: b.reviewFailure,
-        });
-        // 与完成回调同构的守卫：验收任务与封闭验收模式不发提交人邮件；中断详情面向管理员，用户邮件用通用文案
-        if (!t.validation && !topics.isValidationTopic(t.id, t.public_id) && topics.getMaintenanceGate().mode !== 'validation') {
-          notify(t, mail.interruptedMail({ topic: t, detailUrl: detailUrl(t) }));
+        const businessPayload = {};
+        for (const key of ['message', 'reviewFailure', 'r4Attempt']) {
+          if (Object.prototype.hasOwnProperty.call(b, key)) businessPayload[key] = b[key];
         }
-        notifyAdmin(t, topicResultNotice);
-        return { ok: true, status: t.status };
+        const t = topics.fail(req.params.id, typeof b.message === 'string' ? b.message.slice(0, 8000) : String(b.message || '').slice(0, 8000), {
+          generation: b.generation, leaseToken: b.leaseToken, reviewFailure: b.reviewFailure,
+          r4Attempt: b.r4Attempt, businessPayload,
+        });
+        const payload = { ok: true, status: t.status };
+        if (Object.prototype.hasOwnProperty.call(t, 'attemptId')) {
+          payload.attemptId = t.attemptId;
+          payload.replayed = t.replayed === true;
+          payload.reason = t.reason || null;
+          if (t.outcome === 'queued' && Number.isInteger(t.autoNo)) {
+            payload.autoNo = t.autoNo;
+            payload.resumeId = t.resumeId;
+          }
+        }
+        // 只有本次首次转入 failed 才通知；自动入队与任何重放均无中断通知。
+        if (t.firstFailed !== false) {
+          // 与完成回调同构的守卫：验收任务与封闭验收模式不发提交人邮件；中断详情面向管理员，用户邮件用通用文案
+          if (!t.validation && !topics.isValidationTopic(t.id, t.public_id) && topics.getMaintenanceGate().mode !== 'validation') {
+            notify(t, mail.interruptedMail({ topic: t, detailUrl: detailUrl(t) }));
+          }
+          notifyAdmin(t, topicResultNotice);
+        }
+        return payload;
       });
     });
   }

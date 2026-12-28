@@ -17,7 +17,7 @@ import {
   newTotpSecret, verifyTotp, totpUri,
 } from './lib/auth.js';
 import { applyDecisions } from './lib/scanner.js';
-import { DEFAULT_TRUSTED_PROXIES } from './config.js';
+import { DEFAULT_TRUSTED_PROXIES, parseAutoR4Topics } from './config.js';
 import { renderMarkdown } from './lib/markdown.js';
 import { inspectMarkdownInlineImages } from './lib/inline-images.js';
 import { auditHistory } from './lib/history-audit.js';
@@ -250,7 +250,15 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   } });
   reportOAuthRef = reportOAuth;
   const discussionModels = createDiscussionModels(db, { audit: store.audit });
-  const topics = createTopicStore(db, { audit: store.audit, discussionModels });
+  const autoR4Raw = rawConfig.discussAutoR4Topics !== undefined ? rawConfig.discussAutoR4Topics : process.env.DISCUSS_AUTO_R4_TOPICS;
+  const autoR4Parsed = parseAutoR4Topics(autoR4Raw);
+  if (!autoR4Parsed.valid) {
+    console.warn('DISCUSS_AUTO_R4_TOPICS 配置无效，第四轮自动续修已整组关闭（不输出配置值）');
+  }
+  const topics = createTopicStore(db, {
+    audit: store.audit, discussionModels,
+    autoR4Topics: autoR4Parsed.valid ? autoR4Parsed.topics : [],
+  });
   const workerPreflight = createWorkerPreflight({ db, topics, discussionModels });
   const subscriptions = createSubscriptionStore(db, { audit: store.audit });
   const signer = createSigner(config.sessionSecret);
