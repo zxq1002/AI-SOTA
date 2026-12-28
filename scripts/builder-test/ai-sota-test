@@ -67,6 +67,7 @@ MAX_RAW_INPUT_BYTES = 32 * 1024 * 1024
 
 HANDSHAKE_REST_MAX_CALLS = 5
 HANDSHAKE_TIMEOUT_SEC = 30.0
+HANDSHAKE_TRANSIENT_RETRY_DELAY_SEC = 0.5
 STEP_POLL_MAX_RETRIES = 2
 STEP_POLL_DELAY_SEC = 1.5
 SESSION_MAX_DURATION_SEC = 100 * 60.0
@@ -444,12 +445,17 @@ def default_https_get(url: str, *, accept: str = "application/json", timeout: fl
                 chunks.append(chunk)
             hdrs = {k.lower(): v for k, v in resp.headers.items()}
             return HttpResponse(status=int(resp.status), headers=hdrs, body=b"".join(chunks))
-    except RedirectBlockedError:
+    except WrapperError:
+        # 响应超限与重定向保持原类别、原因和消息，不得被通用异常改写或进入瞬态重试。
         raise
     except urllib.error.HTTPError as exc:
         hdrs = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
-        body = exc.read(65536) if hasattr(exc, "read") else b""
-        return HttpResponse(status=int(exc.code), headers=hdrs, body=body)
+        try:
+            exc.close()
+        except Exception:
+            pass
+        # 非成功响应的分类只需状态码与响应头；不读取可能超时的错误正文。
+        return HttpResponse(status=int(exc.code), headers=hdrs, body=b"")
     except Exception as exc:
         raise WrapperError("ADMISSION_UNAVAILABLE", f"HTTPS 请求失败: {type(exc).__name__}") from exc
 
@@ -556,18 +562,78 @@ def _has_next_link(headers: dict[str, str]) -> bool:
     return 'rel="next"' in link or "rel='next'" in link
 
 
+def _is_transient_http_failure(exc: Exception) -> bool:
+    """仅将 HTTPS 网络/超时失败视为可一次重试的瞬态错误；重定向、大小超限等保持 Fail-Closed。"""
+    return (
+        isinstance(exc, WrapperError)
+        and exc.category == "ADMISSION_UNAVAILABLE"
+        and isinstance(exc.message, str)
+        and exc.message.startswith("HTTPS 请求失败:")
+    )
+
+
+def _is_transient_http_status(status: int) -> bool:
+    return 500 <= status <= 599
+
+
+def _pause_before_handshake_retry(
+    budget: RestBudget,
+    sleep_fn: Callable[[float], None],
+    retry_delay: float = HANDSHAKE_TRANSIENT_RETRY_DELAY_SEC,
+) -> None:
+    left = budget.remaining_timeout()
+    delay = min(max(0.0, retry_delay), max(0.0, left - 0.1))
+    if delay > 0:
+        sleep_fn(delay)
+
+
 def _rest_json(
     url: str,
     budget: RestBudget,
     http_get: Callable[..., HttpResponse],
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[dict[str, Any], dict[str, str]]:
-    timeout = budget.acquire()
-    resp = http_get(url, accept="application/vnd.github+json", timeout=timeout, max_bytes=MAX_REST_BODY_BYTES)
-    budget.record_headers(resp.headers, resp.status)
-    if resp.status != 200:
-        raise WrapperError("ADMISSION_UNAVAILABLE", f"GitHub Actions REST 返回 HTTP {resp.status}")
-    data = _strict_json_loads(resp.body, MAX_REST_BODY_BYTES, label="GitHub REST 响应")
-    return data, resp.headers
+    for attempt in (0, 1):
+        timeout = budget.acquire()
+        try:
+            resp = http_get(url, accept="application/vnd.github+json", timeout=timeout, max_bytes=MAX_REST_BODY_BYTES)
+        except WrapperError as exc:
+            if attempt == 0 and _is_transient_http_failure(exc):
+                _pause_before_handshake_retry(budget, sleep_fn)
+                continue
+            raise
+        budget.record_headers(resp.headers, resp.status)
+        if attempt == 0 and _is_transient_http_status(resp.status):
+            _pause_before_handshake_retry(budget, sleep_fn)
+            continue
+        if resp.status != 200:
+            raise WrapperError("ADMISSION_UNAVAILABLE", f"GitHub Actions REST 返回 HTTP {resp.status}")
+        data = _strict_json_loads(resp.body, MAX_REST_BODY_BYTES, label="GitHub REST 响应")
+        return data, resp.headers
+    raise WrapperError("ADMISSION_UNAVAILABLE", "GitHub Actions REST 重试后仍不可用")
+
+
+def _raw_handshake_get(
+    url: str,
+    budget: RestBudget,
+    http_get: Callable[..., HttpResponse],
+    sleep_fn: Callable[[float], None],
+) -> HttpResponse:
+    for attempt in (0, 1):
+        timeout = min(budget.remaining_timeout(), 10.0)
+        try:
+            resp = http_get(url, accept="text/plain", timeout=timeout, max_bytes=MAX_RAW_WORKFLOW_BYTES)
+        except WrapperError as exc:
+            if attempt == 0 and _is_transient_http_failure(exc):
+                _pause_before_handshake_retry(budget, sleep_fn)
+                continue
+            raise
+        if attempt == 0 and _is_transient_http_status(resp.status):
+            _pause_before_handshake_retry(budget, sleep_fn)
+            continue
+        return resp
+    raise WrapperError("ADMISSION_UNAVAILABLE", "无法从 raw 获取可信 workflow 定义")
 
 
 def _is_positive_int(val: Any) -> bool:
@@ -626,7 +692,7 @@ def verify_handshake_admission(
 
     # 1) 读取 run 元数据
     run_url = f"https://api.github.com/repos/{config.repo}/actions/runs/{run_id}"
-    run, _ = _rest_json(run_url, budget, http_get)
+    run, _ = _rest_json(run_url, budget, http_get, sleep_fn=sleep_fn)
 
     if run.get("id") != run_id:
         raise WrapperError("ADMISSION_DENIED", "Actions run ID 不匹配")
@@ -660,7 +726,7 @@ def verify_handshake_admission(
 
     # 2) 按运行提交 SHA 走固定 raw 地址核对 workflow 摘要（不计入 REST 预算）
     wf_url = f"https://raw.githubusercontent.com/{config.repo}/{head_sha}/{WORKFLOW_REL_PATH}"
-    wf_resp = http_get(wf_url, accept="text/plain", timeout=min(budget.remaining_timeout(), 10.0), max_bytes=MAX_RAW_WORKFLOW_BYTES)
+    wf_resp = _raw_handshake_get(wf_url, budget, http_get, sleep_fn)
     if wf_resp.status != 200:
         raise WrapperError("ADMISSION_UNAVAILABLE", f"无法从 raw 获取可信 workflow 定义 (HTTP {wf_resp.status})")
     wf_sha = hashlib.sha256(wf_resp.body).hexdigest()
@@ -679,7 +745,7 @@ def verify_handshake_admission(
             delay = min(config.step_poll_delay_sec, max(0.0, left - 0.1))
             if delay > 0:
                 sleep_fn(delay)
-        jobs_payload, jobs_hdrs = _rest_json(jobs_url, budget, http_get)
+        jobs_payload, jobs_hdrs = _rest_json(jobs_url, budget, http_get, sleep_fn=sleep_fn)
         jobs = jobs_payload.get("jobs")
         total_count = jobs_payload.get("total_count")
         if not isinstance(jobs, list) or not isinstance(total_count, int) or _has_next_link(jobs_hdrs) or total_count > len(jobs):
@@ -721,7 +787,7 @@ def verify_handshake_admission(
         raise WrapperError("ADMISSION_DENIED", "未在本机活动 Job 中发现已开放席位的可信代码 Builder/Revise 执行步骤")
 
     # 4) 末次回读 run 确认仍活动且 attempt 未变
-    run_again, _ = _rest_json(run_url, budget, http_get)
+    run_again, _ = _rest_json(run_url, budget, http_get, sleep_fn=sleep_fn)
     if run_again.get("id") != run_id or run_again.get("run_attempt") != run_attempt:
         raise WrapperError("ADMISSION_DENIED", "二次复核时 Actions run_attempt 已变化")
     if run_again.get("status") != "in_progress" or run_again.get("conclusion") is not None:
@@ -1328,6 +1394,15 @@ def audit(event: str, **fields: Any) -> None:
         pass
 
 
+def _audit_error_summary(message: Any, limit: int = 240) -> tuple[str, bool]:
+    """生成可写入宿主审计日志的单行脱敏错误摘要，并返回本次截断状态。"""
+    cleaned, truncated = diagnostics.clean_text(str(message or ""), limit=limit)
+    text = " ".join(cleaned.split())
+    if truncated and text and not text.endswith("…"):
+        text = text[:-1] + "…" if len(text) >= limit else text + "…"
+    return text, truncated
+
+
 def reconcile_ledgers(
     config: HostConfig, docker: Any, *, admission: SessionAdmission | None = None, seq: int | None = None,
 ) -> list[str]:
@@ -1929,13 +2004,23 @@ class BuilderTestEngine:
         handshake: dict[str, Any] = {}
 
         def send(obj: dict[str, Any]) -> None:
+            if "error" in obj:
+                obj["error"], obj["truncated"] = diagnostics.clean_text(obj["error"])
             if obj["type"] == "handshake":
-                audit("handshake", ok=obj["ok"], category=obj.get("category", "OK"),
-                      run_id=handshake.get("run_id") if _is_positive_int(handshake.get("run_id")) else None,
-                      run_attempt=handshake.get("run_attempt") if _is_positive_int(handshake.get("run_attempt")) else None,
-                      builder=obj.get("builder"), stage=obj.get("stage"), rest_calls=budget.used,
-                      rate_remaining=budget.remaining, rate_reset=budget.reset_epoch,
-                      duration_ms=int((self.clock() - start) * 1000))
+                fields: dict[str, Any] = {
+                    "ok": obj["ok"], "category": obj.get("category", "OK"),
+                    "run_id": handshake.get("run_id") if _is_positive_int(handshake.get("run_id")) else None,
+                    "run_attempt": handshake.get("run_attempt") if _is_positive_int(handshake.get("run_attempt")) else None,
+                    "builder": obj.get("builder"), "stage": obj.get("stage"), "rest_calls": budget.used,
+                    "rate_remaining": budget.remaining, "rate_reset": budget.reset_epoch,
+                    "duration_ms": int((self.clock() - start) * 1000),
+                }
+                if not obj["ok"] and isinstance(obj.get("error"), str) and obj["error"]:
+                    summary, summary_truncated = _audit_error_summary(obj["error"])
+                    fields["error"] = summary
+                    if obj.get("truncated") or summary_truncated:
+                        fields["error_truncated"] = True
+                audit("handshake", **fields)
             elif obj["type"] == "run":
                 fields = {key: obj.get(key) for key in (
                     "seq", "ok", "snapshot_sha256", "deps_hash", "image_digest", "started",
@@ -1944,8 +2029,6 @@ class BuilderTestEngine:
                 audit("run", run_id=admission.run_id, run_attempt=admission.run_attempt,
                       builder=admission.builder, stage=admission.stage, op=obj.get("op"),
                       path=obj.get("path"), cleanup_failed=bool(obj.get("cleanup_error")), **fields)
-            if "error" in obj:
-                obj["error"], obj["truncated"] = diagnostics.clean_text(obj["error"])
             raw = (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
             with write_lock:
                 out.write(raw)
@@ -2166,7 +2249,11 @@ def main(argv: list[str] | None = None) -> int:
             os.write(1, err)
         except OSError:
             pass
-        audit("handshake", ok=False, category=exc.category, rest_calls=0)
+        summary, summary_truncated = _audit_error_summary(exc.message)
+        fields: dict[str, Any] = {"ok": False, "category": exc.category, "rest_calls": 0, "error": summary}
+        if summary_truncated:
+            fields["error_truncated"] = True
+        audit("handshake", **fields)
         return 1
 
     engine = BuilderTestEngine(config)

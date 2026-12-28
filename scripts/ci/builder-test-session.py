@@ -55,6 +55,14 @@ MAX_CONTROL_LINE_BYTES = 131072
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
 ADMISSION_FAIL_EXIT_CODE = 12
+DIAGNOSTIC_ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+DIAGNOSTIC_SECRET_PATTERNS = (
+    (re.compile(r"(https?://)[^/\s@]+@", re.IGNORECASE), r"\1[已脱敏]@"),
+    (re.compile(r"((?:_authToken|api[_-]?key|password|passwd|pwd|secret|token)\s*[:=]\s*)[^\s,;]+", re.IGNORECASE), r"\1[已脱敏]"),
+    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{12,}|sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{16,})\b"), "[已脱敏]"),
+    (re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}", re.IGNORECASE), r"\1[已脱敏]"),
+    (re.compile(r"-----BEGIN [A-Z0-9 ]+ PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+ PRIVATE KEY-----"), "[已脱敏:私钥]"),
+)
 
 
 def build_opencode_base_config() -> dict[str, Any]:
@@ -239,6 +247,19 @@ def _sanitize_field(value: Any, fallback: str = "-") -> str:
     if text and len(text) <= 64 and SAFE_TOKEN_RE.match(text):
         return text
     return fallback
+
+
+def _sanitize_diagnostic(value: Any, limit: int = 240) -> str:
+    """将宿主返回的错误诊断清洗为单行脱敏摘要，不原样回显凭据或 Actions 指令。"""
+    text = DIAGNOSTIC_ANSI_RE.sub("", str(value or ""))
+    text = "".join(ch if ch in ("\n", "\t") or ch.isprintable() else " " for ch in text)
+    text = " ".join(text.split())
+    for pattern, repl in DIAGNOSTIC_SECRET_PATTERNS:
+        text = pattern.sub(repl, text)
+    text = re.sub(r"::(?=[A-Za-z0-9_-]+)", "[:][: ]", text)
+    if len(text) > limit:
+        text = text[: max(1, limit - 1)] + "…"
+    return text
 
 
 class _ControlClient:
@@ -1634,6 +1655,7 @@ def _fallback_stats_payload(
     run_attempt: int,
     reason: str,
     admission_aborted: bool = False,
+    admission_error: str = "",
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "schema": 1,
@@ -1652,6 +1674,9 @@ def _fallback_stats_payload(
         "other_count": None,
         "by_op": {},
     }
+    safe_error = _sanitize_diagnostic(admission_error)
+    if safe_error:
+        payload["admission_error"] = safe_error
     if admission_aborted:
         payload["admission_aborted"] = True
     return payload
@@ -1699,6 +1724,7 @@ def _abort_admission_failure(
     log_file: str,
     stats_out: str | None,
     detail: str,
+    admission_error: str = "",
 ) -> int:
     """严格准入模式下握手或入口未放行时记录脱敏统计与错误日志，立即阻断启动 Builder。"""
     safe_reason = _sanitize_field(reason, "ADMISSION_DENIED")
@@ -1706,7 +1732,7 @@ def _abort_admission_failure(
         stats_out,
         _fallback_stats_payload(
             stage=stage, phase=phase, run_id=run_id, run_attempt=run_attempt,
-            reason=safe_reason, admission_aborted=True,
+            reason=safe_reason, admission_aborted=True, admission_error=admission_error,
         ),
     )
     msg = f"[builder-test] 严格准入未放行（category={safe_reason}），已中止启动 Builder：{detail}"
@@ -1780,24 +1806,36 @@ def _run_with_session(
         except OSError:
             pass
         cat = _sanitize_field(handshake_resp.get("category") if isinstance(handshake_resp, dict) else "", "ADMISSION_DENIED")
+        raw_error = handshake_resp.get("error") if isinstance(handshake_resp, dict) else ""
+        host_error = _sanitize_diagnostic(raw_error) if isinstance(raw_error, str) else ""
+        if host_error and isinstance(handshake_resp, dict) and handshake_resp.get("truncated") is True and not host_error.endswith("…"):
+            host_error = host_error[:239] + "…"
         if require_admission:
             detail = (
                 "工作流摘要与宿主机 allowed_workflow_sha256 不一致，请核对 origin/main:.github/workflows/tri-agent-dev.yml 并同步宿主机配置后重跑"
                 if cat == "WORKFLOW_DIGEST_MISMATCH"
                 else "受控自测入口未放行，不再回退普通路径；请检查宿主机 ai-sota-test 配置与服务状态"
             )
+            if host_error:
+                detail = f"{detail}；宿主诊断：{host_error}"
             return _abort_admission_failure(
                 stage=stage, phase=phase, run_id=run_id, run_attempt=run_attempt,
                 reason=cat, log_file=log_file, stats_out=stats_out, detail=detail,
+                admission_error=host_error,
             )
         _write_stats_best_effort(
             stats_out,
             _fallback_stats_payload(
                 stage=stage, phase=phase, run_id=run_id, run_attempt=run_attempt,
-                reason=cat,
+                reason=cat, admission_error=host_error,
             ),
         )
-        print(f"[builder-test] 控制准入未放行（category={cat}），降级为原 CI 路径", file=sys.stderr)
+        print(
+            f"[builder-test] 控制准入未放行（category={cat}"
+            + (f"，宿主诊断={host_error}" if host_error else "")
+            + "），降级为原 CI 路径",
+            file=sys.stderr,
+        )
         return plain_run()
 
     py_exec = python_bin or sys.executable or "/usr/bin/python3"

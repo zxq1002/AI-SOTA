@@ -2554,6 +2554,7 @@ export const DETAIL_WHITELIST = {
   last_op: shortStrOrNull(32),
   last_category: shortStrOrNull(32),
   fallback_reason: shortStrOrNull(64),
+  admission_error: shortStrOrNull(240),
   exit_code: intOrNull,
   // 评审 / 归档 / 暂停 / 修订 / CI
   round: nonNegIntOrNull,
@@ -2812,18 +2813,22 @@ export function buildSelftestEventFromFile(statsPath, baseFields = {}, { expecte
     }, now ? { now } : undefined);
   }
   if (parsed && parsed.status === 'fallback_plain') {
+    const detail = {
+      job,
+      stats_status: 'fallback_plain',
+      calls: null,
+      total_duration_ms: null,
+      queue_wait_ms: null,
+      fallback_reason: parsed.fallback_reason ?? 'session_unavailable',
+    };
+    if (typeof parsed.admission_error === 'string' && parsed.admission_error.trim()) {
+      detail.admission_error = parsed.admission_error.trim();
+    }
     return buildEvent({
       ...base,
       duration_ms: null,
       outcome: 'skipped',
-      detail: {
-        job,
-        stats_status: 'fallback_plain',
-        calls: null,
-        total_duration_ms: null,
-        queue_wait_ms: null,
-        fallback_reason: parsed.fallback_reason ?? 'session_unavailable',
-      },
+      detail,
     }, now ? { now } : undefined);
   }
   if (readFailed || expected || (parsed && parsed.status === 'collection_failed')) {
@@ -2902,6 +2907,7 @@ export function formatEventSummaryMarkdown(events, { title = '三工具运行事
       if (d.stats_status === 'fallback_plain' || d.stats_status === 'no_calls') detailParts.push('未执行自测');
       if (d.stats_status === 'collection_failed') detailParts.push('自测结果未知');
       if (d.fallback_reason === 'WORKFLOW_DIGEST_MISMATCH') detailParts.push('工作流摘要不匹配，请核对可信主干与宿主配置');
+      if (d.admission_error) detailParts.push(`宿主诊断=${d.admission_error}`);
       if (d.timeout_count) detailParts.push(`超时 ${d.timeout_count} 次`);
       if (d.pending_count) detailParts.push(`待复核 ${d.pending_count} 项（见注解）`);
       if (d.verify_snapshot) detailParts.push(`末次快照=${d.verify_snapshot === 'MATCH' ? '匹配' : '未确认一致'}`);
