@@ -39,6 +39,14 @@ export function validReportType(value) {
   return v;
 }
 
+function reviewFailureFinalReview(value) {
+  return isPlainObject(value) && (
+    value.source === 'final-review'
+    || value.finalReview === true
+    || (isPlainObject(value.review) && (value.review.source === 'final-review' || value.review.finalReview === true))
+  );
+}
+
 export function lastInterruption(topic, events) {
   if (topic.status !== 'failed') return null;
   const start = events.findLastIndex((e) => e.kind === 'status' && e.message === '开始讨论');
@@ -48,7 +56,7 @@ export function lastInterruption(topic, events) {
   const review = record ? JSON.parse(record.message) : null;
   // 旧执行器只有文字中断原因。提示宿主核对旧归档，不能由文字推算票数。
   const legacyR4 = reason.includes('重新排队后将从第 4 轮复审');
-  const fromFinal = review?.source === 'final-review'
+  const fromFinal = reviewFailureFinalReview(review)
     || (!review && recent.some((e) => e.kind === 'error' && e.stage === 'final'));
   const previousFinalQueuedAt = fromFinal ? topic.queued_at : null;
   return { reason, review, legacyR4, previousFinalQueuedAt };
@@ -393,6 +401,31 @@ function validateR4Evidence({ attempt, topic, snapshot, configDigest, gateMode, 
     : (hasOwn(ev, 'seat_verdicts') || hasOwn(ev, 'seatVerdicts') || hasOwn(ev, 'strong_objections') ? ev : null);
   if (!isPlainObject(verdict)) return fail(R4_ATTEMPT_REASONS.EVIDENCE);
 
+  // 顶层 evidence 与嵌套 verdict 同时存在时，所有受支持的判定字段不得给出冲突值。
+  if (verdict !== ev) {
+    const duplicateVerdictFields = [
+      ['status'], ['plugin_exit', 'pluginExit'], ['depth'], ['complete'],
+      ['quorum_met', 'quorumMet'], ['collected_only', 'collectedOnly'],
+      ['local_quorum_met', 'localQuorumMet'], ['voting_mode', 'votingMode'],
+      ['required_delivery_met', 'requiredDeliveryMet'], ['passable'],
+      ['not_passable_reasons', 'notPassableReasons'], ['problems'],
+      ['degraded_seats', 'degradedSeats'], ['strong_unparsed', 'strongUnparsed'],
+      ['voting_contract_problems', 'votingContractProblems'],
+      ['ordinary_objections', 'ordinaryObjections'],
+      ['seat_verdicts', 'seatVerdicts'], ['seat_origin_proofs', 'seatOriginProofs'],
+      ['approving_origins', 'approvingOrigins'], ['strong_objections', 'strongObjections'],
+      ['delivery', 'deliveries'], ['counts'], ['blocking'], ['blocking_items', 'blockingItems'],
+    ];
+    for (const names of duplicateVerdictFields) {
+      const top = fieldAlias(ev, names);
+      const inner = fieldAlias(verdict, names);
+      if (top.conflict || inner.conflict) return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+      if (top.present && inner.present && canonicalValue(top.value) !== canonicalValue(inner.value)) {
+        return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+      }
+    }
+  }
+
   // 完整性
   const status = read(verdict, ['status']);
   const pluginExit = read(verdict, ['plugin_exit', 'pluginExit']);
@@ -583,6 +616,7 @@ function validateR4Evidence({ attempt, topic, snapshot, configDigest, gateMode, 
 
   // 票源证明：逐席绑定冻结计划；兼容席核对路由/映射/请求/产物，原生席核对来源与实际模型。
   const seenProofSeats = new Set();
+  const seenRequestIds = new Set();
   const requiredCompatPhases = depth.value === 'deep'
     ? ['independent-advice', 'cross-critique', 'revision-after-critique']
     : ['independent-advice', 'cross-critique'];
@@ -609,14 +643,27 @@ function validateR4Evidence({ attempt, topic, snapshot, configDigest, gateMode, 
         || !verified.ok || verified.value !== true) {
       return fail(R4_ATTEMPT_REASONS.EVIDENCE);
     }
-    if (correlations.present && (!correlations.ok || !stringArray(correlations.value))) return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+    if (correlations.present) {
+      if (!correlations.ok || !stringArray(correlations.value)) return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+      for (const correlationId of correlations.value) {
+        if (seenRequestIds.has(correlationId)) return fail(R4_ATTEMPT_REASONS.EVIDENCE);
+        seenRequestIds.add(correlationId);
+      }
+    }
     if (plan.compat) {
       const routeId = read(proof, ['routeId', 'route_id']);
       const routeRevision = read(proof, ['routeRevision', 'route_revision']);
+      const modelVerified = read(proof, ['modelVerified', 'model_verified']);
+      const requestModel = read(proof, ['requestModel', 'request_model']);
+      const expectedModel = read(proof, ['expectedModel', 'expected_model']);
       const responseSha = read(proof, ['responseSha256', 'response_sha256']);
       const artifactSha = read(proof, ['artifactSha256', 'artifact_sha256']);
       if (!routeId.ok || typeof routeId.value !== 'string' || routeId.value !== plan.routeId
           || !routeRevision.ok || typeof routeRevision.value !== 'string' || routeRevision.value !== plan.routeRevision
+          || !modelVerified.ok || modelVerified.value !== true
+          || !requestModel.ok || typeof requestModel.value !== 'string' || requestModel.value !== plan.modelId
+          || !expectedModel.ok || typeof expectedModel.value !== 'string'
+          || plan.expectedModels.length !== 1 || expectedModel.value !== plan.expectedModels[0]
           || !correlations.present || !correlations.ok) {
         return fail(R4_ATTEMPT_REASONS.EVIDENCE);
       }
@@ -925,10 +972,10 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
           seen = true;
           if (!previousFinalQueuedAt) previousFinalQueuedAt = g.previousFinalQueuedAt;
         }
-        if (g.review?.source === 'final-review' || g.finalReview === true || g.source === 'final-review') seen = true;
+        if (reviewFailureFinalReview(g)) seen = true;
       } else if (e.kind === 'review-blocked') {
         const r = parseEventJson(e.message);
-        if (r?.source === 'final-review') seen = true;
+        if (reviewFailureFinalReview(r)) seen = true;
       } else if (e.kind === 'error' && e.stage === 'final') {
         seen = true;
       }
@@ -2084,9 +2131,12 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
             }
             let cfg = null;
             if (saved) {
-              try { cfg = JSON.parse(saved.snapshot); } catch {
+              try {
+                cfg = JSON.parse(saved.snapshot);
+              } catch {
                 throw new UserError('冻结模型快照格式无效，请人工处理', 409);
               }
+              if (!isPlainObject(cfg)) throw new UserError('冻结模型快照格式无效，请人工处理', 409);
             } else {
               cfg = discussionModels?.snapshot(active) ?? null;
             }
@@ -2096,6 +2146,22 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
             checkAutoBatchSnapshot(active, digest, { startEventId: activeStartEventId });
             const allowed = gate.allowlist.some((item) => matchValidationItem(item, active, digest));
             if (allowed) {
+              if (saved) {
+                // 已有快照复用模型服务结构校验；摘要一致但结构无效时拒绝并保留原租约与绑定。
+                let validated = null;
+                try {
+                  validated = discussionModels ? discussionModels.snapshot(active) : null;
+                } catch {
+                  validated = null;
+                }
+                if (!validated) throw new UserError('冻结模型快照格式无效，请人工处理', 409);
+                const validatedDigest = computeConfigDigest(validated);
+                if (!validatedDigest || validatedDigest !== digest) {
+                  throw new UserError('冻结模型快照格式无效，请人工处理', 409);
+                }
+                cfg = validated;
+                cfg.configDigest = validatedDigest;
+              }
               chosen = active;
               isFresh = false;
               chosenConfig = cfg;
@@ -2431,6 +2497,7 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
 
   function reviewBlockedEvent(topicId, reviewFailure) {
     if (!(reviewFailure?.stage === 'r4' || reviewFailure?.stage === 'r3')) return;
+    const finalReview = reviewFailureFinalReview(reviewFailure);
     const strong = Array.isArray(reviewFailure.strongObjections) ? reviewFailure.strongObjections.filter(
       (o) => ['verifier', 'skeptic'].includes(o?.seat) && ['REVISE', 'REJECT', 'BLOCK'].includes(o?.verdict)
     ).slice(0, 5).map(({ seat, verdict }) => ({ seat, verdict })) : [];
@@ -2440,7 +2507,7 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
     const count = reviewFailure.approvingOrigins;
     event(topicId, { kind: 'review-blocked', stage: reviewFailure.stage, internal: true, message: JSON.stringify({
       stage: reviewFailure.stage,
-      ...(reviewFailure.stage === 'r4' && reviewFailure.source === 'final-review' ? { source: 'final-review' } : {}),
+      ...(finalReview ? { source: 'final-review' } : {}),
       approvingOrigins: Number.isInteger(count) && count >= 0 && count <= 5 ? count : null,
       strongObjections: strong, issues, substantive: reviewFailure.substantive === true,
     }) });
@@ -2646,11 +2713,7 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
         finalReview: Boolean(sourceInfo.finalReview), strategySwitch: Boolean(sourceInfo.strategySwitch),
         legacy: Boolean(sourceInfo.legacy),
       };
-      const requestFinalReview = isPlainObject(reviewFailure) && (
-        reviewFailure.source === 'final-review'
-        || (isPlainObject(reviewFailure.review) && reviewFailure.review.source === 'final-review')
-        || reviewFailure.finalReview === true
-      );
+      const requestFinalReview = reviewFailureFinalReview(reviewFailure);
       let assessment = validateR4Evidence({
         attempt: shell, topic: cur, snapshot, configDigest: snapshotDigest,
         gateMode: gateNow.mode, validation: isValidation, expectedSource, requestFinalReview,

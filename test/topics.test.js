@@ -2793,6 +2793,60 @@ test('第四轮自动续修来源核对、开关关闭、取消与人工重排�
   assert.ok(sent.length >= 0);
 });
 
+test('第四轮自动续修：终审退回信号经失败、重排与重领后持续排除', async () => {
+  const { app, db } = await makeAutoApp(['p-final-flag', 'p-final-nested', 'p-final-legacy']);
+  const cases = [
+    { pid: 'p-final-flag', mode: 'attempt', reviewFailure: { stage: 'r4', substantive: true, finalReview: true, issues: ['按终审意见修订'] } },
+    { pid: 'p-final-nested', mode: 'attempt', reviewFailure: { stage: 'r4', substantive: true, review: { source: 'final-review' }, issues: ['按终审意见修订'] } },
+    { pid: 'p-final-legacy', mode: 'legacy', reviewFailure: { stage: 'r4', substantive: true, finalReview: true, issues: ['按终审意见修订'] } },
+  ];
+  for (let index = 0; index < cases.length; index += 1) {
+    const item = cases[index];
+    const id = seedQueuedTopic(db, { publicId: item.pid });
+    const claim = await claimAuto(app);
+    assert.equal(claim.topic.id, id, item.pid);
+    let res;
+    if (item.mode === 'attempt') {
+      res = await failAttempt(app, claim, attemptPayload(claim, {
+        attemptId: `final-${item.pid}`,
+        archiveDigest: (index + 1).toString(16).padStart(64, '0'),
+      }), { reviewFailure: item.reviewFailure });
+      assert.equal(res.statusCode, 200, `${item.pid}: ${res.body}`);
+      assert.equal(res.json().status, 'failed', item.pid);
+      assert.equal(res.json().reason, 'source', item.pid);
+    } else {
+      res = await app.inject({
+        method: 'POST', url: `/internal/worker/topics/${id}/fail`, headers: worker,
+        payload: {
+          generation: claim.maintenanceGeneration, leaseToken: claim.leaseToken,
+          message: '终审要求全员复审', reviewFailure: item.reviewFailure,
+        },
+      });
+      assert.equal(res.statusCode, 200, `${item.pid}: ${res.body}`);
+      assert.equal(res.json().status, 'failed', item.pid);
+    }
+    const blocked = db.get("SELECT message FROM topic_events WHERE topic_id=:id AND kind='review-blocked' ORDER BY id DESC LIMIT 1", { id });
+    assert.equal(JSON.parse(blocked.message).source, 'final-review', item.pid);
+    app.topics.requeue(id, 'admin', '');
+    const next = await claimAuto(app);
+    assert.equal(next.topic.id, id, item.pid);
+    assert.equal(next.topic.autoR4.source, 'final-review', item.pid);
+    assert.equal(next.topic.autoR4.canSubmit, false, item.pid);
+    assert.ok(next.topic.resumeGuidance.previousFinalQueuedAt, item.pid);
+    const techFail = await app.inject({
+      method: 'POST', url: `/internal/worker/topics/${id}/fail`, headers: worker,
+      payload: { generation: next.maintenanceGeneration, leaseToken: next.leaseToken, message: '技术重试失败' },
+    });
+    assert.equal(techFail.statusCode, 200, techFail.body);
+    app.topics.requeue(id, 'admin', '');
+    const again = await claimAuto(app);
+    assert.equal(again.topic.id, id, item.pid);
+    assert.equal(again.topic.autoR4.source, 'final-review', item.pid);
+    assert.equal(again.topic.autoR4.canSubmit, false, item.pid);
+    db.run("UPDATE topics SET status='completed' WHERE id=:id", { id });
+  }
+});
+
 test('第四轮自动续修事务回滚、维护期别名与兼容协商', async () => {
   const db = openDb(':memory:');
   seedR4ModelConfig(db);
@@ -2981,7 +3035,7 @@ test('第四轮自动续修：纯原生配置拒绝与 protocol 2 混合证明�
     assert.equal(db.get('SELECT COUNT(*) AS n FROM topic_r4_attempts WHERE topic_id=:id', { id }).n, 0, label);
   }
 
-  const pids = Array.from({ length: 20 }, (_, i) => `p-proof-neg-${i}`);
+  const pids = Array.from({ length: 32 }, (_, i) => `p-proof-neg-${i}`);
   const { app, db } = await makeAutoApp(pids);
   let caseIndex = 0;
   const proofOf = (attempt, seatId) => attempt.evidence.verdict.seat_origin_proofs.find((p) => p.seatId === seatId);
@@ -3021,6 +3075,16 @@ test('第四轮自动续修：纯原生配置拒绝与 protocol 2 混合证明�
   await check('缺失互评产物绑定', (a) => { delete proofOf(a, 'skeptic').artifactSha256['cross-critique']; });
   await check('兼容席实际模型使用请求别名', (a) => { proofOf(a, 'skeptic').actualModel = 'deepseek-r1'; });
   await check('兼容席实际模型未知', (a) => { proofOf(a, 'skeptic').actualModel = 'deepseek-v4-pro-x'; });
+  await check('缺失 modelVerified', (a) => { delete proofOf(a, 'skeptic').modelVerified; });
+  await check('modelVerified 为 false', (a) => { proofOf(a, 'skeptic').modelVerified = false; });
+  await check('modelVerified 为字符串', (a) => { proofOf(a, 'skeptic').modelVerified = 'true'; });
+  await check('缺失 requestModel', (a) => { delete proofOf(a, 'skeptic').requestModel; });
+  await check('requestModel 与冻结 binding 冲突', (a) => { proofOf(a, 'skeptic').requestModel = 'deepseek-chat'; });
+  await check('缺失 expectedModel', (a) => { delete proofOf(a, 'skeptic').expectedModel; });
+  await check('expectedModel 与路由映射冲突', (a) => { proofOf(a, 'skeptic').expectedModel = 'deepseek-flash'; });
+  await check('跨兼容席复用请求关联 ID', (a) => {
+    proofOf(a, 'skeptic').requestCorrelationIds = ['pc-req-1', 'sk-req-2', 'sk-req-3'];
+  });
   await check('错误 routeRevision', (a) => { proofOf(a, 'skeptic').routeRevision = '2'; });
   await check('数字 routeRevision', (a) => { proofOf(a, 'skeptic').routeRevision = 1; });
   await check('错误 routeId', (a) => { proofOf(a, 'skeptic').routeId = 'native'; });
@@ -3064,7 +3128,7 @@ test('第四轮自动续修：deep 深度兼容证明正例', async () => {
 });
 
 test('第四轮自动续修：来源、终审信号与嵌套/扁平重复表示冲突均拒绝', async () => {
-  const pids = Array.from({ length: 10 }, (_, i) => `p-conflict-${i}`);
+  const pids = Array.from({ length: 16 }, (_, i) => `p-conflict-${i}`);
   const { app, db } = await makeAutoApp(pids);
   let index = 0;
   const check = async (name, mutate, expected = 'evidence', extra = {}) => {
@@ -3107,6 +3171,21 @@ test('第四轮自动续修：来源、终审信号与嵌套/扁平重复表示�
   });
   await check('顶层与 verdict counts 冲突', (a) => {
     a.evidence.counts = { ...structuredClone(r4Fixture.evidence.verdict.counts), blocking: 2 };
+  });
+  await check('顶层 evidence.strong_objections 与 verdict 冲突为 REJECT', (a) => {
+    a.evidence.strong_objections = [{ ...structuredClone(r4Fixture.evidence.verdict.strong_objections[0]), verdict: 'REJECT' }];
+  });
+  await check('顶层 evidence.quorum_met 与 verdict 冲突', (a) => {
+    a.evidence.quorum_met = false;
+  });
+  await check('顶层 evidence.required_delivery_met 与 verdict 冲突', (a) => {
+    a.evidence.required_delivery_met = false;
+  });
+  await check('顶层 evidence.plugin_exit 与 verdict 冲突', (a) => {
+    a.evidence.plugin_exit = 1;
+  });
+  await check('顶层 evidence.passable 与 verdict 冲突', (a) => {
+    a.evidence.passable = true;
   });
 });
 
@@ -3319,6 +3398,50 @@ test('第四轮自动续修：已承诺续做快照身份/摘要核对与验收�
   assert.equal(claimed.validation, true);
   assert.equal(db.get('SELECT status FROM topics WHERE id=:id', { id: unrelatedId }).status, 'queued');
   assert.equal(db.get('SELECT COUNT(*) AS n FROM topic_model_configs WHERE topic_id=:id', { id: unrelatedId }).n, 0);
+});
+
+test('第四轮自动续修：validation active 重领校验冻结快照结构且不轮换租约或绑定', async () => {
+  const { app, db } = await makeAutoApp(['p-snap-struct']);
+  const future = () => new Date(Date.now() + 3600000).toISOString();
+  const id = seedQueuedTopic(db, { publicId: 'p-snap-struct' });
+  const claim = await claimAuto(app);
+  assert.equal(claim.topic.id, id);
+  const digest = claim.topic.autoR4.configDigest;
+  const leaseBefore = db.get('SELECT * FROM topic_execution_leases WHERE topic_id=:id', { id });
+  const bindingBefore = db.get('SELECT * FROM topic_r4_attempts WHERE topic_id=:id AND start_event_id=:sid', {
+    id, sid: claim.topic.autoR4.startEventId,
+  });
+  assert.equal(bindingBefore.config_digest, digest);
+
+  // 删除 configId/id 不改变配置摘要，但协议 2 结构无效
+  const invalid = structuredClone(r4Fixture.frozenConfig);
+  delete invalid.configId;
+  delete invalid.id;
+  assert.equal(computeConfigDigest(invalid), digest);
+  db.run('UPDATE topic_model_configs SET snapshot = :s WHERE topic_id = :id', { s: JSON.stringify(invalid), id });
+  app.topics.setMaintenanceGate({
+    mode: 'validation', validationRunId: 'snap-struct-val',
+    allowlist: [{ topicId: id, publicId: 'p-snap-struct', configDigest: digest, expiresAt: future() }],
+  }, 'admin');
+  const res = await app.inject({
+    method: 'POST', url: '/internal/worker/claim', headers: worker,
+    payload: { modelConfigProtocol: 2, autoR4Protocol: 1 },
+  });
+  assert.equal(res.statusCode, 409, res.body);
+  assert.match(res.json().error, /冻结模型快照/);
+  const leaseAfter = db.get('SELECT * FROM topic_execution_leases WHERE topic_id=:id', { id });
+  assert.equal(leaseAfter.lease_token, leaseBefore.lease_token);
+  assert.equal(leaseAfter.generation, leaseBefore.generation);
+  assert.equal(leaseAfter.config_digest, digest);
+  const bindingAfter = db.get('SELECT * FROM topic_r4_attempts WHERE topic_id=:id AND start_event_id=:sid', {
+    id, sid: claim.topic.autoR4.startEventId,
+  });
+  assert.equal(bindingAfter.config_digest, bindingBefore.config_digest);
+  assert.equal(bindingAfter.generation, bindingBefore.generation);
+  assert.equal(bindingAfter.lease_hash, bindingBefore.lease_hash);
+  assert.equal(db.get('SELECT status FROM topics WHERE id=:id', { id }).status, 'discussing');
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM topic_model_configs WHERE topic_id=:id', { id }).n, 1);
+  app.topics.setMaintenanceGate({ mode: 'normal' }, 'admin');
 });
 
 test('第四轮自动续修：独立连接竞争、失败回执通知去重与灰度关闭', async () => {
