@@ -2431,3 +2431,156 @@ test('导出 Worker 补丁必须有同一运行、同一阶段、最终快照的
   check(1, {});
   check(0, { passed_files: { ...receipt.passed_files, 'discuss/test_more.py': sha } });
 });
+
+test('builder-test-session.py 与 run-agent.sh：严格准入未放行时立即以退出码 12 阻断且不启动 Builder', (t) => {
+  const SESSION_SCRIPT = new URL('../scripts/ci/builder-test-session.py', import.meta.url).pathname;
+  const dir = mkdtempSync(join(tmpdir(), 'tri-strict-admission-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const work = join(dir, 'work');
+  const marker = join(dir, 'builder-ran.txt');
+  const mcpStub = join(dir, 'mcp.py');
+  const promptFile = join(dir, 'prompt.md');
+  mkdirSync(work, { recursive: true });
+  writeFileSync(mcpStub, '# stub\n');
+  writeFileSync(promptFile, 'implement feature\n');
+
+  const fakeCli = join(dir, 'fake-cli.sh');
+  writeFileSync(fakeCli, `#!/bin/sh\necho ran > ${JSON.stringify(marker)}\nexit 0\n`, { mode: 0o755 });
+
+  // 1) Python 桥接层：WORKFLOW_DIGEST_MISMATCH / ADMISSION_DENIED / 缺失套接字 / 缺失 mcp_script
+  const pyTest = `
+import importlib.util, json, os, socket, sys, threading
+spec = importlib.util.spec_from_file_location("bts", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+sock_path = os.path.join(${JSON.stringify(dir)}, "ctrl.sock")
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(4)
+categories = ["WORKFLOW_DIGEST_MISMATCH", "ADMISSION_DENIED", "WORKFLOW_DIGEST_MISMATCH"]
+stop = threading.Event()
+def serve():
+    idx = 0
+    srv.settimeout(0.1)
+    while not stop.is_set():
+        try:
+            conn, _ = srv.accept()
+        except TimeoutError:
+            continue
+        with conn:
+            conn.recv(4096)
+            cat = categories[idx]
+            idx += 1
+            conn.sendall((json.dumps({"type": "handshake", "ok": False, "category": cat}) + "\\n").encode())
+t = threading.Thread(target=serve, daemon=True)
+t.start()
+
+stats_oc = os.path.join(${JSON.stringify(dir)}, "stats-oc.json")
+log_oc = os.path.join(${JSON.stringify(dir)}, "oc.log")
+rc_oc = mod.run_opencode_with_session(
+    stage="build", phase="code", run_id=101, run_attempt=1,
+    workdir=${JSON.stringify(work)}, out_file=os.path.join(${JSON.stringify(dir)}, "oc.out"),
+    log_file=log_oc, opencode_cmd=[${JSON.stringify(fakeCli)}, "run"],
+    control_socket=sock_path, mcp_script=${JSON.stringify(mcpStub)},
+    stats_out=stats_oc, require_admission=True,
+)
+assert rc_oc == 12, rc_oc
+assert json.load(open(stats_oc))["fallback_reason"] == "WORKFLOW_DIGEST_MISMATCH"
+assert "WORKFLOW_DIGEST_MISMATCH" in open(log_oc, encoding="utf-8").read()
+
+stats_cx = os.path.join(${JSON.stringify(dir)}, "stats-cx.json")
+rc_cx = mod.run_codex_with_session(
+    stage="ci-fix", phase="code", run_id=102, run_attempt=1,
+    workdir=${JSON.stringify(work)}, out_file=os.path.join(${JSON.stringify(dir)}, "cx.out"),
+    log_file=os.path.join(${JSON.stringify(dir)}, "cx.log"), prompt_file=${JSON.stringify(promptFile)},
+    codex_cmd=[${JSON.stringify(fakeCli)}, "exec", "-"],
+    control_socket=sock_path, mcp_script=${JSON.stringify(mcpStub)},
+    stats_out=stats_cx, require_admission=True,
+)
+assert rc_cx == 12, rc_cx
+assert json.load(open(stats_cx))["fallback_reason"] == "ADMISSION_DENIED"
+
+stats_agy = os.path.join(${JSON.stringify(dir)}, "stats-agy.json")
+rc_agy = mod.run_antigravity_with_session(
+    stage="revise", phase="code", run_id=103, run_attempt=1,
+    workdir=${JSON.stringify(work)}, out_file=os.path.join(${JSON.stringify(dir)}, "agy.out"),
+    log_file=os.path.join(${JSON.stringify(dir)}, "agy.log"), prompt_file=${JSON.stringify(promptFile)},
+    agy_bin=${JSON.stringify(fakeCli)},
+    control_socket=sock_path, mcp_script=${JSON.stringify(mcpStub)},
+    stats_out=stats_agy, require_admission=True,
+)
+assert rc_agy == 12, rc_agy
+assert json.load(open(stats_agy))["fallback_reason"] == "WORKFLOW_DIGEST_MISMATCH"
+
+stats_missing = os.path.join(${JSON.stringify(dir)}, "stats-missing.json")
+rc_missing = mod.run_opencode_with_session(
+    stage="build", phase="code", run_id=104, run_attempt=1,
+    workdir=${JSON.stringify(work)}, out_file=os.path.join(${JSON.stringify(dir)}, "m.out"),
+    log_file=os.path.join(${JSON.stringify(dir)}, "m.log"), opencode_cmd=[${JSON.stringify(fakeCli)}, "run"],
+    control_socket=sock_path, mcp_script=os.path.join(${JSON.stringify(dir)}, "absent.py"),
+    stats_out=stats_missing, require_admission=True,
+)
+assert rc_missing == 12, rc_missing
+assert json.load(open(stats_missing))["fallback_reason"] == "missing_mcp_script"
+
+stats_nosock = os.path.join(${JSON.stringify(dir)}, "stats-nosock.json")
+rc_nosock = mod.run_opencode_with_session(
+    stage="build", phase="code", run_id=105, run_attempt=1,
+    workdir=${JSON.stringify(work)}, out_file=os.path.join(${JSON.stringify(dir)}, "ns.out"),
+    log_file=os.path.join(${JSON.stringify(dir)}, "ns.log"), opencode_cmd=[${JSON.stringify(fakeCli)}, "run"],
+    control_socket=os.path.join(${JSON.stringify(dir)}, "missing.sock"), mcp_script=${JSON.stringify(mcpStub)},
+    stats_out=stats_nosock, require_admission=True,
+)
+assert rc_nosock == 12, rc_nosock
+assert json.load(open(stats_nosock))["fallback_reason"].startswith("handshake_")
+
+stop.set()
+srv.close()
+`;
+  const pyRes = spawnSync('python3', ['-I', '-B', '-c', pyTest, SESSION_SCRIPT], { encoding: 'utf8', timeout: 20000 });
+  assert.equal(pyRes.status, 0, pyRes.stderr);
+  assert.match(pyRes.stderr, /category=WORKFLOW_DIGEST_MISMATCH.*已中止启动 Builder/);
+  assert.equal(existsSync(marker), false, '严格准入被拒时不得启动任何 Builder CLI');
+
+  // 2) run-agent.sh 端到端：--builder-test-require-admission 在无桥接脚本或无控制面时仍以 12 阻断
+  const home = join(dir, 'home');
+  const binDir = join(home, '.local', 'bin');
+  const control = join(dir, 'control');
+  mkdirSync(binDir, { recursive: true });
+  mkdirSync(control, { recursive: true });
+  writeFileSync(join(binDir, 'opencode'), `#!/bin/sh\necho ran > ${JSON.stringify(marker)}\nexit 0\n`, { mode: 0o755 });
+  copyFileSync(SCRIPT, join(control, 'run-agent.sh'));
+  chmodSync(join(control, 'run-agent.sh'), 0o755);
+
+  const missingScriptRes = spawnSync('bash', [
+    join(control, 'run-agent.sh'),
+    'opencode', 'builder', promptFile, work, join(dir, 'no-session.out'),
+    '--builder-test-stage', 'build', '--builder-test-phase', 'code',
+    '--builder-test-run-id', '106', '--builder-test-run-attempt', '1',
+    '--builder-test-require-admission',
+  ], { env: { HOME: home, PATH: '/usr/bin:/bin', LANG: 'C' }, encoding: 'utf8', timeout: 20000 });
+  assert.equal(missingScriptRes.status, 12, missingScriptRes.stderr);
+  assert.match(missingScriptRes.stderr, /BUILDER_TEST_ADMISSION_FAILED/);
+  assert.equal(existsSync(marker), false, '缺少会话脚本且严格准入时不得回退启动 opencode');
+
+  // 补齐真实 builder-test-session.py，但控制路径缺失时应写统计并退出 12
+  copyFileSync(SESSION_SCRIPT, join(control, 'builder-test-session.py'));
+  const statsOut = join(dir, 'run-agent-stats.json');
+  const missingSockRes = spawnSync('bash', [
+    join(control, 'run-agent.sh'),
+    'opencode', 'builder', promptFile, work, join(dir, 'missing-ctrl.out'),
+    '--builder-test-stage', 'build', '--builder-test-phase', 'code',
+    '--builder-test-run-id', '107', '--builder-test-run-attempt', '1',
+    '--builder-test-stats-out', statsOut,
+    '--builder-test-require-admission',
+  ], { env: { HOME: home, PATH: '/usr/bin:/bin', LANG: 'C' }, encoding: 'utf8', timeout: 20000 });
+  assert.equal(missingSockRes.status, 12, missingSockRes.stderr);
+  assert.match(missingSockRes.stderr, /BUILDER_TEST_ADMISSION_FAILED/);
+  assert.equal(existsSync(marker), false, '控制入口不可用且严格准入时不得启动 opencode');
+  const recordedStats = JSON.parse(readFileSync(statsOut, 'utf8'));
+  assert.equal(recordedStats.status, 'fallback_plain');
+  assert.ok(['missing_mcp_script', 'handshake_FileNotFoundError', 'handshake_ConnectionRefusedError'].includes(recordedStats.fallback_reason), recordedStats.fallback_reason);
+});
+

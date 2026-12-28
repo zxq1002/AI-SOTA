@@ -178,3 +178,66 @@ test('无 node_modules 环境降级：理由不发布原文且明确说明原因
   assert.ok(!posted.includes('secret.example'), '降级时链接不得泄漏');
   assert.ok(!posted.includes('页脚文案微调'), '降级时未扫描的原文整体不得发布');
 });
+
+test('自测准入阻断与必测拦截通知：无 PushPlus 时仍评论、脱敏原因并按运行去重', async () => {
+  const comments = [];
+  const api = {
+    repo: 'zxq1002/AI-SOTA',
+    listIssueComments: async () => comments.map((body) => ({ user: { type: 'Bot', login: 'github-actions[bot]' }, body })),
+    commentIssue: async (_id, body) => { comments.push(body); },
+  };
+  const first = await notifyAutomation({
+    api,
+    kind: 'builder_test_admission_failed',
+    issue: 332,
+    phase: 'code',
+    stage: 'build',
+    runId: '52212868507',
+    reason: 'WORKFLOW_DIGEST_MISMATCH',
+    notifier: null,
+  });
+  assert.equal(first, true);
+  assert.equal(comments.length, 1);
+  assert.match(comments[0], /代码自测准入未放行.*（原因：`WORKFLOW_DIGEST_MISMATCH`）/);
+  assert.match(comments[0], /allowed_workflow_sha256/);
+  assert.match(comments[0], /actions\/runs\/52212868507/);
+
+  const duplicate = await notifyAutomation({
+    api,
+    kind: 'builder_test_admission_failed',
+    issue: 332,
+    phase: 'code',
+    stage: 'build',
+    runId: '52212868507',
+    reason: 'WORKFLOW_DIGEST_MISMATCH',
+    notifier: null,
+  });
+  assert.equal(duplicate, false);
+
+  const unsafeReasonRun = await notifyAutomation({
+    api,
+    kind: 'builder_test_admission_failed',
+    issue: 332,
+    phase: 'code',
+    stage: 'build',
+    runId: '52212868508',
+    reason: 'bad <script> reason',
+    notifier: null,
+  });
+  assert.equal(unsafeReasonRun, true);
+  assert.ok(!comments[1].includes('bad <script>'));
+
+  const blocked = await notifyAutomation({
+    api,
+    kind: 'builder_selftest_blocked',
+    pr: 347,
+    issue: 332,
+    phase: 'code',
+    stage: 'revise',
+    runId: '52212868509',
+    notifier: null,
+  });
+  assert.equal(blocked, true);
+  assert.match(comments[2], /缺少最终快照的隔离自测回执，补丁已阻止导出/);
+});
+

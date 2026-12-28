@@ -13,6 +13,7 @@ const COMMENT_WITHOUT_PUSH = new Set([
   'no_changes', 'design_handoff_failed',
   'ci_wait_failed', 'ci_sensitive_failed', 'ci_non_fixable_failed', 'ci_fix_exhausted',
   'review_resume_exhausted', 'review_resume_stalled',
+  'builder_test_admission_failed', 'builder_selftest_blocked',
 ]);
 
 const messages = {
@@ -34,6 +35,8 @@ const messages = {
   ci_sensitive_failed: ['CI 敏感信息扫描失败（硬停）', 'check:sensitive 失败禁止自动自修，已跳过双审；请维护者人工排查并清理敏感内容。'],
   ci_non_fixable_failed: ['CI 基础设施或未知失败（硬停）', '非代码/测试类失败禁止自动自修，已跳过双审；请查看 CI 运行日志排查。'],
   ci_fix_exhausted: ['本轮连续 CI 自动修复已达上限（2/2）', '连续 2 次 CI 自修后仍未转绿，已停止自修并跳过双审；请维护者人工修复 CI 后执行 review_pr。'],
+  builder_test_admission_failed: ['代码自测准入未放行，已中止启动 Builder（硬停）', '受控自测会话握手被拒或入口异常，已跳过执行 Builder。若原因为 WORKFLOW_DIGEST_MISMATCH，请核对 origin/main:.github/workflows/tri-agent-dev.yml 差异并更新宿主机 /etc/ai-sota-test/config.json 的 allowed_workflow_sha256 后重跑；若为 ADMISSION_DENIED，请同步宿主机 ai-sota-test 后重跑。'],
+  builder_selftest_blocked: ['缺少最终快照的隔离自测回执，补丁已阻止导出（硬停）', '改动涉及 discuss/worker.py 或 discuss/test_*.py，但未取得最终快照对应 test-file 的全部通过回执；请查看工作流日志与宿主机准入状态，修复后重跑原阶段。'],
 };
 
 // 本模块被 tri-agent-auto、runner-queue、gate 等不执行 npm ci 的工作流直接以 node 加载，
@@ -83,7 +86,7 @@ export function reviewResumeStalledMarker(sha, reviewEpoch = '', retryCount = nu
 }
 
 export async function notifyAutomation({
-  api, kind, pr, sha, issue, phase = '', stage = '', runId = process.env.GITHUB_RUN_ID, mergeSha = '', reasonFile, reviewEpoch = '', retryCount = null,
+  api, kind, pr, sha, issue, phase = '', stage = '', runId = process.env.GITHUB_RUN_ID, mergeSha = '', reasonFile, reviewEpoch = '', retryCount = null, reason = '',
   notifier = createPushNotifier({ pushplus: {
     token: process.env.TRI_AGENT_PUSHPLUS_TOKEN, channel: process.env.TRI_AGENT_PUSHPLUS_CHANNEL,
   } }),
@@ -100,7 +103,8 @@ export async function notifyAutomation({
     .filter(Boolean).join(':') || 'issue';
   const runKey = /^[1-9][0-9]*$/.test(runId || '') ? String(runId) : '';
   if (kind === 'runner_queue_timeout' && !runKey) return false;
-  const perRun = kind === 'runner_queue_timeout' || kind === 'no_changes' || kind === 'design_handoff_failed';
+  const perRun = kind === 'runner_queue_timeout' || kind === 'no_changes' || kind === 'design_handoff_failed'
+    || kind === 'builder_test_admission_failed' || kind === 'builder_selftest_blocked';
   const epochKey = typeof reviewEpoch === 'string' && /^\d+\.\d+$/.test(reviewEpoch.trim()) ? reviewEpoch.trim() : '0';
   const retryKey = Number.isSafeInteger(Number(retryCount)) && Number(retryCount) > 0 ? String(Number(retryCount)) : '0';
   const fingerprint = kind === 'review_resume_stalled' && head
@@ -112,6 +116,8 @@ export async function notifyAutomation({
     ? reviewResumeStalledMarker(head, reviewEpoch, retryCount)
     : `<!-- tri-agent-alert:${kind}:${fingerprint} -->`;
   const [title, advice] = messages[kind];
+  const safeReason = typeof reason === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(reason.trim()) ? reason.trim() : '';
+  const reasonSuffix = kind === 'builder_test_admission_failed' && safeReason ? `（原因：\`${safeReason}\`）` : '';
   const repo = `https://github.com/${api.repo}`;
   const link = `${repo}/${pr ? 'pull' : 'issues'}/${id}`;
   const runUrl = runKey ? `${repo}/actions/runs/${runKey}` : '';
@@ -122,11 +128,13 @@ export async function notifyAutomation({
       && row.user.login === 'github-actions[bot]' && row.body?.startsWith(`${marker}\n`));
     if (seen) return false;
     // 一次诊断只登记一次。即使 PushPlus 超时且送达未知，重跑也不重复推送。
-    const reason = kind === 'no_changes' ? `\n\nBuilder 理由 · ${await builderReason(reasonFile)}` : '';
-    await api.commentIssue(id, `${marker}\n${title}。${advice}${reason}${runUrl ? ` [运行记录](${runUrl})` : ''}`);
+    const reasonBlock = kind === 'no_changes' ? `\n\nBuilder 理由 · ${await builderReason(reasonFile)}` : '';
+    await api.commentIssue(id, `${marker}\n${title}${reasonSuffix}。${advice}${reasonBlock}${runUrl ? ` [运行记录](${runUrl})` : ''}`);
     if (!notifier) return true;
-    await notifier.send({ title, content: [title, advice, link, issueLink, commitLink, runUrl].filter(Boolean).join('\n') },
-      { maxAttempts: 3, backoffMs: [3000, 9000], waitImpl: wait });
+    await notifier.send({
+      title,
+      content: [title, safeReason ? `原因: ${safeReason}` : '', advice, link, issueLink, commitLink, runUrl].filter(Boolean).join('\n'),
+    }, { maxAttempts: 3, backoffMs: [3000, 9000], waitImpl: wait });
     return true;
   } catch (error) {
     // 通知只暴露稳定错误类别，不输出任何凭据或原始响应。
@@ -142,5 +150,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     kind: opts.kind, pr: opts.pr, sha: opts.sha, issue: opts.issue, phase: opts.phase, stage: opts.stage,
     reasonFile: opts['reason-file'], reviewEpoch: opts['review-epoch'] || '',
     retryCount: opts['retry-count'] !== undefined && opts['retry-count'] !== '' ? Number(opts['retry-count']) : null,
+    reason: opts.reason || '',
   });
 }

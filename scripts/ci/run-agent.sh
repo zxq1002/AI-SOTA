@@ -28,6 +28,7 @@ BUILDER_TEST_PHASE=""
 BUILDER_TEST_RUN_ID=""
 BUILDER_TEST_RUN_ATTEMPT=""
 BUILDER_TEST_STATS_OUT=""
+BUILDER_TEST_REQUIRE_ADMISSION=0
 
 if [ -z "$AGENT" ] || [ -z "$ROLE" ] || [ -z "$PROMPT" ] || [ -z "$WORKDIR" ] || [ -z "$OUT" ]; then
   echo "用法：run-agent.sh <codex|antigravity|opencode> <builder|reviewer> <prompt_file> <workdir> <output_file> [可选自测会话参数]" >&2
@@ -60,6 +61,10 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] || { echo "缺少参数值：${1}" >&2; exit 2; }
       BUILDER_TEST_STATS_OUT="$2"
       shift 2
+      ;;
+    --builder-test-require-admission)
+      BUILDER_TEST_REQUIRE_ADMISSION=1
+      shift
       ;;
     *)
       echo "未知参数：${1}" >&2
@@ -151,15 +156,20 @@ resolve_builder_test_session_script() {
   return 1
 }
 
-builder_test_session_ready() {
+builder_test_session_params_ready() {
   [ "$ROLE" = "builder" ] || return 1
   [ "$BUILDER_TEST_PHASE" = "code" ] || return 1
   [ "$BUILDER_TEST_STAGE" = "build" ] || [ "$BUILDER_TEST_STAGE" = "revise" ] || [ "$BUILDER_TEST_STAGE" = "ci-fix" ] || return 1
   [[ "$BUILDER_TEST_RUN_ID" =~ ^[1-9][0-9]*$ ]] || return 1
   [[ "$BUILDER_TEST_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]] || return 1
+  command -v python3 >/dev/null 2>&1 || return 1
+  return 0
+}
+
+builder_test_session_ready() {
+  builder_test_session_params_ready || return 1
   [ -S "/run/ai-sota-test/control.sock" ] || return 1
   [ -f "/usr/local/lib/ai-sota-test/mcp.py" ] || return 1
-  command -v python3 >/dev/null 2>&1 || return 1
   return 0
 }
 
@@ -181,10 +191,12 @@ run_codex() {
   if [ "$ROLE" = "builder" ]; then
     local session_script
     session_script="$(resolve_builder_test_session_script)"
-    if [ -n "$session_script" ] && builder_test_session_ready; then
+    if [ -n "$session_script" ] && { builder_test_session_ready || { [ "$BUILDER_TEST_REQUIRE_ADMISSION" = "1" ] && builder_test_session_params_ready; }; }; then
       (
         stats_args=()
         [ -n "$BUILDER_TEST_STATS_OUT" ] && stats_args=(--stats-out "$BUILDER_TEST_STATS_OUT")
+        require_args=()
+        [ "$BUILDER_TEST_REQUIRE_ADMISSION" = "1" ] && require_args=(--require-admission)
         cd "$WORKDIR" && python3 -I "$session_script" --cli codex \
           --stage "$BUILDER_TEST_STAGE" \
           --phase "$BUILDER_TEST_PHASE" \
@@ -196,9 +208,14 @@ run_codex() {
           --runner-temp "${RUNNER_TEMP:-}" \
           --stdin-file "$PROMPT" \
           ${stats_args[@]+"${stats_args[@]}"} \
+          ${require_args[@]+"${require_args[@]}"} \
           -- "${cmd[@]}"
       )
       return $?
+    fi
+    if [ "$BUILDER_TEST_REQUIRE_ADMISSION" = "1" ]; then
+      echo "::error::BUILDER_TEST_ADMISSION_FAILED：严格准入模式下缺少受控自测会话脚本或必要运行参数，已阻止启动 Builder（codex）" >&2
+      return 12
     fi
   fi
   ( cd "$WORKDIR" && "${cmd[@]}" < "$PROMPT" > "$LOG" 2>&1 )
@@ -211,10 +228,12 @@ run_agy() {
   if [ "$ROLE" = "builder" ]; then
     local session_script
     session_script="$(resolve_builder_test_session_script)"
-    if [ -n "$session_script" ] && builder_test_session_ready; then
+    if [ -n "$session_script" ] && { builder_test_session_ready || { [ "$BUILDER_TEST_REQUIRE_ADMISSION" = "1" ] && builder_test_session_params_ready; }; }; then
       (
         stats_args=()
         [ -n "$BUILDER_TEST_STATS_OUT" ] && stats_args=(--stats-out "$BUILDER_TEST_STATS_OUT")
+        require_args=()
+        [ "$BUILDER_TEST_REQUIRE_ADMISSION" = "1" ] && require_args=(--require-admission)
         cd "$WORKDIR" && python3 -I "$session_script" --cli antigravity \
           --stage "$BUILDER_TEST_STAGE" \
           --phase "$BUILDER_TEST_PHASE" \
@@ -226,9 +245,14 @@ run_agy() {
           --runner-temp "${RUNNER_TEMP:-}" \
           --stdin-file "$PROMPT" \
           ${stats_args[@]+"${stats_args[@]}"} \
+          ${require_args[@]+"${require_args[@]}"} \
           -- "$BIN"
       )
       return $?
+    fi
+    if [ "$BUILDER_TEST_REQUIRE_ADMISSION" = "1" ]; then
+      echo "::error::BUILDER_TEST_ADMISSION_FAILED：严格准入模式下缺少受控自测会话脚本或必要运行参数，已阻止启动 Builder（antigravity）" >&2
+      return 12
     fi
   fi
   local mode="plan"
@@ -317,10 +341,12 @@ run_opencode() {
     config='{"$schema":"https://opencode.ai/config.json","permissions":[{"action":"external_directory","resource":"*","effect":"deny"},{"action":"webfetch","resource":"*","effect":"deny"},{"action":"websearch","resource":"*","effect":"deny"},{"action":"shell","resource":"*","effect":"deny"}]}'
     local session_script
     session_script="$(resolve_builder_test_session_script)"
-    if [ -n "$session_script" ] && builder_test_session_ready; then
+    if [ -n "$session_script" ] && { builder_test_session_ready || { [ "$BUILDER_TEST_REQUIRE_ADMISSION" = "1" ] && builder_test_session_params_ready; }; }; then
       (
         stats_args=()
         [ -n "$BUILDER_TEST_STATS_OUT" ] && stats_args=(--stats-out "$BUILDER_TEST_STATS_OUT")
+        require_args=()
+        [ "$BUILDER_TEST_REQUIRE_ADMISSION" = "1" ] && require_args=(--require-admission)
         cd "$WORKDIR" && python3 -I "$session_script" --cli opencode \
           --stage "$BUILDER_TEST_STAGE" \
           --phase "$BUILDER_TEST_PHASE" \
@@ -331,9 +357,14 @@ run_opencode() {
           --log "$LOG" \
           --runner-temp "${RUNNER_TEMP:-}" \
           ${stats_args[@]+"${stats_args[@]}"} \
+          ${require_args[@]+"${require_args[@]}"} \
           -- "${cmd[@]}"
       )
       return $?
+    fi
+    if [ "$BUILDER_TEST_REQUIRE_ADMISSION" = "1" ]; then
+      echo "::error::BUILDER_TEST_ADMISSION_FAILED：严格准入模式下缺少受控自测会话脚本或必要运行参数，已阻止启动 Builder（opencode）" >&2
+      return 12
     fi
   else
     # Reviewer 禁止编辑与外部目录，只允许只读 git/rg 命令。
@@ -350,7 +381,7 @@ esac
 code=$?
 
 if [ "$code" -ne 0 ]; then
-  # 桥接层已规范化的 ACP 认证/限流退出码直接沿用，避免日志格式变化丢失诊断。
+  # 桥接层已规范化的 ACP 认证/限流/严格准入退出码直接沿用，避免日志格式变化丢失诊断。
   if [ "$code" -eq 10 ]; then
     echo "AUTH_EXPIRED：${AGENT} 订阅登录态已失效，请在工作站重新登录后重试" >&2
     exit 10
@@ -358,6 +389,10 @@ if [ "$code" -ne 0 ]; then
   if [ "$code" -eq 11 ]; then
     echo "QUOTA_EXHAUSTED：${AGENT} 订阅窗口限流或额度耗尽，请等待恢复后重试" >&2
     exit 11
+  fi
+  if [ "$code" -eq 12 ]; then
+    echo "BUILDER_TEST_ADMISSION_FAILED：${AGENT} 受控自测准入未放行，已阻止启动 Builder（日志：${LOG}）" >&2
+    exit 12
   fi
   if [ "$AGENT" = codex ]; then
     # Codex 的日志还包含工具输出和所读源码，只用末条 CLI 错误诊断分类。

@@ -739,11 +739,11 @@ test('工作流脚本级回归：计时文件不可写时保留 build/ci-fix/rev
   const devWf = loadYaml(readFileSync(join(REPO_ROOT, '.github/workflows/tri-agent-dev.yml'), 'utf8'));
   const deployWf = loadYaml(readFileSync(join(REPO_ROOT, '.github/workflows/deploy.yml'), 'utf8'));
 
-  // 1) build / ci-fix / revise：把 *-timing.json 预先建为目录以触发写入失败（EISDIR）
+  // 1) build / ci-fix / revise：把 *-timing.json 预先建为目录以触发写入失败（EISDIR），并验证退出码 10/11/12 保留
   for (const [jobName, timingName, stepPrefix, cases] of [
-    ['build', 'build-timing.json', '运行 Builder（', [[0, ''], [10, 'login=true\n'], [11, 'quota=true\n']]],
-    ['ci-fix', 'cifix-timing.json', '运行 Builder 执行 CI 自修', [[0, ''], [11, 'quota=true\n']]],
-    ['revise', 'revise-timing.json', '运行 Builder 原地修订', [[0, ''], [11, 'quota=true\n']]],
+    ['build', 'build-timing.json', '运行 Builder（', [[0, ''], [10, 'login=true\n'], [11, 'quota=true\n'], [12, 'admission_failed=true\n']]],
+    ['ci-fix', 'cifix-timing.json', '运行 Builder 执行 CI 自修', [[0, ''], [11, 'quota=true\n'], [12, 'admission_failed=true\n']]],
+    ['revise', 'revise-timing.json', '运行 Builder 原地修订', [[0, ''], [11, 'quota=true\n'], [12, 'admission_failed=true\n']]],
   ]) {
     const step = devWf.jobs[jobName].steps.find((s) => s.name?.startsWith(stepPrefix));
     assert.ok(step, jobName);
@@ -773,6 +773,28 @@ test('工作流脚本级回归：计时文件不可写时保留 build/ci-fix/rev
       assert.equal(readFileSync(ghOut, 'utf8'), expectedOutput, `${jobName} GITHUB_OUTPUT`);
       assert.match(finalRun.stderr, /计时文件失败（已降级忽略）/);
     }
+    // 1.1) 退出码 12 且存在 stats 文件时同时提取受限 admission_reason
+    const statsFile = join(runnerTemp, 'builder-selftest-stats.json');
+    writeFileSync(statsFile, JSON.stringify({ status: 'fallback_plain', fallback_reason: 'WORKFLOW_DIGEST_MISMATCH' }));
+    const ghOutReason = join(dir, `out-${jobName}-12-reason`);
+    writeFileSync(ghOutReason, '');
+    const reasonRun = spawnSync('bash', ['-eo', 'pipefail', '-c', step.run], {
+      cwd: work,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        RUNNER_TEMP: runnerTemp,
+        GITHUB_WORKSPACE: work,
+        GITHUB_OUTPUT: ghOutReason,
+        GITHUB_RUN_ID: '100',
+        GITHUB_RUN_ATTEMPT: '1',
+        BUILDER: 'opencode',
+        PHASE: 'code',
+        AGENT_EXIT: '12',
+      },
+    });
+    assert.equal(reasonRun.status, 12, reasonRun.stderr);
+    assert.equal(readFileSync(ghOutReason, 'utf8'), 'admission_failed=true\nadmission_reason=WORKFLOW_DIGEST_MISMATCH\n');
   }
 
   // 2) deploy.yml release：deploy-timing.json 不可写时保留原退出码 0 与 7

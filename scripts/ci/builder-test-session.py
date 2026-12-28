@@ -54,6 +54,7 @@ MAX_BRIDGE_REQ_BYTES = 65536
 MAX_CONTROL_LINE_BYTES = 131072
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
+ADMISSION_FAIL_EXIT_CODE = 12
 
 
 def build_opencode_base_config() -> dict[str, Any]:
@@ -1684,6 +1685,40 @@ def check_required_tests(stage: str, stats_path: str) -> int:
     return 0
 
 
+def _abort_admission_failure(
+    *,
+    stage: str,
+    phase: str,
+    run_id: int,
+    run_attempt: int,
+    reason: str,
+    log_file: str,
+    stats_out: str | None,
+    detail: str,
+) -> int:
+    """严格准入模式下握手或入口未放行时记录脱敏统计与错误日志，立即阻断启动 Builder。"""
+    safe_reason = _sanitize_field(reason, "ADMISSION_DENIED")
+    _write_stats_best_effort(
+        stats_out,
+        _fallback_stats_payload(
+            stage=stage, phase=phase, run_id=run_id, run_attempt=run_attempt,
+            reason=safe_reason,
+        ),
+    )
+    msg = f"[builder-test] 严格准入未放行（category={safe_reason}），已中止启动 Builder：{detail}"
+    print(f"::error::{msg}", file=sys.stderr)
+    if log_file:
+        try:
+            parent = os.path.dirname(os.path.abspath(log_file))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(log_file, "a", encoding="utf-8") as log_fh:
+                log_fh.write(msg + "\n")
+        except OSError:
+            pass
+    return ADMISSION_FAIL_EXIT_CODE
+
+
 def _run_with_session(
     *,
     stage: str,
@@ -1701,6 +1736,7 @@ def _run_with_session(
     build_launch: LaunchBuilder | None = None,
     custom_run: CustomSessionRunner | None = None,
     stats_out: str | None = None,
+    require_admission: bool = False,
 ) -> int:
     """建立独占控制会话与私有桥接套接字，按 CLI 适配器启动进程并在退出后复核快照。"""
     ctrl_sock: socket.socket | None = None
@@ -1716,11 +1752,18 @@ def _run_with_session(
                 ctrl_sock.close()
             except OSError:
                 pass
+        reason = f"handshake_{type(exc).__name__}"
+        if require_admission:
+            return _abort_admission_failure(
+                stage=stage, phase=phase, run_id=run_id, run_attempt=run_attempt,
+                reason=reason, log_file=log_file, stats_out=stats_out,
+                detail=f"控制握手不可用（{type(exc).__name__}），不再回退普通路径",
+            )
         _write_stats_best_effort(
             stats_out,
             _fallback_stats_payload(
                 stage=stage, phase=phase, run_id=run_id, run_attempt=run_attempt,
-                reason=f"handshake_{type(exc).__name__}",
+                reason=reason,
             ),
         )
         print(f"[builder-test] 控制握手不可用（{type(exc).__name__}），降级为原 CI 路径", file=sys.stderr)
@@ -1733,6 +1776,16 @@ def _run_with_session(
         except OSError:
             pass
         cat = _sanitize_field(handshake_resp.get("category") if isinstance(handshake_resp, dict) else "", "ADMISSION_DENIED")
+        if require_admission:
+            detail = (
+                "工作流摘要与宿主机 allowed_workflow_sha256 不一致，请核对 origin/main:.github/workflows/tri-agent-dev.yml 并同步宿主机配置后重跑"
+                if cat == "WORKFLOW_DIGEST_MISMATCH"
+                else "受控自测入口未放行，不再回退普通路径；请检查宿主机 ai-sota-test 配置与服务状态"
+            )
+            return _abort_admission_failure(
+                stage=stage, phase=phase, run_id=run_id, run_attempt=run_attempt,
+                reason=cat, log_file=log_file, stats_out=stats_out, detail=detail,
+            )
         _write_stats_best_effort(
             stats_out,
             _fallback_stats_payload(
@@ -2115,9 +2168,16 @@ def run_opencode_with_session(
     mcp_script: str = MCP_SCRIPT,
     python_bin: str | None = None,
     stats_out: str | None = None,
+    require_admission: bool = False,
 ) -> int:
-    """运行受控 OpenCode 会话；入口未就绪或握手被拒时安全回退无 MCP 的原配置。"""
+    """运行受控 OpenCode 会话；入口未就绪或握手被拒时回退无 MCP 原配置（strict 时直接阻断）。"""
     if stage not in ("build", "revise", "ci-fix") or phase != "code" or run_id <= 0 or run_attempt <= 0:
+        if require_admission:
+            return _abort_admission_failure(
+                stage=stage, phase=phase, run_id=run_id, run_attempt=run_attempt,
+                reason="non_target_stage", log_file=log_file, stats_out=stats_out,
+                detail="非受控自测目标阶段或运行参数无效",
+            )
         _write_stats_best_effort(
             stats_out,
             _fallback_stats_payload(stage=stage, phase=phase, run_id=run_id, run_attempt=run_attempt, reason="non_target_stage"),
@@ -2126,6 +2186,12 @@ def run_opencode_with_session(
         return _run_plain_opencode(opencode_cmd, workdir, out_file, log_file, build_opencode_base_config())
 
     if not os.path.isfile(mcp_script):
+        if require_admission:
+            return _abort_admission_failure(
+                stage=stage, phase=phase, run_id=run_id, run_attempt=run_attempt,
+                reason="missing_mcp_script", log_file=log_file, stats_out=stats_out,
+                detail="未检测到宿主机受控 MCP 程序，不再回退普通路径",
+            )
         _write_stats_best_effort(
             stats_out,
             _fallback_stats_payload(stage=stage, phase=phase, run_id=run_id, run_attempt=run_attempt, reason="missing_mcp_script"),
@@ -2161,6 +2227,7 @@ def run_opencode_with_session(
         ),
         build_launch=build_launch,
         stats_out=stats_out,
+        require_admission=require_admission,
     )
 
 
@@ -2180,9 +2247,16 @@ def run_codex_with_session(
     mcp_script: str = MCP_SCRIPT,
     python_bin: str | None = None,
     stats_out: str | None = None,
+    require_admission: bool = False,
 ) -> int:
-    """运行受控 Codex 会话；入口未就绪或握手被拒时回退原始 exec 参数与用户配置。"""
+    """运行受控 Codex 会话；入口未就绪或握手被拒时回退原始 exec 参数（strict 时直接阻断）。"""
     if stage not in ("build", "revise", "ci-fix") or phase != "code" or run_id <= 0 or run_attempt <= 0:
+        if require_admission:
+            return _abort_admission_failure(
+                stage=stage, phase=phase, run_id=run_id, run_attempt=run_attempt,
+                reason="non_target_stage", log_file=log_file, stats_out=stats_out,
+                detail="非受控自测目标阶段或运行参数无效",
+            )
         _write_stats_best_effort(
             stats_out,
             _fallback_stats_payload(stage=stage, phase=phase, run_id=run_id, run_attempt=run_attempt, reason="non_target_stage"),
@@ -2191,6 +2265,12 @@ def run_codex_with_session(
         return _run_plain_codex(codex_cmd, workdir, out_file, log_file, prompt_file)
 
     if not os.path.isfile(mcp_script):
+        if require_admission:
+            return _abort_admission_failure(
+                stage=stage, phase=phase, run_id=run_id, run_attempt=run_attempt,
+                reason="missing_mcp_script", log_file=log_file, stats_out=stats_out,
+                detail="未检测到宿主机受控 MCP 程序，不再回退普通路径",
+            )
         _write_stats_best_effort(
             stats_out,
             _fallback_stats_payload(stage=stage, phase=phase, run_id=run_id, run_attempt=run_attempt, reason="missing_mcp_script"),
@@ -2199,6 +2279,12 @@ def run_codex_with_session(
         return _run_plain_codex(codex_cmd, workdir, out_file, log_file, prompt_file)
 
     if len(codex_cmd) < 2 or codex_cmd[1] != "exec":
+        if require_admission:
+            return _abort_admission_failure(
+                stage=stage, phase=phase, run_id=run_id, run_attempt=run_attempt,
+                reason="invalid_codex_cmd", log_file=log_file, stats_out=stats_out,
+                detail="Codex 会话命令缺少 exec 子命令",
+            )
         _write_stats_best_effort(
             stats_out,
             _fallback_stats_payload(stage=stage, phase=phase, run_id=run_id, run_attempt=run_attempt, reason="invalid_codex_cmd"),
@@ -2231,6 +2317,7 @@ def run_codex_with_session(
         plain_run=lambda: _run_plain_codex(codex_cmd, workdir, out_file, log_file, prompt_file),
         build_launch=build_launch,
         stats_out=stats_out,
+        require_admission=require_admission,
     )
 
 
@@ -2250,12 +2337,19 @@ def run_antigravity_with_session(
     mcp_script: str = MCP_SCRIPT,
     python_bin: str | None = None,
     stats_out: str | None = None,
+    require_admission: bool = False,
 ) -> int:
-    """运行受控 Antigravity ACP 会话；入口未就绪或握手被拒时回退原 --print 路径。"""
+    """运行受控 Antigravity ACP 会话；入口未就绪或握手被拒时回退原 --print 路径（strict 时直接阻断）。"""
     def plain_run() -> int:
         return _run_plain_antigravity(agy_bin, workdir, prompt_file, out_file, log_file)
 
     if stage not in ("build", "revise", "ci-fix") or phase != "code" or run_id <= 0 or run_attempt <= 0:
+        if require_admission:
+            return _abort_admission_failure(
+                stage=stage, phase=phase, run_id=run_id, run_attempt=run_attempt,
+                reason="non_target_stage", log_file=log_file, stats_out=stats_out,
+                detail="非受控自测目标阶段或运行参数无效",
+            )
         _write_stats_best_effort(
             stats_out,
             _fallback_stats_payload(stage=stage, phase=phase, run_id=run_id, run_attempt=run_attempt, reason="non_target_stage"),
@@ -2264,6 +2358,12 @@ def run_antigravity_with_session(
         return plain_run()
 
     if not os.path.isfile(mcp_script):
+        if require_admission:
+            return _abort_admission_failure(
+                stage=stage, phase=phase, run_id=run_id, run_attempt=run_attempt,
+                reason="missing_mcp_script", log_file=log_file, stats_out=stats_out,
+                detail="未检测到宿主机受控 MCP 程序，不再回退普通路径",
+            )
         _write_stats_best_effort(
             stats_out,
             _fallback_stats_payload(stage=stage, phase=phase, run_id=run_id, run_attempt=run_attempt, reason="missing_mcp_script"),
@@ -2311,6 +2411,7 @@ def run_antigravity_with_session(
         plain_run=plain_run,
         custom_run=custom_run,
         stats_out=stats_out,
+        require_admission=require_admission,
     )
 
 
@@ -2327,6 +2428,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--runner-temp", default="")
     parser.add_argument("--stdin-file", default="")
     parser.add_argument("--stats-out", default="")
+    parser.add_argument("--require-admission", action="store_true")
     parser.add_argument("cmd", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     cmd = list(args.cmd)
@@ -2355,6 +2457,7 @@ def main(argv: list[str] | None = None) -> int:
             control_socket=CONTROL_SOCKET,
             mcp_script=MCP_SCRIPT,
             stats_out=stats_out,
+            require_admission=args.require_admission,
         )
     if args.cli == "antigravity":
         if not args.stdin_file or not os.path.isfile(args.stdin_file):
@@ -2377,6 +2480,7 @@ def main(argv: list[str] | None = None) -> int:
             control_socket=CONTROL_SOCKET,
             mcp_script=MCP_SCRIPT,
             stats_out=stats_out,
+            require_admission=args.require_admission,
         )
     return run_opencode_with_session(
         stage=args.stage,
@@ -2391,6 +2495,7 @@ def main(argv: list[str] | None = None) -> int:
         control_socket=CONTROL_SOCKET,
         mcp_script=MCP_SCRIPT,
         stats_out=stats_out,
+        require_admission=args.require_admission,
     )
 
 

@@ -3196,7 +3196,7 @@ async function main() {
           run_attempt: args['run-attempt'],
         }, { expected });
         if (ev.detail.fallback_reason === 'WORKFLOW_DIGEST_MISMATCH') {
-          console.warn('::warning::Builder 自测未执行，工作流摘要不匹配。请核对可信主干与宿主准入配置，本次由正式 CI 验证。');
+          console.warn('::warning::Builder 自测未执行，工作流摘要不匹配。请核对可信主干与宿主准入配置，修复后重跑。');
         }
         const stRes = appendEventBestEffort(eventsFile, ev);
         if (!stRes.ok && !stRes.skipped && !bestEffort) throw new Error(stRes.error || '写入自测事件失败');
