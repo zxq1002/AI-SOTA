@@ -105,6 +105,7 @@ TEST_FILE_RE = re.compile(r"^test/([^/]+\.test\.js)$")
 TEST_PY_FILE_RE = re.compile(r"^discuss/(test_[A-Za-z0-9_]+\.py)$")
 SHELL_BAD_RE = re.compile(r"""[*?\[\]{}|;&$><`'"]""")
 STEP_BUILD_RE = re.compile(r"^运行 Builder（([a-z0-9_-]+)，code）$")
+STEP_CI_FIX_RE = re.compile(r"^运行 Builder 执行 CI 自修（([a-z0-9_-]+)，code）$")
 STEP_REVISE_RE = re.compile(r"^运行 Builder 原地修订（([a-z0-9_-]+)，code）$")
 
 # 快照采集范围与硬排除清单（§4.3.2）
@@ -577,6 +578,9 @@ def _match_step_name(name: str, enabled_seats: frozenset[str]) -> tuple[str, str
     m = STEP_BUILD_RE.fullmatch(name)
     if m and m.group(1) in enabled_seats:
         return "build", m.group(1)
+    m = STEP_CI_FIX_RE.fullmatch(name)
+    if m and m.group(1) in enabled_seats:
+        return "ci-fix", m.group(1)
     m = STEP_REVISE_RE.fullmatch(name)
     if m and m.group(1) in enabled_seats:
         return "revise", m.group(1)

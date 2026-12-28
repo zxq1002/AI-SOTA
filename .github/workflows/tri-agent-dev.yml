@@ -281,7 +281,7 @@ jobs:
           [ -f ".tri-agent/revision-request.json" ] && extra+=(--revision ".tri-agent/revision-request.json")
           test_mode="disabled"
           # 三家 Builder 均支持会话级受控 MCP 注入（Antigravity 按方案 §4.6 增补走 agy acp 会话路径，
-          # 入口未就绪或握手被拒时由 run-agent.sh 回退原 --print 路径）；ci-fix/review/设计阶段保持关闭。
+          # 入口未就绪或握手被拒时由 run-agent.sh 回退原 --print 路径）；review/设计阶段保持关闭。
           if [ "$PHASE" = "code" ] \
              && { [ "$BUILDER" = "opencode" ] || [ "$BUILDER" = "codex" ] || [ "$BUILDER" = "antigravity" ]; } \
              && [ -S "/run/ai-sota-test/control.sock" ] && [ -f "/usr/local/lib/ai-sota-test/mcp.py" ]; then
@@ -333,6 +333,7 @@ jobs:
         run: |
           set -euo pipefail
           git add -A
+          python3 -I "$RUNNER_TEMP/control/scripts/ci/builder-test-session.py" --check-required build "$RUNNER_TEMP/builder-selftest-stats.json"
           git diff --cached --binary > .tri-agent/change.patch
           if [ ! -s .tri-agent/change.patch ]; then
             awk '/^NO_CHANGES_REASON:[[:space:]]*/ { reason = length($0) <= 2048 ? $0 : "" } END { print reason }' \
@@ -617,6 +618,7 @@ jobs:
           git show "$ref:scripts/ci/tri-agent-lib.mjs" > "$RUNNER_TEMP/control/tri-agent-lib.mjs"
           git show "$ref:scripts/ci/tri-agent-ci-gate.mjs" > "$RUNNER_TEMP/control/tri-agent-ci-gate.mjs"
           git show "$ref:scripts/ci/run-agent.sh" > "$RUNNER_TEMP/control/run-agent.sh"
+          git show "$ref:scripts/ci/builder-test-session.py" > "$RUNNER_TEMP/control/builder-test-session.py"
           chmod +x "$RUNNER_TEMP/control/run-agent.sh"
           git show "$ref:.github/prompts/dev.md" > "$RUNNER_TEMP/control/dev.md"
 
@@ -631,17 +633,24 @@ jobs:
           path: .tri-agent
 
       - name: 渲染 CI 自修提示词
+        id: render
         env:
           PLAN_PATH: ${{ needs.publish.outputs.plan_path || needs.prepare.outputs.plan_path }}
         run: |
+          test_mode="disabled"
+          if [ -S "/run/ai-sota-test/control.sock" ] && [ -f "/usr/local/lib/ai-sota-test/mcp.py" ]; then
+            test_mode="enabled"
+          fi
+          echo "test_mode=${test_mode}" >> "$GITHUB_OUTPUT"
           node "$RUNNER_TEMP/control/tri-agent-control.mjs" render-prompt \
+            --builder-test-mode "$test_mode" \
             --template "$RUNNER_TEMP/control/dev.md" \
             --context ".tri-agent/context.json" \
             --ci-fix ".tri-agent/ci-fix-request.json" \
             --extra "PLAN_PATH=${PLAN_PATH}" \
             --out ".tri-agent/prompt.md"
 
-      - name: 运行 Builder 执行 CI 自修
+      - name: 运行 Builder 执行 CI 自修（${{ needs.prepare.outputs.builder }}，code）
         id: agent
         env:
           BUILDER: ${{ needs.prepare.outputs.builder }}
@@ -649,7 +658,8 @@ jobs:
           started_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ || true)
           started=$SECONDS
           code=0
-          bash "$RUNNER_TEMP/control/run-agent.sh" "$BUILDER" builder ".tri-agent/prompt.md" "$GITHUB_WORKSPACE" ".tri-agent/cifix.out" || code=$?
+          bash "$RUNNER_TEMP/control/run-agent.sh" "$BUILDER" builder ".tri-agent/prompt.md" "$GITHUB_WORKSPACE" ".tri-agent/cifix.out" \
+            --builder-test-stage ci-fix --builder-test-phase code --builder-test-run-id "$GITHUB_RUN_ID" --builder-test-run-attempt "$GITHUB_RUN_ATTEMPT" --builder-test-stats-out "$RUNNER_TEMP/builder-selftest-stats.json" || code=$?
           duration_ms=$(( (SECONDS - started) * 1000 ))
           completed_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ || true)
           printf 'CI-Fix Builder %s 耗时：%ss（退出码 %s）\n' "$BUILDER" "$((SECONDS - started))" "$code"
@@ -674,6 +684,7 @@ jobs:
         run: |
           set -euo pipefail
           git add -A
+          python3 -I "$RUNNER_TEMP/control/builder-test-session.py" --check-required ci-fix "$RUNNER_TEMP/builder-selftest-stats.json"
           git diff --cached --binary > .tri-agent/change.patch
           if [ ! -s .tri-agent/change.patch ]; then
             awk '/^NO_CHANGES_REASON:[[:space:]]*/ { reason = length($0) <= 2048 ? $0 : "" } END { print reason }' \
@@ -691,6 +702,7 @@ jobs:
           ISSUE: ${{ needs.prepare.outputs.issue_number }}
           PR: ${{ needs.publish.outputs.pr_number || needs.prepare.outputs.pr_number }}
           BASE_SHA: ${{ steps.start.outputs.base_sha }}
+          TEST_MODE: ${{ steps.render.outputs.test_mode }}
         run: |
           lib="$RUNNER_TEMP/control/tri-agent-lib.mjs"
           if [ ! -f "$lib" ]; then exit 0; fi
@@ -698,6 +710,8 @@ jobs:
             --file "$RUNNER_TEMP/tri-agent-events.jsonl" \
             --timing-file "$RUNNER_TEMP/cifix-timing.json" \
             --phase "$PHASE" \
+            --stats-file "$RUNNER_TEMP/builder-selftest-stats.json" \
+            --expected "${TEST_MODE:-disabled}" \
             --stage ci_fix \
             --job ci-fix \
             --issue "$ISSUE" \
@@ -1321,7 +1335,7 @@ jobs:
           [ "$PHASE" = "code" ] && template="$RUNNER_TEMP/control/dev.md"
           test_mode="disabled"
           # 三家 Builder 均支持会话级受控 MCP 注入（Antigravity 按方案 §4.6 增补走 agy acp 会话路径，
-          # 入口未就绪或握手被拒时由 run-agent.sh 回退原 --print 路径）；ci-fix/review/设计阶段保持关闭。
+          # 入口未就绪或握手被拒时由 run-agent.sh 回退原 --print 路径）；review/设计阶段保持关闭。
           if [ "$PHASE" = "code" ] \
              && { [ "$BUILDER" = "opencode" ] || [ "$BUILDER" = "codex" ] || [ "$BUILDER" = "antigravity" ]; } \
              && [ -S "/run/ai-sota-test/control.sock" ] && [ -f "/usr/local/lib/ai-sota-test/mcp.py" ]; then
@@ -1374,6 +1388,7 @@ jobs:
         run: |
           set -euo pipefail
           git add -A
+          python3 -I "$RUNNER_TEMP/control/builder-test-session.py" --check-required revise "$RUNNER_TEMP/builder-selftest-stats.json"
           git diff --cached --binary > .tri-agent/change.patch
           if [ ! -s .tri-agent/change.patch ]; then
             awk '/^NO_CHANGES_REASON:[[:space:]]*/ { reason = length($0) <= 2048 ? $0 : "" } END { print reason }' \

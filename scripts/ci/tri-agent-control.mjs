@@ -2378,15 +2378,16 @@ export function renderPrompt(args) {
   vars.PROJECT_RULES = PROJECT_RULES;
   vars.SELF_CHECK_INSTRUCTIONS = builderTestMode === 'enabled'
     ? [
-      '代码首次实现与评审修订时，宿主 Runner 仍**严禁**直接运行 `npm test`、`npm run check:*`、`node`、`python3` 或任何仓库命令。必须使用隔离容器工具 `builder_test`（客户端可能显示 MCP 服务器前缀）先对相关改动运行检查。',
+      '代码首次实现、CI 自修与评审修订时，宿主 Runner 仍**严禁**直接运行 `npm test`、`npm run check:*`、`node`、`python3` 或任何仓库命令。必须使用隔离容器工具 `builder_test`（客户端可能显示 MCP 服务器前缀）先对相关改动运行检查。',
       '- 围绕核心验收契约，从真实入口验证成功、失败及应有和禁止的副作用。断言应能检出目标行为缺失或错误，异步场景用可控等待或故障验证。',
       '- 优先用 `test-file` 跑新增、修改及直接受影响的测试（支持 `test/` 直属 `*.test.js` 与本仓 `discuss/` 直属 `test_*.py`，后者走 `python3 -m unittest`），通常选 1～5 个不同文件（建议，非上限）。`discuss/test_discussion_compat.py` 在离线沙箱仅执行本仓 fixture 用例，真实跨仓兼容校验（`DISCUSSION_GROUP_DIR`）已跳过，以正式 `ci.yml` 为准。执行器端到端用 `test/worker.test.js`，Python 逻辑选对应 `discuss/test_*.py` 或整组 `test/worker-python.test.js`。评审修订聚焦阻塞项和直接影响。语法检查 `js-check`、`py-check` 不能代替行为测试。',
+      '- 导出补丁前强制核验：所有修改或新增的 discuss/test_*.py 必须逐个在最终快照用 test-file 跑通，修改 discuss/worker.py 还必须跑通 test-file discuss/test_worker.py。整组、全量与语法检查不能替代这些回执。CI 自修先复跑失败用例，再核验受影响的回归测试。缺工具时报告阻塞，禁止在宿主执行。',
       '- 通用“`npm test` 通过”由正式 CI 验收。仅在改动影响全局行为或明确要求 Builder 本地全量时，核心测试通过后停止外围逐文件扫测，在最终快照按需运行一次 `test-all`。普通跨模块改动、评审修订不默认跑全量。',
       '- 必须串行调用 `builder_test`，避免在单轮中并行发起多个 `js-check`/`py-check`，等到终态再发下一项（轻量快检并发仅在会话层有界排队 ≤15 秒，超时或取消返回 `BUSY`；`test-file`/`test-all` 并发仍立即返回 `BUSY`）。`BUSY` 表示本次未执行，`RUNNING` 按回执续等原任务。同一快照已通过的同项不重复，修改后只复测受影响项。',
       '- 断言失败先定位并修复，再在同一会话复测。仅有环境或时序不稳定证据时可原样做一次诊断性复跑并记录两次结果。同一快照全量测试超时后禁止原样重跑，记录超时与哈希交正式 CI。',
-      '- 缺工具、空结果、旧快照均不得冒充当前通过。外仓契约与最终裁决由正式 `ci.yml` 给出，最终总结逐项列出执行项、当前快照、结果及仍待正式 CI 核验项。若当前会话未实际挂载 `builder_test`（例如宿主准入未放行而降级），严禁改在宿主直接运行仓库命令，沿用 CI 路径并在最终总结如实注明。',
+      '- 缺工具、空结果、旧快照均不得冒充当前通过。外仓契约与最终裁决由正式 `ci.yml` 给出，最终总结逐项列出执行项、当前快照、结果及仍待正式 CI 核验项。若当前会话未实际挂载 `builder_test`（例如宿主准入未放行而降级），严禁改在宿主直接运行仓库命令，必测补丁请报告阻塞，其他补丁沿用 CI 路径并在最终总结如实注明。',
     ].join('\n')
-    : '提交前的单元测试、敏感扫描与合并前自检由 GitHub Actions 的 `ci.yml` 在隔离环境执行；**不要**在 Builder 环境运行 `npm test`、`npm run check:*` 等会执行仓库代码的命令。无本地受控工具或入口未就绪时沿用 CI 路径，最终总结中说明“测试由 CI 执行”即可。';
+    : '提交前的单元测试、敏感扫描与合并前自检由 GitHub Actions 的 `ci.yml` 在隔离环境执行；**不要**在 Builder 环境运行 `npm test`、`npm run check:*` 等会执行仓库代码的命令。修改 discuss/worker.py 或新增、修改 discuss/test_*.py 缺少隔离回执会阻止导出，请报告阻塞。其他补丁无本地受控工具或入口未就绪时沿用 CI 路径，最终总结中说明“测试由 CI 执行”即可。';
   vars.FINAL_SUMMARY_TEST_LINE = builderTestMode === 'enabled'
     ? '本地受控自测明细（逐次简记 `builder_test` 的 op 与目标、快照 SHA-256、结果类别、退出码和耗时，注明仍待正式 CI 核验项；未完整运行或失败须如实注明，不得虚报通过）；'
     : '新增/更新的测试与静态核对结果（声明“测试由 CI 执行”，不得声称已运行旧新版本）；';

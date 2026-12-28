@@ -154,7 +154,7 @@ resolve_builder_test_session_script() {
 builder_test_session_ready() {
   [ "$ROLE" = "builder" ] || return 1
   [ "$BUILDER_TEST_PHASE" = "code" ] || return 1
-  [ "$BUILDER_TEST_STAGE" = "build" ] || [ "$BUILDER_TEST_STAGE" = "revise" ] || return 1
+  [ "$BUILDER_TEST_STAGE" = "build" ] || [ "$BUILDER_TEST_STAGE" = "revise" ] || [ "$BUILDER_TEST_STAGE" = "ci-fix" ] || return 1
   [[ "$BUILDER_TEST_RUN_ID" =~ ^[1-9][0-9]*$ ]] || return 1
   [[ "$BUILDER_TEST_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]] || return 1
   [ -S "/run/ai-sota-test/control.sock" ] || return 1

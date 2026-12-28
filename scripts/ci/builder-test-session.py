@@ -3,7 +3,7 @@
 代码阶段 Builder（OpenCode / Codex / Antigravity ACP）受控自测会话桥接层（纯 Python 3 标准库）。
 
 职责：
-1. 在受控 build/revise 专用步骤内，独占连接主机可信测试入口 Unix 套接字；
+1. 在受控 build/revise/ci-fix 专用步骤内，独占连接主机可信测试入口 Unix 套接字；
 2. 仅发送正整数 run_id 与 run_attempt 进行会话握手（拒绝凭据/角色等自述字段）；
 3. 握手成功时在工作区外创建 0700 临时目录与会话级 bridge socket / 随机令牌：
    - OpenCode：保留原有 4 条 deny 权限（含 shell deny），按 OpenCode v2.5.1 规范合入
@@ -1652,6 +1652,38 @@ def _fallback_stats_payload(
     }
 
 
+def check_required_tests(stage: str, stats_path: str) -> int:
+    """按待导出补丁校验隔离会话回执。宿主只读 Git 索引，不加载工作区代码。"""
+    paths = subprocess.check_output([
+        "git", "diff", "--cached", "--no-renames", "--name-only", "-z", "--diff-filter=ACMT",
+    ]).decode("utf-8", "surrogateescape").split("\0")
+    required = {p for p in paths if re.fullmatch(r"discuss/test_[A-Za-z0-9_]+\.py", p)}
+    if "discuss/worker.py" in paths:
+        required.add("discuss/test_worker.py")
+    if not required:
+        return 0
+    try:
+        with open(stats_path, encoding="utf-8") as stream:
+            stats = json.load(stream)
+    except (OSError, ValueError):
+        stats = {}
+    if not isinstance(stats, dict):
+        stats = {}
+    sha = stats.get("final_snapshot_sha256")
+    passed = stats.get("passed_files", {})
+    if (not isinstance(passed, dict) or stats.get("stage") != stage or stats.get("phase") != "code"
+            or stats.get("run_id") != int(os.environ["GITHUB_RUN_ID"])
+            or stats.get("run_attempt") != int(os.environ["GITHUB_RUN_ATTEMPT"])
+            or stats.get("verify_snapshot") != "MATCH"
+            or not isinstance(sha, str) or not HEX64_RE.fullmatch(sha)):
+        passed = {}
+    missing = sorted(path for path in required if not sha or passed.get(path) != sha)
+    if missing:
+        print("::error::缺少最终快照的隔离 test-file 通过回执，请检查 Runner 准入和自测结果：" + ", ".join(missing))
+        return 1
+    return 0
+
+
 def _run_with_session(
     *,
     stage: str,
@@ -1722,6 +1754,7 @@ def _run_with_session(
         max_depth=QUICK_CHECK_QUEUE_MAX_DEPTH,
     )
     client = _ControlClient(ctrl_sock, send_coordinator=run_queue.coordinate_send)
+    passed_files: dict[str, str] = {}
     stats_lock = threading.Lock()
     stats: dict[str, Any] = {
         "calls": 0,
@@ -1908,6 +1941,12 @@ def _run_with_session(
                         str(exit_code) if (isinstance(exit_code, int) and not isinstance(exit_code, bool)) else "-"
                     )
                     snap_sha = resp.get("snapshot_sha256")
+                    if op_key == "test-file" and path_val:
+                        if (cat == "PASS" and resp.get("started") is True and exit_code == 0
+                                and isinstance(snap_sha, str) and HEX64_RE.fullmatch(snap_sha)):
+                            passed_files[path_val] = snap_sha
+                        else:
+                            passed_files.pop(path_val, None)
                     stats["last_test_snapshot_sha256"] = (
                         snap_sha if (isinstance(snap_sha, str) and HEX64_RE.match(snap_sha)) else "-"
                     )
@@ -2040,6 +2079,7 @@ def _run_with_session(
                 "last_op": stats["last_op"],
                 "last_category": stats["last_category"],
                 "last_exit": stats["last_exit"],
+                "passed_files": dict(passed_files),
                 "verify_snapshot": verify_status,
                 "last_test_snapshot_sha256": stats["last_test_snapshot_sha256"],
                 "final_snapshot_sha256": final_snapshot_sha256,
@@ -2077,7 +2117,7 @@ def run_opencode_with_session(
     stats_out: str | None = None,
 ) -> int:
     """运行受控 OpenCode 会话；入口未就绪或握手被拒时安全回退无 MCP 的原配置。"""
-    if stage not in ("build", "revise") or phase != "code" or run_id <= 0 or run_attempt <= 0:
+    if stage not in ("build", "revise", "ci-fix") or phase != "code" or run_id <= 0 or run_attempt <= 0:
         _write_stats_best_effort(
             stats_out,
             _fallback_stats_payload(stage=stage, phase=phase, run_id=run_id, run_attempt=run_attempt, reason="non_target_stage"),
@@ -2142,7 +2182,7 @@ def run_codex_with_session(
     stats_out: str | None = None,
 ) -> int:
     """运行受控 Codex 会话；入口未就绪或握手被拒时回退原始 exec 参数与用户配置。"""
-    if stage not in ("build", "revise") or phase != "code" or run_id <= 0 or run_attempt <= 0:
+    if stage not in ("build", "revise", "ci-fix") or phase != "code" or run_id <= 0 or run_attempt <= 0:
         _write_stats_best_effort(
             stats_out,
             _fallback_stats_payload(stage=stage, phase=phase, run_id=run_id, run_attempt=run_attempt, reason="non_target_stage"),
@@ -2215,7 +2255,7 @@ def run_antigravity_with_session(
     def plain_run() -> int:
         return _run_plain_antigravity(agy_bin, workdir, prompt_file, out_file, log_file)
 
-    if stage not in ("build", "revise") or phase != "code" or run_id <= 0 or run_attempt <= 0:
+    if stage not in ("build", "revise", "ci-fix") or phase != "code" or run_id <= 0 or run_attempt <= 0:
         _write_stats_best_effort(
             stats_out,
             _fallback_stats_payload(stage=stage, phase=phase, run_id=run_id, run_attempt=run_attempt, reason="non_target_stage"),
@@ -2277,7 +2317,7 @@ def run_antigravity_with_session(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="代码 Builder 受控自测会话桥接层")
     parser.add_argument("--cli", choices=["opencode", "codex", "antigravity"], default="opencode")
-    parser.add_argument("--stage", required=True, choices=["build", "revise"])
+    parser.add_argument("--stage", required=True, choices=["build", "revise", "ci-fix"])
     parser.add_argument("--phase", required=True)
     parser.add_argument("--run-id", required=True, type=int)
     parser.add_argument("--run-attempt", required=True, type=int)
@@ -2355,4 +2395,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[1] == "--check-required":
+        sys.exit(check_required_tests(sys.argv[2], sys.argv[3]))
     sys.exit(main())

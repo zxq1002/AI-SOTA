@@ -687,10 +687,13 @@ test('tri-agent-dev.yml 与 dev.md：条件工具提示词渲染及受控接入�
     assert.match(job, /\[ "\$BUILDER" = "opencode" \] \|\| \[ "\$BUILDER" = "codex" \] \|\| \[ "\$BUILDER" = "antigravity" \]/, label);
   }
 
-  // ci-fix 与 review 不得开启本地测试注入
+  // ci-fix 复用隔离自测，review 不得开启本地测试注入
   const ciFixJob = workflow.slice(workflow.indexOf('\n  ci-fix:'), workflow.indexOf('\n  publish-ci-fix:'));
   const reviewJob = workflow.slice(workflow.indexOf('\n  review:'), workflow.indexOf('\n  archive:'));
-  assert.doesNotMatch(ciFixJob, /--builder-test-stage/);
+  assert.match(ciFixJob, /--builder-test-stage ci-fix/);
+  for (const [job, stage] of [[buildJob, 'build'], [reviseJob, 'revise'], [ciFixJob, 'ci-fix']]) {
+    assert.match(job, new RegExp("git add -A\\s+python3 -I .*--check-required " + stage + " .*\\s+git diff --cached --binary"));
+  }
   assert.doesNotMatch(reviewJob, /--builder-test-stage/);
 
   // 首期保留 build / revise / ci-fix 三处宿主依赖安装（跳过生命周期脚本），容器自测只复用镜像内依赖
@@ -727,7 +730,7 @@ test('tri-agent-dev.yml 与 dev.md：条件工具提示词渲染及受控接入�
   assert.doesNotMatch(disabledText, /builder_test/);
   assert.match(enabledText, /builder_test/);
   assert.match(enabledText, /客户端可能显示 MCP 服务器前缀/);
-  assert.match(enabledText, /首次实现与评审修订/);
+  assert.match(enabledText, /首次实现、CI 自修与评审修订/);
   assert.match(enabledText, /先对相关改动运行检查/);
   assert.match(enabledText, /核心验收契约.*真实入口.*副作用/);
   assert.match(enabledText, /优先.*test-file.*1～5.*非上限/);
@@ -741,7 +744,7 @@ test('tri-agent-dev.yml 与 dev.md：条件工具提示词渲染及受控接入�
   assert.match(enabledText, /同一快照.*超时.*禁止.*重跑/);
   assert.match(enabledText, /串行.*避免在单轮中并行发起多个 `js-check`\/`py-check`.*BUSY.*未执行.*RUNNING.*续等/);
   assert.match(enabledText, /最终总结逐项列出执行项、当前快照、结果及仍待正式 CI 核验项/);
-  assert.match(enabledText, /未实际挂载 `builder_test`（例如宿主准入未放行而降级），严禁改在宿主直接运行仓库命令，沿用 CI 路径并在最终总结如实注明/);
+  assert.match(enabledText, /未实际挂载 .*严禁改在宿主直接运行仓库命令.*必测补丁.*阻塞/);
   assert.doesNotMatch(disabledText, /同一快照|test-all/);
   assert.match(enabledText, /严禁.*直接运行/);
 

@@ -146,14 +146,18 @@ with tempfile.TemporaryDirectory(prefix="ast-adm-") as tmp:
                     {"name": "build (codex)", "status": "in_progress", "runner_id": 77, "runner_name": "ora2", "started_at": "2026-12-15T01:05:00Z", "steps": [{"name": "运行 Builder（codex，code）", "status": "in_progress"}]},
                 ]
                 return mod.HttpResponse(200, hdrs, json.dumps({"total_count": 2, "jobs": jobs}).encode())
-            if sc in ("codex_build", "codex_revise", "antigravity_build", "antigravity_revise"):
+            if sc in ("codex_cifix", "codex_build", "codex_revise", "antigravity_build", "antigravity_revise"):
                 builder = sc.split("_")[0]
                 is_revise = sc.endswith("_revise")
                 step_name = f"运行 Builder 原地修订（{builder}，code）" if is_revise else f"运行 Builder（{builder}，code）"
+                stage = "revise" if is_revise else "build"
+                if sc == "codex_cifix":
+                    stage = "ci-fix"
+                    step_name = f"运行 Builder 执行 CI 自修（{builder}，code）"
                 jobs = [
                     {"name": "prepare", "status": "completed", "conclusion": "success"},
                     {
-                        "name": f"{'revise' if is_revise else 'build'} ({builder})",
+                        "name": f"{stage} ({builder})",
                         "status": "in_progress",
                         "runner_id": 77,
                         "runner_name": "ora2",
@@ -262,6 +266,7 @@ with tempfile.TemporaryDirectory(prefix="ast-adm-") as tmp:
     # Slice 3：按 enabled_seats 白名单匹配 Codex/Antigravity 席位步骤，未开放席位继续拒绝
     import dataclasses
     for scenario, allowed_seats, denied_seats, expected_builder, expected_stage in [
+        ("codex_cifix", {"opencode", "codex"}, {"opencode", "antigravity"}, "codex", "ci-fix"),
         ("codex_build", {"opencode", "codex"}, {"opencode", "antigravity"}, "codex", "build"),
         ("codex_revise", {"opencode", "codex"}, {"opencode", "antigravity"}, "codex", "revise"),
         ("antigravity_build", {"opencode", "antigravity"}, {"opencode", "codex"}, "antigravity", "build"),

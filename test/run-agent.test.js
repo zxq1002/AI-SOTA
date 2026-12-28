@@ -1317,6 +1317,7 @@ initial_sha = workspace_sha(work)
 recorded.clear()
 outcomes.clear()
 rc = bts.run_codex_with_session(
+    stats_out=os.path.join(rtemp, "coverage.json"),
     stage="build",
     phase="code",
     run_id=888,
@@ -1341,6 +1342,7 @@ assert len(runs) == 2 and all(m.get("op") == "test-file" and m.get("path") == "t
 assert recorded[-1] == {"type": "verify_snapshot"}
 assert "export const value = 2; // FIXED" in open(os.path.join(work, "src", "app.js"), encoding="utf-8").read()
 fixed_sha = workspace_sha(work)
+assert json.load(open(os.path.join(rtemp, "coverage.json")))["passed_files"] == {"test/a.test.js": fixed_sha}
 assert outcomes == [
     ("run", False, initial_sha, "TEST_FAILED"),
     ("run", True, fixed_sha, "PASS"),
@@ -2355,4 +2357,42 @@ srv.close()
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('导出 Worker 补丁必须有同一运行、同一阶段、最终快照的逐文件回执', (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'builder-coverage-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const env = { ...process.env, GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '2' };
+  for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE']) delete env[name];
+  const run = (cmd, ...args) => spawnSync(cmd, args, { cwd, env, encoding: 'utf8' });
+  const git = (...args) => assert.equal(run('git', ...args).status, 0);
+  git('init');
+  const script = new URL('../scripts/ci/builder-test-session.py', import.meta.url).pathname;
+  const sha = 'a'.repeat(64);
+  const receipt = {
+    stage: 'ci-fix', phase: 'code', run_id: 123, run_attempt: 2,
+    verify_snapshot: 'MATCH', final_snapshot_sha256: sha,
+    passed_files: { 'discuss/test_worker.py': sha },
+  };
+  function check(status, changes) {
+    if (changes) writeFileSync(join(cwd, 'stats.json'), JSON.stringify({ ...receipt, ...changes }));
+    const result = run('python3', '-I', script, '--check-required', 'ci-fix', 'stats.json');
+    assert.equal(result.status, status, result.stderr + result.stdout);
+    if (status) assert.match(result.stdout, /缺少最终快照/);
+  }
+  check(0);
+  mkdirSync(join(cwd, 'discuss'));
+  writeFileSync(join(cwd, 'discuss/worker.py'), '');
+  git('add', 'discuss');
+  check(1);
+  check(1, { run_attempt: 1 });
+  check(1, { stage: 'build' });
+  check(1, { verify_snapshot: 'MISMATCH' });
+  check(1, { passed_files: { 'discuss/test_worker.py': 'b'.repeat(64) } });
+  check(1, { passed_files: { 'test/worker.test.js': sha } });
+  check(0, {});
+  writeFileSync(join(cwd, 'discuss/test_more.py'), '');
+  git('add', 'discuss');
+  check(1, {});
+  check(0, { passed_files: { ...receipt.passed_files, 'discuss/test_more.py': sha } });
 });
