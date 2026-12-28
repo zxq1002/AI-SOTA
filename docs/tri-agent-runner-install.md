@@ -1,7 +1,7 @@
 # AI-SOTA 自托管 Runner 安装与操作手册
 
-> 适用项目版本 v1.81.0 · 更新日期 2026-12-23 · 见 [研发工作流](tri-agent-dev-workflow.md)
-> 手册版本 v1.4.0 · 修订日期 2026-12-23
+> 适用项目版本 v1.85.1 · 更新日期 2026-12-28 · 见 [研发工作流](tri-agent-dev-workflow.md)
+> 手册版本 v1.4.1 · 修订日期 2026-12-28
 
 ## 1. 准备主机和仓库
 
@@ -171,6 +171,8 @@ ora2 的真实试跑中，冷安装和三家订阅短调用通过；实际流水
 
 管理员在受限 journal 中核对 `handshake`、`run`、`cleanup` 三类 JSON 记录。按 run_id、run_attempt 和 seq 关联握手匿名额度、各项测试退出状态、耗时、快照与镜像摘要。核对限流、取消、清理失败及忙时跳过记录，确认日志无测试正文和凭据。当前 Job 日志仅保留原有会话汇总。
 
+合并后先按上文安装方式从已审主干同步 `scripts/builder-test/ai-sota-test`，确认支持 `运行 Builder 执行 CI 自修（席位，code）`，再按下文复核并更新 `allowed_workflow_sha256`。旧入口无法批准该步骤，缺失必测回执的 Worker 和 Python 测试补丁会停止导出。
+
 `config.json` 的 `enabled_seats` 按已验收席位列出；当前可启用 `opencode`、`codex` 与 `antigravity`，未列入的席位即使步骤名匹配也在握手阶段拒绝。**启用或复验前，先核对已审入主干的工作流。** 从可信仓库获取最新主干并确认提交后，执行 `git show origin/main:.github/workflows/tri-agent-dev.yml | sha256sum`，对照 ora2 的 `/etc/ai-sota-test/config.json` 中的 `allowed_workflow_sha256`。摘要变化时先审查对应差异，再由维护者更新配置。不得从待测 PR 工作区取值。摘要不符时所有席位均拒绝握手，保留原 CI 路径。另用 `fingerprint.py check-lock` 核对主干锁、主干依赖与待测快照，若返回 `lock_behind_main`，先将对应主干构建产出的锁候选独立审入主干再复验。 Antigravity 的 `agy --print` 模式（含 `--settings`）不支持会话级 MCP 注入，代码阶段受控自测改走 `agy acp --stdio --sandbox --include-default-customizations=false`：启动层以独立 0700 临时目录隔离 HOME（仅软链接订阅令牌文件并隔离配置目录，不复制凭据、不加载用户全局配置与插件；若宿主使用专用密钥环则沿用会话 D-Bus，不额外创建令牌文件）并与桥接目录分置，经 `session/new` 的 `mcpServers` 仅注入 `ai-sota-test` 并显式请求 eager 加载，以 `session/set_config_option`/`session/set_model` 应用 `accept-edits`、模型与思考档位（消费 `set_model` 返回的 `configOptions` 并处理 `config_option_update`），并在 `session/request_permission` 每次仅申请单次授权（`allow_once`，缺少时取消）、先拒绝 shell 与命令字段，edit 仅从 `Path`/`TargetFile` 等明确路径键取路径（`Target`/`Edits[].Target` 为源码文本），仅放行工作区内非受保护/控制面/敏感路径（与 `FORBIDDEN_CODE_PATHS` 对齐，拒绝 `.github`、`.githooks`、`.gemini`、`.git`、`.agents*`、任意层级 `.env`/`.env.*`、`.sensitive-words`、`site.local.json`、`mcp_config.json`、`hooks.json`、`.tri-agent*`、`scripts/ci`、`deploy/deploy.env*`（`deploy/deploy.env.example` 模板例外）、`deploy/site.local.json*`、`node_modules`、`public/vendor`、`dist`/`data`/`backups`/`reports`（精确同名路径/文件及子路径均拒绝）、`*.db*`/`*.sqlite*`，删除/移动额外拒绝 `scripts`/`deploy`/`public` 等受保护目录）的编辑并精确匹配结构化身份（同身份多别名冲突拒绝）或已核实完整工具名的 `ai-sota-test/builder_test`、拒绝近似名称/未知 MCP/伪造 `rawInput`；最终答复优先取最后一次工具调用后的 `agent_message_chunk` 段（末段为空时前段以空行分隔回退），工具输出与中间话术不混入；失败日志对临时 HOME、桥接目录、套接字与令牌文件路径统一脱敏，ACP 结构化 RPC 错误优先于 stderr 分类并以独立 `acp_error` 事件记录（stderr 独立字段，避免外层 `run-agent.sh` 二次改写退出码），退出关闭会话并清除两处临时目录。入口未就绪或握手被拒时回退原 `agy --print`/stream-json 路径与正式 CI，不得改写全局/工作区 `mcp_config.json`、放宽 shell/sandbox 或使用 `--dangerously-skip-permissions`。宿主 `build`、`revise` 与 `ci-fix` 首期继续执行 `npm ci --ignore-scripts`，容器测试复用镜像依赖；方案 §4.7 的有无宿主安装配对实验作为验收证据单独记录，证据不足保持现状。
 
 启用 Antigravity 前核对 `agy acp --stdio --sandbox --include-default-customizations=false`、隔离 HOME、原订阅密钥环或令牌文件软链接及会话级工具可用性。不得加载全局或工作区插件配置。`session/request_permission` 拒绝 shell、命令字段与受保护路径。保留模型档位、最终答复分段、登录与额度错误分类、失败脱敏及退出清理的自动化回归。登录刷新、权限拒绝和失败日志在后续真实需求触发时核对，未触发记为未观察。
@@ -187,6 +189,7 @@ Antigravity ACP 1.5.32 的单次工具调用限时 180 秒。同步安装新版 
 
 | 版本 | 日期 | 概要 |
 | --- | --- | --- |
+| v1.4.1 | 2026-12-28 | 补充 CI 自修步骤准入与必测回执要求。 |
 | v1.4.0 | 2026-12-23 | 同步 Issue #305：说明 `test-file` 扩展支持本仓 `discuss/test_*.py`（`test_discussion_compat.py` 仅跑本地 fixture 并提示跳过跨仓校验）、会话层 `js-check`/`py-check` ≤15 秒有界串行排队与宿主机 `LOCK_NB` 隔离边界，补充主干重建换锁后的 `ora2` 更新与夹具核验步骤。 |
 | v1.3.9 | 2026-12-20 | 同步 #233 v1.12 的最小核验与后续观察范围。 |
 | v1.3.8 | 2026-12-18 | 明确启用前从可信主干核对工作流摘要与镜像锁。 |

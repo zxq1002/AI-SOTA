@@ -732,7 +732,7 @@ test('工作流脚本级回归：计时文件不可写时保留 build/ci-fix/rev
   const deployDir = join(work, 'deploy');
   mkdirSync(control, { recursive: true });
   mkdirSync(deployDir, { recursive: true });
-  writeFileSync(join(control, 'run-agent.sh'), '#!/usr/bin/env bash\nexit "${AGENT_EXIT:-0}"\n');
+  writeFileSync(join(control, 'run-agent.sh'), '#!/usr/bin/env bash\nexit "${AGENT_EXIT:-0}"\n', { mode: 0o755 });
   writeFileSync(join(deployDir, 'deploy.sh'), '#!/usr/bin/env bash\nexit "${DEPLOY_EXIT:-0}"\n');
   spawnSync('chmod', ['+x', join(control, 'run-agent.sh'), join(deployDir, 'deploy.sh')]);
 
@@ -750,7 +750,7 @@ test('工作流脚本级回归：计时文件不可写时保留 build/ci-fix/rev
     const runnerTemp = join(dir, `rt-${jobName}`);
     mkdirSync(join(runnerTemp, timingName), { recursive: true });
     mkdirSync(join(runnerTemp, 'control'), { recursive: true });
-    writeFileSync(join(runnerTemp, 'control/run-agent.sh'), '#!/usr/bin/env bash\nexit "${AGENT_EXIT:-0}"\n');
+    writeFileSync(join(runnerTemp, 'control/run-agent.sh'), '#!/usr/bin/env bash\nexit "${AGENT_EXIT:-0}"\n', { mode: 0o755 });
     for (const [exitCode, expectedOutput] of cases) {
       const ghOut = join(dir, `out-${jobName}-${exitCode}`);
       writeFileSync(ghOut, '');
