@@ -191,6 +191,8 @@ jobs:
       admission_failed: ${{ steps.agent.outputs.admission_failed }}
       admission_reason: ${{ steps.agent.outputs.admission_reason }}
       selftest_blocked: ${{ steps.export.outputs.selftest_blocked }}
+      deps_lock_blocked: ${{ steps.deps_lock.outputs.deps_lock_blocked }}
+      deps_lock_reason: ${{ steps.deps_lock.outputs.deps_lock_reason }}
     if: needs.prepare.result == 'success' && needs.prepare.outputs.action != 'review_pr'
     runs-on: [self-hosted, ai-sota-agent]
     timeout-minutes: 120
@@ -256,7 +258,7 @@ jobs:
             ref=FETCH_HEAD
           fi
           mkdir -p "$RUNNER_TEMP/control"
-          for file in scripts/ci/tri-agent-control.mjs scripts/ci/tri-agent-lib.mjs scripts/ci/tri-agent-ci-gate.mjs scripts/ci/builder-test-session.py .github/prompts/design.md .github/prompts/dev.md; do
+          for file in scripts/ci/tri-agent-control.mjs scripts/ci/tri-agent-lib.mjs scripts/ci/tri-agent-ci-gate.mjs scripts/ci/builder-test-session.py scripts/ci/check-builder-test-lock.py scripts/builder-test/fingerprint.py .github/prompts/design.md .github/prompts/dev.md; do
             mkdir -p "$RUNNER_TEMP/control/$(dirname "$file")"
             git show "$ref:$file" > "$RUNNER_TEMP/control/$file"
           done
@@ -297,6 +299,39 @@ jobs:
             --builder-test-mode "$test_mode" \
             ${extra[@]+"${extra[@]}"} \
             --out ".tri-agent/prompt.md"
+
+      - name: 校验受控自测依赖锁与主干指纹
+        id: deps_lock
+        if: steps.render.outputs.test_mode == 'enabled'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if git rev-parse --verify origin/main >/dev/null 2>&1; then
+            ref=origin/main
+          else
+            git fetch "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" main >/dev/null
+            ref=FETCH_HEAD
+          fi
+          set +e
+          result="$(python3 -I "$RUNNER_TEMP/control/scripts/ci/check-builder-test-lock.py" \
+            --workdir "$GITHUB_WORKSPACE" \
+            --main-ref "$ref" \
+            --fingerprint-script "$RUNNER_TEMP/control/scripts/builder-test/fingerprint.py" \
+            --runner-temp "$RUNNER_TEMP" 2>"$RUNNER_TEMP/deps-lock.err")"
+          rc=$?
+          set -e
+          cat "$RUNNER_TEMP/deps-lock.err" >&2
+          if [ -n "$result" ]; then
+            echo "受控自测依赖锁校验结果：$result"
+          fi
+          if [ "$rc" -ne 0 ]; then
+            echo "deps_lock_blocked=true" >> "$GITHUB_OUTPUT"
+            reason="$(printf '%s' "$result" | python3 -I -c 'import json,re,sys; d=json.load(sys.stdin); r=str(d.get("reason") or "") if isinstance(d, dict) else ""; print(r if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", r) else "")' 2>/dev/null || true)"
+            [ -n "$reason" ] && echo "deps_lock_reason=${reason}" >> "$GITHUB_OUTPUT"
+            echo "::error::受控自测依赖锁校验失败，已在启动 Builder 前中止（见上方 DEPENDENCY_LOCK_ERROR）" >&2
+            exit 1
+          fi
 
       - name: 运行 Builder（${{ needs.prepare.outputs.builder }}，${{ needs.prepare.outputs.phase }}）
         id: agent
@@ -597,6 +632,8 @@ jobs:
       admission_failed: ${{ steps.agent.outputs.admission_failed }}
       admission_reason: ${{ steps.agent.outputs.admission_reason }}
       selftest_blocked: ${{ steps.export.outputs.selftest_blocked }}
+      deps_lock_blocked: ${{ steps.deps_lock.outputs.deps_lock_blocked }}
+      deps_lock_reason: ${{ steps.deps_lock.outputs.deps_lock_reason }}
       base_sha: ${{ steps.start.outputs.base_sha }}
     concurrency:
       group: tri-agent-agent-${{ github.run_id }}
@@ -639,6 +676,8 @@ jobs:
           git show "$ref:scripts/ci/tri-agent-ci-gate.mjs" > "$RUNNER_TEMP/control/tri-agent-ci-gate.mjs"
           git show "$ref:scripts/ci/run-agent.sh" > "$RUNNER_TEMP/control/run-agent.sh"
           git show "$ref:scripts/ci/builder-test-session.py" > "$RUNNER_TEMP/control/builder-test-session.py"
+          git show "$ref:scripts/ci/check-builder-test-lock.py" > "$RUNNER_TEMP/control/check-builder-test-lock.py"
+          git show "$ref:scripts/builder-test/fingerprint.py" > "$RUNNER_TEMP/control/fingerprint.py"
           chmod +x "$RUNNER_TEMP/control/run-agent.sh"
           git show "$ref:.github/prompts/dev.md" > "$RUNNER_TEMP/control/dev.md"
 
@@ -669,6 +708,39 @@ jobs:
             --ci-fix ".tri-agent/ci-fix-request.json" \
             --extra "PLAN_PATH=${PLAN_PATH}" \
             --out ".tri-agent/prompt.md"
+
+      - name: 校验受控自测依赖锁与主干指纹
+        id: deps_lock
+        if: steps.render.outputs.test_mode == 'enabled'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if git rev-parse --verify origin/main >/dev/null 2>&1; then
+            ref=origin/main
+          else
+            git fetch "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" main >/dev/null
+            ref=FETCH_HEAD
+          fi
+          set +e
+          result="$(python3 -I "$RUNNER_TEMP/control/check-builder-test-lock.py" \
+            --workdir "$GITHUB_WORKSPACE" \
+            --main-ref "$ref" \
+            --fingerprint-script "$RUNNER_TEMP/control/fingerprint.py" \
+            --runner-temp "$RUNNER_TEMP" 2>"$RUNNER_TEMP/deps-lock.err")"
+          rc=$?
+          set -e
+          cat "$RUNNER_TEMP/deps-lock.err" >&2
+          if [ -n "$result" ]; then
+            echo "受控自测依赖锁校验结果：$result"
+          fi
+          if [ "$rc" -ne 0 ]; then
+            echo "deps_lock_blocked=true" >> "$GITHUB_OUTPUT"
+            reason="$(printf '%s' "$result" | python3 -I -c 'import json,re,sys; d=json.load(sys.stdin); r=str(d.get("reason") or "") if isinstance(d, dict) else ""; print(r if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", r) else "")' 2>/dev/null || true)"
+            [ -n "$reason" ] && echo "deps_lock_reason=${reason}" >> "$GITHUB_OUTPUT"
+            echo "::error::受控自测依赖锁校验失败，已在启动 Builder 前中止（见上方 DEPENDENCY_LOCK_ERROR）" >&2
+            exit 1
+          fi
 
       - name: 运行 Builder 执行 CI 自修（${{ needs.prepare.outputs.builder }}，code）
         id: agent
@@ -1307,6 +1379,8 @@ jobs:
       admission_failed: ${{ steps.agent.outputs.admission_failed }}
       admission_reason: ${{ steps.agent.outputs.admission_reason }}
       selftest_blocked: ${{ steps.export.outputs.selftest_blocked }}
+      deps_lock_blocked: ${{ steps.deps_lock.outputs.deps_lock_blocked }}
+      deps_lock_reason: ${{ steps.deps_lock.outputs.deps_lock_reason }}
       base_sha: ${{ steps.start.outputs.base_sha }}
     concurrency:
       group: tri-agent-agent-${{ github.run_id }}
@@ -1348,6 +1422,8 @@ jobs:
           git show "$ref:scripts/ci/tri-agent-lib.mjs" > "$RUNNER_TEMP/control/tri-agent-lib.mjs"
           git show "$ref:scripts/ci/tri-agent-ci-gate.mjs" > "$RUNNER_TEMP/control/tri-agent-ci-gate.mjs"
           git show "$ref:scripts/ci/builder-test-session.py" > "$RUNNER_TEMP/control/builder-test-session.py"
+          git show "$ref:scripts/ci/check-builder-test-lock.py" > "$RUNNER_TEMP/control/check-builder-test-lock.py"
+          git show "$ref:scripts/builder-test/fingerprint.py" > "$RUNNER_TEMP/control/fingerprint.py"
           git show "$ref:scripts/ci/run-agent.sh" > "$RUNNER_TEMP/control/run-agent.sh"
           chmod +x "$RUNNER_TEMP/control/run-agent.sh"
           git show "$ref:.github/prompts/design.md" > "$RUNNER_TEMP/control/design.md"
@@ -1389,6 +1465,39 @@ jobs:
             --builder-test-mode "$test_mode" \
             --extra "PLAN_PATH=${PLAN_PATH}" \
             --out ".tri-agent/prompt.md"
+
+      - name: 校验受控自测依赖锁与主干指纹
+        id: deps_lock
+        if: steps.render.outputs.test_mode == 'enabled'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if git rev-parse --verify origin/main >/dev/null 2>&1; then
+            ref=origin/main
+          else
+            git fetch "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" main >/dev/null
+            ref=FETCH_HEAD
+          fi
+          set +e
+          result="$(python3 -I "$RUNNER_TEMP/control/check-builder-test-lock.py" \
+            --workdir "$GITHUB_WORKSPACE" \
+            --main-ref "$ref" \
+            --fingerprint-script "$RUNNER_TEMP/control/fingerprint.py" \
+            --runner-temp "$RUNNER_TEMP" 2>"$RUNNER_TEMP/deps-lock.err")"
+          rc=$?
+          set -e
+          cat "$RUNNER_TEMP/deps-lock.err" >&2
+          if [ -n "$result" ]; then
+            echo "受控自测依赖锁校验结果：$result"
+          fi
+          if [ "$rc" -ne 0 ]; then
+            echo "deps_lock_blocked=true" >> "$GITHUB_OUTPUT"
+            reason="$(printf '%s' "$result" | python3 -I -c 'import json,re,sys; d=json.load(sys.stdin); r=str(d.get("reason") or "") if isinstance(d, dict) else ""; print(r if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", r) else "")' 2>/dev/null || true)"
+            [ -n "$reason" ] && echo "deps_lock_reason=${reason}" >> "$GITHUB_OUTPUT"
+            echo "::error::受控自测依赖锁校验失败，已在启动 Builder 前中止（见上方 DEPENDENCY_LOCK_ERROR）" >&2
+            exit 1
+          fi
 
       - name: 运行 Builder 原地修订（${{ needs.prepare.outputs.builder }}，${{ needs.prepare.outputs.phase }}）
         id: agent
@@ -1661,11 +1770,14 @@ jobs:
              needs.archive.outputs.auto_resume_exhausted == 'true' ||
              needs.build.outputs.login == 'true' || needs.build.outputs.quota == 'true' ||
              needs.build.outputs.admission_failed == 'true' || needs.build.outputs.selftest_blocked == 'true' ||
+             needs.build.outputs.deps_lock_blocked == 'true' ||
              needs.ci-fix.outputs.login == 'true' || needs.ci-fix.outputs.quota == 'true' ||
              needs.ci-fix.outputs.admission_failed == 'true' || needs.ci-fix.outputs.selftest_blocked == 'true' ||
+             needs.ci-fix.outputs.deps_lock_blocked == 'true' ||
              needs.review.outputs.login == 'true' || needs.review.outputs.quota == 'true' ||
              needs.revise.outputs.login == 'true' || needs.revise.outputs.quota == 'true' ||
-             needs.revise.outputs.admission_failed == 'true' || needs.revise.outputs.selftest_blocked == 'true'))) }}
+             needs.revise.outputs.admission_failed == 'true' || needs.revise.outputs.selftest_blocked == 'true' ||
+             needs.revise.outputs.deps_lock_blocked == 'true'))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 8
     permissions:
@@ -1713,11 +1825,15 @@ jobs:
           BUILD_ADMISSION_FAILED: ${{ needs.build.outputs.admission_failed }}
           BUILD_ADMISSION_REASON: ${{ needs.build.outputs.admission_reason }}
           BUILD_SELFTEST_BLOCKED: ${{ needs.build.outputs.selftest_blocked }}
+          BUILD_DEPS_LOCK_BLOCKED: ${{ needs.build.outputs.deps_lock_blocked }}
+          BUILD_DEPS_LOCK_REASON: ${{ needs.build.outputs.deps_lock_reason }}
           CIFIX_LOGIN: ${{ needs.ci-fix.outputs.login }}
           CIFIX_QUOTA: ${{ needs.ci-fix.outputs.quota }}
           CIFIX_ADMISSION_FAILED: ${{ needs.ci-fix.outputs.admission_failed }}
           CIFIX_ADMISSION_REASON: ${{ needs.ci-fix.outputs.admission_reason }}
           CIFIX_SELFTEST_BLOCKED: ${{ needs.ci-fix.outputs.selftest_blocked }}
+          CIFIX_DEPS_LOCK_BLOCKED: ${{ needs.ci-fix.outputs.deps_lock_blocked }}
+          CIFIX_DEPS_LOCK_REASON: ${{ needs.ci-fix.outputs.deps_lock_reason }}
           REVIEW_LOGIN: ${{ needs.review.outputs.login }}
           REVIEW_QUOTA: ${{ needs.review.outputs.quota }}
           REVISE_LOGIN: ${{ needs.revise.outputs.login }}
@@ -1725,6 +1841,8 @@ jobs:
           REVISE_ADMISSION_FAILED: ${{ needs.revise.outputs.admission_failed }}
           REVISE_ADMISSION_REASON: ${{ needs.revise.outputs.admission_reason }}
           REVISE_SELFTEST_BLOCKED: ${{ needs.revise.outputs.selftest_blocked }}
+          REVISE_DEPS_LOCK_BLOCKED: ${{ needs.revise.outputs.deps_lock_blocked }}
+          REVISE_DEPS_LOCK_REASON: ${{ needs.revise.outputs.deps_lock_reason }}
         run: |
           set -euo pipefail
           notify() {
@@ -1753,6 +1871,11 @@ jobs:
             notify builder_test_admission_failed build ${reason_args[@]+"${reason_args[@]}"}
           fi
           if [ "$BUILD_SELFTEST_BLOCKED" = "true" ]; then notify builder_selftest_blocked build; fi
+          if [ "$BUILD_DEPS_LOCK_BLOCKED" = "true" ]; then
+            reason_args=()
+            [ -n "$BUILD_DEPS_LOCK_REASON" ] && reason_args=(--reason "$BUILD_DEPS_LOCK_REASON")
+            notify builder_deps_lock_blocked build ${reason_args[@]+"${reason_args[@]}"}
+          fi
           if [ "$CIFIX_LOGIN" = "true" ]; then notify login_required revise; fi
           if [ "$CIFIX_QUOTA" = "true" ]; then notify quota_exhausted revise; fi
           if [ "$CIFIX_ADMISSION_FAILED" = "true" ]; then
@@ -1761,6 +1884,11 @@ jobs:
             notify builder_test_admission_failed revise ${reason_args[@]+"${reason_args[@]}"}
           fi
           if [ "$CIFIX_SELFTEST_BLOCKED" = "true" ]; then notify builder_selftest_blocked revise; fi
+          if [ "$CIFIX_DEPS_LOCK_BLOCKED" = "true" ]; then
+            reason_args=()
+            [ -n "$CIFIX_DEPS_LOCK_REASON" ] && reason_args=(--reason "$CIFIX_DEPS_LOCK_REASON")
+            notify builder_deps_lock_blocked revise ${reason_args[@]+"${reason_args[@]}"}
+          fi
           if [ "$REVIEW_LOGIN" = "true" ]; then notify login_required review; fi
           if [ "$REVIEW_QUOTA" = "true" ]; then notify quota_exhausted review; fi
           if [ "$REVISE_LOGIN" = "true" ]; then notify login_required revise; fi
@@ -1771,3 +1899,8 @@ jobs:
             notify builder_test_admission_failed revise ${reason_args[@]+"${reason_args[@]}"}
           fi
           if [ "$REVISE_SELFTEST_BLOCKED" = "true" ]; then notify builder_selftest_blocked revise; fi
+          if [ "$REVISE_DEPS_LOCK_BLOCKED" = "true" ]; then
+            reason_args=()
+            [ -n "$REVISE_DEPS_LOCK_REASON" ] && reason_args=(--reason "$REVISE_DEPS_LOCK_REASON")
+            notify builder_deps_lock_blocked revise ${reason_args[@]+"${reason_args[@]}"}
+          fi

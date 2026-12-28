@@ -239,5 +239,31 @@ test('自测准入阻断与必测拦截通知：无 PushPlus 时仍评论、脱�
   });
   assert.equal(blocked, true);
   assert.match(comments[2], /缺少最终快照的隔离自测回执，补丁已阻止导出/);
+
+  const lockBlocked = await notifyAutomation({
+    api,
+    kind: 'builder_deps_lock_blocked',
+    issue: 332,
+    phase: 'code',
+    stage: 'build',
+    runId: '52260667305',
+    reason: 'lock_behind_main',
+    notifier: null,
+  });
+  assert.equal(lockBlocked, true);
+  assert.match(comments[3], /受控自测依赖锁与主干不一致，已中止启动 Builder.*（原因：`lock_behind_main`）/);
+  assert.match(comments[3], /\.github\/test-image\.lock/);
+  assert.match(comments[3], /actions\/runs\/52260667305/);
+  const lockDuplicate = await notifyAutomation({
+    api,
+    kind: 'builder_deps_lock_blocked',
+    issue: 332,
+    phase: 'code',
+    stage: 'build',
+    runId: '52260667305',
+    reason: 'lock_behind_main',
+    notifier: null,
+  });
+  assert.equal(lockDuplicate, false);
 });
 

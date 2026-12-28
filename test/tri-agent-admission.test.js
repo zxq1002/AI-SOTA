@@ -673,6 +673,8 @@ test('tri-agent-dev.yml 与 dev.md：条件工具提示词渲染及受控接入�
   assert.match(workflow, /EXPECTED_START_SHA: \$\{\{ needs\.prepare\.outputs\.expected_start_sha \}\}/);
   assert.match(workflow, /运行 Builder 原地修订（\$\{\{ needs\.prepare\.outputs\.builder \}\}，\$\{\{ needs\.prepare\.outputs\.phase \}\}）/);
   assert.match(workflow, /scripts\/ci\/builder-test-session\.py/);
+  assert.match(workflow, /scripts\/ci\/check-builder-test-lock\.py/);
+  assert.match(workflow, /scripts\/builder-test\/fingerprint\.py/);
   assert.match(workflow, /git show "\$ref:scripts\/ci\/builder-test-session\.py" > "\$RUNNER_TEMP\/control\/builder-test-session\.py"/);
   assert.match(workflow, /--builder-test-stage build/);
   assert.match(workflow, /--builder-test-stage revise/);
@@ -699,13 +701,26 @@ test('tri-agent-dev.yml 与 dev.md：条件工具提示词渲染及受控接入�
     assert.match(job, /admission_aborted/, stage);
     assert.match(job, /admission_failed: \$\{\{ steps\.agent\.outputs\.admission_failed \}\}/, stage);
     assert.match(job, /selftest_blocked: \$\{\{ steps\.export\.outputs\.selftest_blocked \}\}/, stage);
+    // 启动 Builder 前先做受控自测依赖锁三方预检，锁与主干不一致时快速失败
+    const preflightIdx = job.indexOf('校验受控自测依赖锁与主干指纹');
+    const agentIdx = job.indexOf('id: agent');
+    assert.ok(preflightIdx > 0 && preflightIdx < agentIdx, `${stage} 依赖锁预检必须先于 Builder 执行`);
+    assert.match(job, /if: steps\.render\.outputs\.test_mode == 'enabled'/, stage);
+    assert.match(job, /check-builder-test-lock\.py/, stage);
+    assert.match(job, /--fingerprint-script/, stage);
+    assert.match(job, /deps_lock_blocked: \$\{\{ steps\.deps_lock\.outputs\.deps_lock_blocked \}\}/, stage);
+    assert.match(job, /deps_lock_reason: \$\{\{ steps\.deps_lock\.outputs\.deps_lock_reason \}\}/, stage);
   }
   assert.match(notifyJob, /needs\.build\.outputs\.admission_failed == 'true'/);
   assert.match(notifyJob, /needs\.build\.outputs\.selftest_blocked == 'true'/);
+  assert.match(notifyJob, /needs\.build\.outputs\.deps_lock_blocked == 'true'/);
   assert.match(notifyJob, /needs\.ci-fix\.outputs\.admission_failed == 'true'/);
+  assert.match(notifyJob, /needs\.ci-fix\.outputs\.deps_lock_blocked == 'true'/);
   assert.match(notifyJob, /needs\.revise\.outputs\.admission_failed == 'true'/);
+  assert.match(notifyJob, /needs\.revise\.outputs\.deps_lock_blocked == 'true'/);
   assert.match(notifyJob, /notify builder_test_admission_failed/);
   assert.match(notifyJob, /notify builder_selftest_blocked/);
+  assert.match(notifyJob, /notify builder_deps_lock_blocked/);
   assert.doesNotMatch(reviewJob, /--builder-test-stage/);
 
   // 首期保留 build / revise / ci-fix 三处宿主依赖安装（跳过生命周期脚本），容器自测只复用镜像内依赖

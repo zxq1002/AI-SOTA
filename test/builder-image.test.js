@@ -481,6 +481,70 @@ test('锁文件格式校验与三方一致性比较（含防假绿场景）', (t
   assert.equal(JSON.parse(missingRes.stdout).status, 'LOCK_UNAVAILABLE');
 });
 
+test('受控自测依赖锁预检：启动 Builder 前识别 lock_behind_main 与未合入依赖漂移', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'ai-sota-lock-preflight-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const repo = join(dir, 'repo');
+  mkdirSync(repo, { recursive: true });
+  copyFingerprintInputs(repo);
+
+  const baseHash = runPy(['compute', '--root', repo]).stdout.trim();
+  const lockPath = join(repo, '.github/test-image.lock');
+  mkdirSync(dirname(lockPath), { recursive: true });
+  writeFileSync(lockPath, `IMAGE_DIGEST=ghcr.io/zxq1002/ai-sota-test@sha256:${'a'.repeat(64)}\nDEPS_HASH=${baseHash}\n`);
+
+  const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
+  const git = (...args) => {
+    const res = spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8', env: gitEnv });
+    assert.equal(res.status, 0, `git ${args.join(' ')}: ${res.stderr}`);
+    return res.stdout;
+  };
+  git('init', '-q', '--template=', '-b', 'main');
+  git('config', 'user.name', 'Lock Preflight Test');
+  git('config', 'user.email', 'fixture@example.invalid');
+  git('add', '-A');
+  git('commit', '-q', '--no-verify', '-m', 'baseline');
+
+  const scriptPath = join(ROOT, 'scripts', 'ci', 'check-builder-test-lock.py');
+  const runCheck = () => spawnSync('python3', [
+    '-I', '-B', scriptPath,
+    '--workdir', repo,
+    '--main-ref', 'HEAD',
+    '--fingerprint-script', FINGERPRINT_SCRIPT,
+  ], { encoding: 'utf8' });
+
+  const okRes = runCheck();
+  assert.equal(okRes.status, 0, okRes.stderr);
+  assert.deepEqual(
+    { status: JSON.parse(okRes.stdout).status, deps_hash: JSON.parse(okRes.stdout).deps_hash },
+    { status: 'MATCH', deps_hash: baseHash },
+  );
+
+  // 当前工作快照依赖漂移（主干与锁一致，但分支含未合入依赖变更）必须启动前失败
+  const pkgPath = join(repo, 'package.json');
+  const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+  pkg.scripts.lock_probe = 'echo probe';
+  writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n');
+  const driftRes = runCheck();
+  assert.equal(driftRes.status, 2);
+  assert.equal(JSON.parse(driftRes.stdout).reason, 'unmerged_dependency_change');
+  assert.match(driftRes.stderr, /unmerged_dependency_change/);
+  assert.match(driftRes.stderr, /Builder 未启动/);
+  assert.match(driftRes.stderr, /frozen_deps_hash=/);
+  git('checkout', '--', 'package.json');
+
+  // 主干锁落后于主干依赖指纹（lock_behind_main）必须启动前失败
+  writeFileSync(lockPath, `IMAGE_DIGEST=ghcr.io/zxq1002/ai-sota-test@sha256:${'b'.repeat(64)}\nDEPS_HASH=${'b'.repeat(64)}\n`);
+  git('add', '.github/test-image.lock');
+  git('commit', '-q', '--no-verify', '-m', 'stale lock');
+  const behindRes = runCheck();
+  assert.equal(behindRes.status, 2);
+  assert.equal(JSON.parse(behindRes.stdout).reason, 'lock_behind_main');
+  assert.match(behindRes.stderr, /lock_behind_main/);
+  assert.match(behindRes.stderr, /lock_deps_hash=bbbb/);
+  assert.match(behindRes.stderr, /Builder 未启动/);
+});
+
 test('workflow 触发路径与 fingerprint 输入集合严格相等且遵循受控构建约束', () => {
   const manifestRes = runPy(['manifest']);
   assert.equal(manifestRes.status, 0, manifestRes.stderr);

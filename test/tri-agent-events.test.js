@@ -945,3 +945,62 @@ test('自测摘要区分准入降级、零调用和超时后的末次成功，�
   assert.match(render({ status: 'ok', calls: 8, pass_count: 7, timeout_count: 1, pending_count: 1,
     verify_snapshot: 'MATCH', last_category: 'PASS' }), /超时 1 次.*待复核 1 项.*末次快照=匹配.*pass=7/);
 });
+
+test('工作流脚本级回归：依赖锁预检失败时写出 deps_lock_blocked/reason，三个 Builder Job 布局一致', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-deps-preflight-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const work = join(dir, 'work');
+  mkdirSync(work, { recursive: true });
+  const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
+  for (const args of [
+    ['init', '-q', '--template=', '-b', 'main'],
+    ['config', 'user.name', 'Preflight Fixture'],
+    ['config', 'user.email', 'fixture@example.invalid'],
+    ['commit', '-q', '--no-verify', '--allow-empty', '-m', 'baseline'],
+    ['update-ref', 'refs/remotes/origin/main', 'HEAD'],
+  ]) {
+    const res = spawnSync('git', ['-C', work, ...args], { encoding: 'utf8', env: gitEnv });
+    assert.equal(res.status, 0, res.stderr);
+  }
+
+  const devWf = loadYaml(readFileSync(join(REPO_ROOT, '.github/workflows/tri-agent-dev.yml'), 'utf8'));
+  const stub = `import json, sys
+print(json.dumps({"status": "DEPENDENCY_MISMATCH", "reason": "lock_behind_main"}))
+print("DEPENDENCY_LOCK_ERROR: lock_behind_main（Builder 未启动）", file=sys.stderr)
+sys.exit(2)
+`;
+  for (const [jobName, scriptRel, fingerprintRel] of [
+    ['build', 'control/scripts/ci/check-builder-test-lock.py', 'control/scripts/builder-test/fingerprint.py'],
+    ['ci-fix', 'control/check-builder-test-lock.py', 'control/fingerprint.py'],
+    ['revise', 'control/check-builder-test-lock.py', 'control/fingerprint.py'],
+  ]) {
+    const step = devWf.jobs[jobName].steps.find((s) => s.name === '校验受控自测依赖锁与主干指纹');
+    assert.ok(step, `${jobName} 缺少依赖锁预检步骤`);
+    const runnerTemp = join(dir, `rt-${jobName}`);
+    mkdirSync(join(runnerTemp, 'control'), { recursive: true });
+    const checkAbs = join(runnerTemp, scriptRel);
+    const fingerprintAbs = join(runnerTemp, fingerprintRel);
+    mkdirSync(join(checkAbs, '..'), { recursive: true });
+    mkdirSync(join(fingerprintAbs, '..'), { recursive: true });
+    writeFileSync(checkAbs, stub);
+    writeFileSync(fingerprintAbs, '# stub\n');
+    const outFile = join(dir, `out-${jobName}`);
+    writeFileSync(outFile, '');
+    const run = spawnSync('bash', ['-eo', 'pipefail', '-c', step.run], {
+      cwd: work,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        RUNNER_TEMP: runnerTemp,
+        GITHUB_WORKSPACE: work,
+        GITHUB_OUTPUT: outFile,
+        GITHUB_REPOSITORY: 'zxq1002/AI-SOTA',
+        GH_TOKEN: 'test-token',
+      },
+    });
+    assert.equal(run.status, 1, `${jobName}: ${run.stderr}`);
+    assert.match(run.stderr, /DEPENDENCY_LOCK_ERROR: lock_behind_main/);
+    assert.match(run.stderr, /::error::受控自测依赖锁校验失败/);
+    assert.equal(readFileSync(outFile, 'utf8'), 'deps_lock_blocked=true\ndeps_lock_reason=lock_behind_main\n');
+  }
+});
