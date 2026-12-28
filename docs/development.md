@@ -1,6 +1,6 @@
 # 本地开发
 
-> 版本 v1.79.0 · 更新日期 2026-12-23 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.87.0 · 更新日期 2026-12-28 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 本地运行、测试与代码结构。提交前的敏感信息检查见[安全与敏感信息 §3](security.md#3-代码仓库与敏感信息)。
 
@@ -34,7 +34,7 @@ src/
   db.js                  SQLite 与迁移
   services/store.js      业务核心：报告、版本、待审稿、规则、令牌、会话、审计、备份
   services/report-publish.js 报告解读格式规约、围栏配对检查与统一发布/建稿服务
-  services/report-read.js 报告 MCP 公开报告只读检索服务：参数校验、公开隔离、白名单 DTO、目录/章节读取与 Unicode 续读
+  services/report-read.js 公开报告只读检索服务（报告 MCP 与执行器 r1 内部只读路由共用）：参数校验、公开隔离、白名单 DTO、可选稳定 `excludeReportId`、目录/章节读取与 Unicode 续读
   services/topics.js     议题：申请、校验、访问码、审批、排队、领取、执行器上报与前台显示开关
   services/briefings.js  动态来源、系列协议与凭据权限、简报接收、扫描、幂等、发布与独立版本生命周期
   services/briefing-oauth.js  MCP OAuth、公共／Basic 机密客户端、令牌范围、受信回调、刷新轮换（公开客户端）／滑动续期（机密客户端）与恢复失效
@@ -42,7 +42,7 @@ src/
   routes/briefings.js    简报前台与后台管理
   routes/briefing-ingest.js  独立 HTTP／MCP 接收、认证与限流
   routes/briefing-oauth.js  OAuth 发现、注册、令牌和后台确认
-  routes/topics.js       议题路由：前台 /topics、后台 /admin/topics、执行器内部接口 /internal/worker/*
+  routes/topics.js       议题路由：前台 /topics、后台 /admin/topics、执行器内部接口 /internal/worker/*（含只读 /internal/worker/reports/*）
   content/group.js       AI 讨论组介绍内容（关于页、首页要点、讨论引擎仓库链接）
   lib/
     markdown.js          Markdown 渲染与白名单过滤
@@ -67,6 +67,7 @@ src/
 public/                  样式（css/）、前端脚本（js/）、标志、字体（fonts/）、分享图（img/og-cover.png）、关于页视频与封面（media/）；vendor/ 为构建时拷贝的 mermaid
 cli/                     本地发布命令 publish.sh / publish.mjs（零依赖）
 discuss/                 讨论组执行器 worker.py（Python 3 标准库）及其单元测试 test_worker.py；
+                         test_site_reports.py 覆盖 r1 站内公开报告回环代理、配额、不可信边界/CLI 输出、快照/私有登记、真实 HTTP 降级、多用户目录权限与终审护栏，并纳入 test/worker-python.test.js 聚合入口；
                          discussion-group.lock 固定已验证的讨论组提交，test_discussion_compat.py 与 fixtures/ 为接口兼容测试
 deploy/                  deploy.sh、discuss-setup.sh（执行器安装）、agent-launch.sh（模型身份启动器）、docker-compose.yml、配置模板
 scripts/                 vendor.mjs（拷贝 mermaid）、check-sensitive.mjs（提交前检查）、check-public-url.mjs（部署时校验 PUBLIC_URL）、
@@ -74,6 +75,7 @@ scripts/                 vendor.mjs（拷贝 mermaid）、check-sensitive.mjs（
                          builder-test/（Dockerfile、fingerprint.py、ai-sota-test、ai-sota-test.socket、ai-sota-test@.service、diagnostics.py、mcp.py：Builder 隔离自测共享测试镜像、宿主受控入口与 stdio MCP）
 test/                    node:test 测试；worker.test.js 驱动执行器全流程；discuss-isolation.sh 为 UID 隔离集成测试；
                          report-mcp-read.test.js 覆盖 `/mcp/reports` 只读检索工具、公开隔离、章节读取、图片策略、分类限流与 schema；
+                         topics.test.js 另覆盖 `/internal/worker/reports/*` 鉴权、公开隔离、隐藏历史搜索隔离、参数白名单、截断上限、按稳定报告 ID 排除自引与真实重提代次透传；
                          check-sensitive.test.js 校验项目文档白名单与 .gitignore 一致；
                          builder-image.test.js、builder-runner.test.js、builder-mcp.test.js 与 run-agent.test.js 校验测试镜像指纹、宿主准入/隔离回收、MCP 协议边界及 OpenCode/Codex/Antigravity ACP 会话桥接与回退
 docs/                    项目文档（入口与导航见根目录 README.md，更新历史见 CHANGELOG.md）

@@ -6,7 +6,7 @@ import { now } from '../db.js';
 import { BUILTIN_RULES } from '../lib/rules-builtin.js';
 import { compileRulesDetailed, scan, applyDecisions, summarize, validatePattern, ACTIONS } from '../lib/scanner.js';
 import { extractMeta, slugify, suggestTags } from '../lib/meta.js';
-import { renderMarkdown, RENDER_REV } from '../lib/markdown.js';
+import { renderMarkdown, RENDER_REV, extractMarkdownSection } from '../lib/markdown.js';
 import { parseTerms } from '../lib/doc-history.js';
 import { sha256, hashPassword, newToken } from '../lib/auth.js';
 import { setCategories, categories, getCategory, normCategory, fallbackCategory, KEY_RE } from '../lib/categories.js';
@@ -33,6 +33,11 @@ export { normCategory } from '../lib/categories.js';
 export const REPORT_PASSWORD_MIN = 8;
 export const ADMIN_PASSWORD_MIN = 10;
 export const STATUS_LABEL = { draft: '未上架', published: '已上架', unpublished: '已下架' };
+
+// 内部可见正文搜索的有界候选批次；供测试核对批量读取上限。
+export const VISIBLE_SEARCH_BATCH_SIZE = 20;
+// 当前页行对象上的不可枚举可见正文缓存，供 snippet 复用，避免再次解析 Markdown。
+export const VISIBLE_SEARCH_TEXT = Symbol('visibleSearchText');
 
 // 操作记录分页：默认 50 条，存储层硬上限 200 条，避免无上限查询
 export const AUDIT_DEFAULT_PAGE_SIZE = 50;
@@ -66,6 +71,16 @@ function checkReportPassword(pw) {
 
 function likeEscape(s) {
   return String(s).replace(/[\\%_]/g, (c) => '\\' + c);
+}
+
+// 与 report-read.js 的 parseToc 同口径解析持久化 versions.toc，用于版本目录校准。
+function parseVisibleToc(raw) {
+  let parsed;
+  try { parsed = JSON.parse(raw || '[]'); } catch { parsed = []; }
+  if (!Array.isArray(parsed)) return [];
+  return parsed
+    .filter((entry) => entry && typeof entry.id === 'string' && typeof entry.text === 'string' && Number.isInteger(entry.level))
+    .map((entry) => ({ level: entry.level, id: entry.id, text: entry.text }));
 }
 
 function pageInteger(value, fallback) {
@@ -789,6 +804,10 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15, onReportMu
     const p = {};
     if (opts.publicOnly) where.push("r.status = 'published' AND r.visibility = 'public'");
     if (opts.status) { where.push('r.status = :status'); p.status = opts.status; }
+    if (Number.isSafeInteger(opts.excludeReportId) && opts.excludeReportId > 0) {
+      where.push('r.id != :excludeReportId');
+      p.excludeReportId = opts.excludeReportId;
+    }
     const cat = normCategory(opts.category);
     if (cat) { where.push('r.category = :category'); p.category = cat; }
     if (opts.tag) { where.push("(',' || r.tags || ',') LIKE :tag ESCAPE '\\'"); p.tag = `%,${likeEscape(opts.tag)},%`; }
@@ -817,11 +836,104 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15, onReportMu
       : 'r.updated_at DESC, r.id DESC';
   }
 
+  // 供内部执行器检索使用：只匹配前台可见正文（与 getReport 共用版本目录校准与更新历史隐藏规则），不改变原始 content。
+  function visibleContentForSearch(report, content, toc, globalHistory = null) {
+    const raw = String(content ?? '');
+    if (!raw) return '';
+    try {
+      const visible = extractMarkdownSection(raw, {
+        title: report?.title || '',
+        hideHistory: true,
+        history: historyOptions(report, globalHistory),
+        expectedToc: parseVisibleToc(toc),
+      }).content;
+      return visible.replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, ' ');
+    } catch {
+      // 解析失败时拒绝回退原文，避免隐藏历史或损坏文档绕过可见性规则。
+      return '';
+    }
+  }
+
+  function listReportsByVisibleContent(opts) {
+    const terms = [...new Set(String(opts.q || '').trim().toLowerCase().split(/\s+/).filter(Boolean).slice(0, 5))];
+    // 保留 SQL 关键词条件作为候选预筛，但只执行一次并按既有顺序取得轻量候选 ID；
+    // 随后按固定批次读取对应正文与目录，避免每批重复整库筛选/排序或一次性载入全部正文。
+    const { whereSql, params } = reportFilter(opts);
+    const pageSize = Math.min(pageInteger(opts.pageSize, 20), 2000);
+    const requested = pageInteger(opts.page, 1);
+    const clampPage = opts.clampPage !== false;
+    const globalHistory = historyRules();
+    const attachVisible = (row, visible) => {
+      Object.defineProperty(row, VISIBLE_SEARCH_TEXT, { value: visible, enumerable: false, configurable: true });
+    };
+    const candidateIds = db.all(`SELECT r.id AS id
+      FROM reports r LEFT JOIN versions v ON v.id = r.current_version_id
+      ${whereSql} ORDER BY ${reportOrder(opts)}`, params).map((row) => row.id);
+    let total = 0;
+    let currentPageRows = [];
+    let lastPageRows = [];
+    for (let offset = 0; offset < candidateIds.length; offset += VISIBLE_SEARCH_BATCH_SIZE) {
+      const ids = candidateIds.slice(offset, offset + VISIBLE_SEARCH_BATCH_SIZE);
+      const placeholders = ids.map((_, index) => `:id${index}`).join(', ');
+      const idParams = Object.fromEntries(ids.map((id, index) => [`id${index}`, id]));
+      const batch = db.all(`SELECT ${REPORT_COLS}, v.content AS search_content, v.toc AS search_toc
+        FROM reports r LEFT JOIN versions v ON v.id = r.current_version_id
+        WHERE r.id IN (${placeholders})`, idParams);
+      const rowsById = new Map(batch.map((row) => [row.id, row]));
+      for (const id of ids) {
+        const row = rowsById.get(id);
+        if (!row) continue;
+        const content = row.search_content;
+        const toc = row.search_toc;
+        delete row.search_content;
+        delete row.search_toc;
+        const metaText = [row.title || '', row.summary || '', row.tags || ''].join('\n').toLowerCase();
+        const missing = terms.filter((term) => !metaText.includes(term));
+        let visible = null;
+        if (missing.length) {
+          visible = visibleContentForSearch(row, content, toc, globalHistory);
+          const haystack = metaText + '\n' + visible.toLowerCase();
+          if (!terms.every((term) => haystack.includes(term))) continue;
+          attachVisible(row, visible);
+        }
+        total += 1;
+        if ((total - 1) % pageSize === 0) lastPageRows = [];
+        const pageOfRow = Math.floor((total - 1) / pageSize) + 1;
+        if (pageOfRow === requested) {
+          if (visible === null) {
+            visible = visibleContentForSearch(row, content, toc, globalHistory);
+            attachVisible(row, visible);
+          }
+          currentPageRows.push(row);
+        }
+        lastPageRows.push(row);
+      }
+    }
+    const pages = Math.max(1, Math.ceil(total / pageSize));
+    const page = clampPage ? Math.min(requested, pages) : requested;
+    let rows;
+    if (clampPage && requested > pages) {
+      rows = lastPageRows;
+      for (const row of rows) {
+        if (row[VISIBLE_SEARCH_TEXT] === undefined) {
+          const version = row.current_version_id ? getVersionById(row.current_version_id) : null;
+          attachVisible(row, version ? visibleContentForSearch(row, version.content, version.toc, globalHistory) : '');
+        }
+      }
+    } else if (!clampPage && (total === 0 || requested > pages)) {
+      rows = [];
+    } else {
+      rows = currentPageRows;
+    }
+    return { rows, total, page, pageSize, pages };
+  }
+
   /**
    * 报告列表
-   * opts: { publicOnly, status, category, tag, q, page, pageSize, since, timeBasis, clampPage }
+   * opts: { publicOnly, status, category, tag, q, page, pageSize, since, timeBasis, clampPage, visibleContentOnly }
    */
   function listReports(opts = {}) {
+    if (opts.visibleContentOnly) return listReportsByVisibleContent(opts);
     const { whereSql, params } = reportFilter(opts);
     const pageSize = Math.min(pageInteger(opts.pageSize, 20), 2000);
     const total = db.get(`SELECT COUNT(*) AS n FROM reports r LEFT JOIN versions v ON v.id = r.current_version_id ${whereSql}`, params).n;
@@ -848,14 +960,26 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15, onReportMu
     return map;
   }
 
-  // 若查询命中正文，优先选取能解释最多查询词的片段
-  function snippet(reportId, q) {
+  // 若查询命中正文，优先选取能解释最多查询词的片段；内部检索可只使用前台可见正文
+  function snippet(reportId, q, { visibleContentOnly = false, visibleText } = {}) {
     const terms = [...new Set(String(q || '').trim().toLowerCase().split(/\s+/).filter(Boolean).slice(0, 5))];
     if (!terms.length) return '';
-    const row = db.get('SELECT v.content FROM reports r JOIN versions v ON v.id = r.current_version_id WHERE r.id = :id', { id: reportId });
-    if (!row) return '';
-    // 内联图片载荷不参与检索与片段展示，避免 base64 乱码污染搜索结果。
-    const text = String(row.content).replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, ' ');
+    let text;
+    if (visibleContentOnly) {
+      if (typeof visibleText === 'string') {
+        text = visibleText;
+      } else {
+        const report = getReport(reportId);
+        const version = report ? getVersionById(report.current_version_id) : null;
+        if (!version) return '';
+        text = visibleContentForSearch(report, version.content, version.toc);
+      }
+    } else {
+      const row = db.get('SELECT v.content FROM reports r JOIN versions v ON v.id = r.current_version_id WHERE r.id = :id', { id: reportId });
+      if (!row) return '';
+      // 内联图片载荷不参与检索与片段展示，避免 base64 乱码污染搜索结果。
+      text = String(row.content).replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, ' ');
+    }
     const content = text.toLowerCase();
     let best = null;
     for (const term of terms) {
@@ -1049,8 +1173,8 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15, onReportMu
     try { const v = JSON.parse(report?.history_hide || '[]'); return Array.isArray(v) ? v : []; } catch { return []; }
   }
   // 某篇报告的识别规则：全局词表加本篇补充隐藏的标题；report 为空时只用全局词表（待审预览、议题结果）
-  function historyOptions(report) {
-    const g = historyRules();
+  function historyOptions(report, rules = null) {
+    const g = rules || historyRules();
     return { hide: [...g.hide, ...reportHistoryHide(report)], keep: g.keep, mode: report?.history_mode || 'auto' };
   }
   // 存储的 HTML 供前台阅读：按识别规则隐藏版本与更新历史章节，原文 content 保持不变。

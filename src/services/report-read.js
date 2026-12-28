@@ -1,7 +1,7 @@
 // 报告 MCP 公开报告只读检索服务：
 // 复用 store 的公开过滤、搜索、分组与片段能力，以及 markdown.js / inline-images.js 的
 // 同一解析链路，统一完成参数校验、白名单 DTO、版本一致性、紧急禁图、章节截取与字符续读。
-import { normCategory } from './store.js';
+import { normCategory, VISIBLE_SEARCH_TEXT } from './store.js';
 import { extractMarkdownSection } from '../lib/markdown.js';
 import { inspectMarkdownInlineImages } from '../lib/inline-images.js';
 
@@ -26,6 +26,11 @@ function defaultFail(status, code, message, rpcCode = -32000, data) {
 
 function failer(deps) {
   return typeof deps?.fail === 'function' ? deps.fail : defaultFail;
+}
+
+function excludeReportIdOf(deps) {
+  const value = deps?.excludeReportId;
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
 }
 
 function asArgs(args, fail) {
@@ -111,7 +116,7 @@ function groupView(origin, group) {
   return { slug: group.slug, title: group.title, url: groupUrl(origin, group.slug) };
 }
 
-function summaryItem(store, row, origin, groupMap, { query, includeSnippet = false } = {}) {
+function summaryItem(store, row, origin, groupMap, { query, includeSnippet = false, visibleContentOnly = false } = {}) {
   const group = row.group_id ? groupMap.get(row.group_id) : null;
   return {
     slug: row.slug,
@@ -124,7 +129,12 @@ function summaryItem(store, row, origin, groupMap, { query, includeSnippet = fal
     current_version: currentVersion(row),
     words: row.cur_words ?? 0,
     ...(group ? { group: groupView(origin, group) } : {}),
-    ...(includeSnippet ? { snippet: store.snippet(row.id, query) } : {}),
+    ...(includeSnippet ? {
+      snippet: store.snippet(row.id, query, {
+        visibleContentOnly,
+        ...(visibleContentOnly && row[VISIBLE_SEARCH_TEXT] !== undefined ? { visibleText: row[VISIBLE_SEARCH_TEXT] } : {}),
+      }),
+    } : {}),
     url: publicUrl(origin, row.slug),
   };
 }
@@ -159,11 +169,15 @@ export function searchReports(deps, args = {}) {
   const category = categoryArg(input, fail);
   const tag = tagArg(input, fail);
   const { page, limit } = pageArgs(input, fail);
+  const excludeReportId = excludeReportIdOf(deps);
+  const visibleContentOnly = deps?.visibleContentOnly === true;
   const result = store.listReports({
     publicOnly: true, q: query, category, tag, page, pageSize: limit, clampPage: false,
+    ...(excludeReportId !== null ? { excludeReportId } : {}),
+    ...(visibleContentOnly ? { visibleContentOnly: true } : {}),
   });
   const groupMap = store.getGroupsByIds(result.rows.map((row) => row.group_id).filter(Boolean));
-  const items = result.rows.map((row) => summaryItem(store, row, origin, groupMap, { query, includeSnippet: true }));
+  const items = result.rows.map((row) => summaryItem(store, row, origin, groupMap, { query, includeSnippet: true, visibleContentOnly }));
   return pageResult(result, limit, items);
 }
 
@@ -196,8 +210,12 @@ export function getReportOutline(deps, args = {}) {
   const input = asArgs(args, fail);
   rejectUnknown(input, ['slug'], fail);
   const slug = requiredString(input, 'slug', MAX_SLUG_LENGTH, fail);
+  const excludeReportId = excludeReportIdOf(deps);
   const row = store.getReportBySlug(slug);
   if (!row || row.status !== 'published' || row.visibility !== 'public' || !row.current_version_id) {
+    fail(404, 'not_found', 'Report not found');
+  }
+  if (excludeReportId !== null && row.id === excludeReportId) {
     fail(404, 'not_found', 'Report not found');
   }
   const version = store.getVersionById(row.current_version_id);
@@ -206,7 +224,7 @@ export function getReportOutline(deps, args = {}) {
   const group = row.group_id ? groupMap.get(row.group_id) : null;
   const related = row.group_id
     ? store.groupMembers(row.group_id, { publicOnly: true })
-      .filter((member) => member.id !== row.id && member.status === 'published' && member.visibility === 'public')
+      .filter((member) => member.id !== row.id && member.id !== excludeReportId && member.status === 'published' && member.visibility === 'public')
       .map((member) => ({
         slug: member.slug,
         title: member.title,
@@ -252,8 +270,12 @@ export function getReport(deps, args = {}) {
     min: 1, max: HARD_MAX_CHARS, fallback: DEFAULT_MAX_CHARS, clamp: true,
   }, fail);
 
+  const excludeReportId = excludeReportIdOf(deps);
   const row = store.getReportBySlug(slug);
   if (!row || row.status !== 'published' || row.visibility !== 'public' || !row.current_version_id) {
+    fail(404, 'not_found', 'Report not found');
+  }
+  if (excludeReportId !== null && row.id === excludeReportId) {
     fail(404, 'not_found', 'Report not found');
   }
   const version = store.getVersionById(row.current_version_id);
