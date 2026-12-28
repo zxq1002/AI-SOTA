@@ -65,6 +65,7 @@ DEFAULT_DEPS_DIR = Path("/opt/ai-sota-deps")
 DEFAULT_PATH = "/usr/local/bin:/usr/bin:/bin"
 DEFAULT_NODE_BIN = "/usr/local/bin/node"
 DEFAULT_PYTHON_BIN = sys.executable
+DEFAULT_CGROUP_DIR = Path("/sys/fs/cgroup")
 
 ALLOWED_OPS = frozenset({"js-check", "py-check", "test-file", "test-all"})
 INTERNAL_TIMEOUTS = {"js-check": 30, "py-check": 30, "test-file": 180, "test-all": 1200}
@@ -232,11 +233,11 @@ def _build_clean_env(tmp_dir: Path, *, path_env: str = DEFAULT_PATH) -> dict[str
     }
 
 
-def _log_cgroup_peaks() -> None:
+def _log_cgroup_peaks(cgroup_dir: Path = DEFAULT_CGROUP_DIR) -> None:
     """尽最大努力读取当前容器 cgroup v2 资源峰值，便于校准 2C/1G 主机上限。"""
     metrics = []
     for name in ("memory.peak", "memory.swap.peak", "pids.peak"):
-        p = Path("/sys/fs/cgroup") / name
+        p = cgroup_dir / name
         try:
             if p.is_file():
                 metrics.append(f"{name}={p.read_text(encoding='utf-8').strip()}")
@@ -244,6 +245,46 @@ def _log_cgroup_peaks() -> None:
             pass
     if metrics:
         print(f"[builder-test] cgroup {' '.join(metrics)}", file=sys.stderr)
+
+
+def _read_memory_events(cgroup_dir: Path = DEFAULT_CGROUP_DIR) -> dict[str, int]:
+    """读取当前容器 cgroup v2 memory.events 事件计数；不可读时返回空字典。"""
+    events: dict[str, int] = {}
+    p = cgroup_dir / "memory.events"
+    try:
+        text = p.read_text(encoding='utf-8')
+    except OSError:
+        return events
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].isdigit():
+            events[parts[0]] = int(parts[1])
+    return events
+
+
+def _log_oom_diagnosis(op: str, rc: int, cgroup_dir: Path = DEFAULT_CGROUP_DIR) -> None:
+    """test-all 失败时结合 memory.events 输出 OOM 诊断，避免只看到无上下文的 'test failed'。"""
+    if op != "test-all" or rc == 0:
+        return
+    events = _read_memory_events(cgroup_dir)
+    if events:
+        fields = ("oom", "oom_kill", "oom_group_kill", "max")
+        summary = " ".join(f"{name}={events[name]}" for name in fields if name in events)
+        print(f"[builder-test] cgroup memory.events {summary}".rstrip(), file=sys.stderr)
+    oom_kills = events.get("oom_kill", 0) + events.get("oom_group_kill", 0)
+    if rc == 137 or oom_kills > 0:
+        if oom_kills > 0:
+            detail = (
+                f"检测到 cgroup OOM 终止事件 oom_kill={events.get('oom_kill', 0)} "
+                f"oom_group_kill={events.get('oom_group_kill', 0)}"
+            )
+        else:
+            detail = "退出码 137（SIGKILL），但 memory.events 未记录 OOM 终止事件"
+        print(
+            f"CONTAINER_RUN_ERROR: {op} 疑似内存耗尽被 OOM 终止（{detail}）；"
+            "子进程被内核杀死时测试文件往往只显示 'test failed'，请检查常驻进程清理或容器内存限额",
+            file=sys.stderr,
+        )
 
 
 def _run_checked(argv: list[str], cwd: Path, env: dict[str, str]) -> None:
@@ -374,9 +415,10 @@ def run_operation(
         return 124
     if op == "test-all":
         _log_cgroup_peaks()
-    if rc < 0:
-        return 128 + abs(rc)
-    return rc
+    return_code = 128 + abs(rc) if rc < 0 else rc
+    if op == "test-all":
+        _log_oom_diagnosis(op, return_code)
+    return return_code
 
 
 def main(argv: list[str] | None = None) -> int:

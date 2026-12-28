@@ -481,6 +481,70 @@ test('锁文件格式校验与三方一致性比较（含防假绿场景）', (t
   assert.equal(JSON.parse(missingRes.stdout).status, 'LOCK_UNAVAILABLE');
 });
 
+test('受控自测依赖锁预检：启动 Builder 前识别 lock_behind_main 与未合入依赖漂移', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'ai-sota-lock-preflight-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const repo = join(dir, 'repo');
+  mkdirSync(repo, { recursive: true });
+  copyFingerprintInputs(repo);
+
+  const baseHash = runPy(['compute', '--root', repo]).stdout.trim();
+  const lockPath = join(repo, '.github/test-image.lock');
+  mkdirSync(dirname(lockPath), { recursive: true });
+  writeFileSync(lockPath, `IMAGE_DIGEST=ghcr.io/zxq1002/ai-sota-test@sha256:${'a'.repeat(64)}\nDEPS_HASH=${baseHash}\n`);
+
+  const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
+  const git = (...args) => {
+    const res = spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8', env: gitEnv });
+    assert.equal(res.status, 0, `git ${args.join(' ')}: ${res.stderr}`);
+    return res.stdout;
+  };
+  git('init', '-q', '--template=', '-b', 'main');
+  git('config', 'user.name', 'Lock Preflight Test');
+  git('config', 'user.email', 'fixture@example.invalid');
+  git('add', '-A');
+  git('commit', '-q', '--no-verify', '-m', 'baseline');
+
+  const scriptPath = join(ROOT, 'scripts', 'ci', 'check-builder-test-lock.py');
+  const runCheck = () => spawnSync('python3', [
+    '-I', '-B', scriptPath,
+    '--workdir', repo,
+    '--main-ref', 'HEAD',
+    '--fingerprint-script', FINGERPRINT_SCRIPT,
+  ], { encoding: 'utf8' });
+
+  const okRes = runCheck();
+  assert.equal(okRes.status, 0, okRes.stderr);
+  assert.deepEqual(
+    { status: JSON.parse(okRes.stdout).status, deps_hash: JSON.parse(okRes.stdout).deps_hash },
+    { status: 'MATCH', deps_hash: baseHash },
+  );
+
+  // 当前工作快照依赖漂移（主干与锁一致，但分支含未合入依赖变更）必须启动前失败
+  const pkgPath = join(repo, 'package.json');
+  const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+  pkg.scripts.lock_probe = 'echo probe';
+  writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n');
+  const driftRes = runCheck();
+  assert.equal(driftRes.status, 2);
+  assert.equal(JSON.parse(driftRes.stdout).reason, 'unmerged_dependency_change');
+  assert.match(driftRes.stderr, /unmerged_dependency_change/);
+  assert.match(driftRes.stderr, /Builder 未启动/);
+  assert.match(driftRes.stderr, /frozen_deps_hash=/);
+  git('checkout', '--', 'package.json');
+
+  // 主干锁落后于主干依赖指纹（lock_behind_main）必须启动前失败
+  writeFileSync(lockPath, `IMAGE_DIGEST=ghcr.io/zxq1002/ai-sota-test@sha256:${'b'.repeat(64)}\nDEPS_HASH=${'b'.repeat(64)}\n`);
+  git('add', '.github/test-image.lock');
+  git('commit', '-q', '--no-verify', '-m', 'stale lock');
+  const behindRes = runCheck();
+  assert.equal(behindRes.status, 2);
+  assert.equal(JSON.parse(behindRes.stdout).reason, 'lock_behind_main');
+  assert.match(behindRes.stderr, /lock_behind_main/);
+  assert.match(behindRes.stderr, /lock_deps_hash=bbbb/);
+  assert.match(behindRes.stderr, /Builder 未启动/);
+});
+
 test('workflow 触发路径与 fingerprint 输入集合严格相等且遵循受控构建约束', () => {
   const manifestRes = runPy(['manifest']);
   assert.equal(manifestRes.status, 0, manifestRes.stderr);
@@ -806,4 +870,42 @@ sys.exit(0 if rc == 124 else 1)
     { encoding: 'utf8' },
   );
   assert.notEqual(pyLinkRes.status, 0, 'discuss/ 符号链接测试文件必须被拒绝');
+
+  // 8. test-all 失败时读取 memory.events 的 oom_kill 并输出明确 OOM 诊断
+  const cgroupDir = join(dir, 'cgroup');
+  mkdirSync(cgroupDir, { recursive: true });
+  writeFileSync(join(cgroupDir, 'memory.events'), 'low 0\nhigh 0\nmax 17\noom 2\noom_kill 1\noom_group_kill 0\n');
+  const oomProbe = `
+import importlib.util, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("crun", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+events = mod._read_memory_events(Path(sys.argv[2]))
+assert events.get("oom_kill") == 1 and events.get("max") == 17, events
+mod._log_oom_diagnosis(sys.argv[3], int(sys.argv[4]), Path(sys.argv[2]))
+`;
+  const runOomProbe = (op, rc) =>
+    spawnSync('python3', ['-I', '-B', '-c', oomProbe, scriptPath, cgroupDir, op, String(rc)], { encoding: 'utf8' });
+  const oomRes = runOomProbe('test-all', 1);
+  assert.equal(oomRes.status, 0, oomRes.stderr);
+  assert.match(oomRes.stderr, /\[builder-test\] cgroup memory\.events .*oom_kill=1/);
+  assert.match(oomRes.stderr, /CONTAINER_RUN_ERROR: test-all 疑似内存耗尽被 OOM 终止/);
+  assert.equal(runOomProbe('test-all', 0).stderr, '', 'test-all 成功时不输出 OOM 诊断');
+  assert.equal(runOomProbe('test-file', 1).stderr, '', '仅 test-all 失败时输出 OOM 诊断');
+
+  const noOomCgroup = join(dir, 'cgroup-no-oom');
+  mkdirSync(noOomCgroup, { recursive: true });
+  writeFileSync(join(noOomCgroup, 'memory.events'), 'max 0\noom_kill 0\noom_group_kill 0\n');
+  const sigkillProbe = `
+import importlib.util, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("crun", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+mod._log_oom_diagnosis("test-all", 137, Path(sys.argv[2]))
+`;
+  const sigkillRes = spawnSync('python3', ['-I', '-B', '-c', sigkillProbe, scriptPath, noOomCgroup], { encoding: 'utf8' });
+  assert.equal(sigkillRes.status, 0, sigkillRes.stderr);
+  assert.match(sigkillRes.stderr, /退出码 137（SIGKILL），但 memory\.events 未记录 OOM 终止事件/);
 });
