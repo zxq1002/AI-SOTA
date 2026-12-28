@@ -690,10 +690,22 @@ test('tri-agent-dev.yml 与 dev.md：条件工具提示词渲染及受控接入�
   // ci-fix 复用隔离自测，review 不得开启本地测试注入
   const ciFixJob = workflow.slice(workflow.indexOf('\n  ci-fix:'), workflow.indexOf('\n  publish-ci-fix:'));
   const reviewJob = workflow.slice(workflow.indexOf('\n  review:'), workflow.indexOf('\n  archive:'));
+  const notifyJob = workflow.slice(workflow.indexOf('\n  notify-stalled:'));
   assert.match(ciFixJob, /--builder-test-stage ci-fix/);
   for (const [job, stage] of [[buildJob, 'build'], [reviseJob, 'revise'], [ciFixJob, 'ci-fix']]) {
     assert.match(job, new RegExp("git add -A\\s+python3 -I .*--check-required " + stage + " .*\\s+git diff --cached --binary"));
+    assert.match(job, /\[ -S "\/run\/ai-sota-test\/control\.sock" \] \|\| \[ -f "\/usr\/local\/lib\/ai-sota-test\/mcp\.py" \]/, stage);
+    assert.match(job, /--builder-test-require-admission/, stage);
+    assert.match(job, /admission_aborted/, stage);
+    assert.match(job, /admission_failed: \$\{\{ steps\.agent\.outputs\.admission_failed \}\}/, stage);
+    assert.match(job, /selftest_blocked: \$\{\{ steps\.export\.outputs\.selftest_blocked \}\}/, stage);
   }
+  assert.match(notifyJob, /needs\.build\.outputs\.admission_failed == 'true'/);
+  assert.match(notifyJob, /needs\.build\.outputs\.selftest_blocked == 'true'/);
+  assert.match(notifyJob, /needs\.ci-fix\.outputs\.admission_failed == 'true'/);
+  assert.match(notifyJob, /needs\.revise\.outputs\.admission_failed == 'true'/);
+  assert.match(notifyJob, /notify builder_test_admission_failed/);
+  assert.match(notifyJob, /notify builder_selftest_blocked/);
   assert.doesNotMatch(reviewJob, /--builder-test-stage/);
 
   // 首期保留 build / revise / ci-fix 三处宿主依赖安装（跳过生命周期脚本），容器自测只复用镜像内依赖

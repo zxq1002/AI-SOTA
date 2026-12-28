@@ -188,6 +188,9 @@ jobs:
     outputs:
       login: ${{ steps.agent.outputs.login }}
       quota: ${{ steps.agent.outputs.quota }}
+      admission_failed: ${{ steps.agent.outputs.admission_failed }}
+      admission_reason: ${{ steps.agent.outputs.admission_reason }}
+      selftest_blocked: ${{ steps.export.outputs.selftest_blocked }}
     if: needs.prepare.result == 'success' && needs.prepare.outputs.action != 'review_pr'
     runs-on: [self-hosted, ai-sota-agent]
     timeout-minutes: 120
@@ -280,8 +283,8 @@ jobs:
           extra=()
           [ -f ".tri-agent/revision-request.json" ] && extra+=(--revision ".tri-agent/revision-request.json")
           test_mode="disabled"
-          # 三家 Builder 均支持会话级受控 MCP 注入（Antigravity 按方案 §4.6 增补走 agy acp 会话路径，
-          # 入口未就绪或握手被拒时由 run-agent.sh 回退原 --print 路径）；review/设计阶段保持关闭。
+          # 三家 Builder 均支持会话级受控 MCP 注入（Antigravity 按方案 §4.6 增补走 agy acp 会话路径）；
+          # 当控制套接字或 mcp.py 任一存在（或渲染已启用）时开启严格准入，握手被拒或入口异常以退出码 12 提前阻断，仅两者均未安装时保留兼容路径；review/设计阶段保持关闭。
           if [ "$PHASE" = "code" ] \
              && { [ "$BUILDER" = "opencode" ] || [ "$BUILDER" = "codex" ] || [ "$BUILDER" = "antigravity" ]; } \
              && [ -S "/run/ai-sota-test/control.sock" ] && [ -f "/usr/local/lib/ai-sota-test/mcp.py" ]; then
@@ -300,13 +303,18 @@ jobs:
         env:
           BUILDER: ${{ needs.prepare.outputs.builder }}
           PHASE: ${{ needs.prepare.outputs.phase }}
+          TEST_MODE: ${{ steps.render.outputs.test_mode }}
         run: |
           started_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ || true)
           started=$SECONDS
           code=0
+          rm -f "${RUNNER_TEMP}/builder-selftest-stats.json" 2>/dev/null || true
           extra_args=()
           if [ "$PHASE" = "code" ] && { [ "$BUILDER" = "opencode" ] || [ "$BUILDER" = "codex" ] || [ "$BUILDER" = "antigravity" ]; }; then
             extra_args+=(--builder-test-stage build --builder-test-phase "$PHASE" --builder-test-run-id "$GITHUB_RUN_ID" --builder-test-run-attempt "${GITHUB_RUN_ATTEMPT:-1}" --builder-test-stats-out "${RUNNER_TEMP}/builder-selftest-stats.json")
+            if [ "${TEST_MODE:-disabled}" = "enabled" ] || [ -S "/run/ai-sota-test/control.sock" ] || [ -f "/usr/local/lib/ai-sota-test/mcp.py" ]; then
+              extra_args+=(--builder-test-require-admission)
+            fi
           fi
           bash "$RUNNER_TEMP/control/run-agent.sh" "$BUILDER" builder ".tri-agent/prompt.md" "$GITHUB_WORKSPACE" ".tri-agent/builder.out" ${extra_args[@]+"${extra_args[@]}"} || code=$?
           duration_ms=$(( (SECONDS - started) * 1000 ))
@@ -319,6 +327,14 @@ jobs:
           } 2>/dev/null || echo "::warning::写入 build 计时文件失败（已降级忽略）" >&2
           if [ "$code" -eq 10 ]; then echo "login=true" >> "$GITHUB_OUTPUT"; fi
           if [ "$code" -eq 11 ]; then echo "quota=true" >> "$GITHUB_OUTPUT"; fi
+          if [ "$code" -eq 12 ] && [ "$PHASE" = "code" ] && [ -f "$RUNNER_TEMP/builder-selftest-stats.json" ] && command -v python3 >/dev/null 2>&1; then
+            reason=$(python3 -I -c 'import json,re,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); ok=(isinstance(d, dict) and d.get("phase")=="code" and d.get("status")=="fallback_plain" and d.get("admission_aborted") is True); r=str(d.get("fallback_reason") or ""); print(("1:" + (r if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", r) else "")) if ok else "")' "$RUNNER_TEMP/builder-selftest-stats.json" 2>/dev/null || true)
+            if [ "${reason#1:}" != "$reason" ]; then
+              echo "admission_failed=true" >> "$GITHUB_OUTPUT"
+              val="${reason#1:}"
+              [ -n "$val" ] && echo "admission_reason=${val}" >> "$GITHUB_OUTPUT"
+            fi
+          fi
           exit "$code"
 
       - name: 断言 Builder 未自行提交
@@ -330,10 +346,11 @@ jobs:
           }
 
       - name: 导出待发布补丁
+        id: export
         run: |
           set -euo pipefail
           git add -A
-          python3 -I "$RUNNER_TEMP/control/scripts/ci/builder-test-session.py" --check-required build "$RUNNER_TEMP/builder-selftest-stats.json"
+          python3 -I "$RUNNER_TEMP/control/scripts/ci/builder-test-session.py" --check-required build "$RUNNER_TEMP/builder-selftest-stats.json" || { echo "selftest_blocked=true" >> "$GITHUB_OUTPUT"; exit 1; }
           git diff --cached --binary > .tri-agent/change.patch
           if [ ! -s .tri-agent/change.patch ]; then
             awk '/^NO_CHANGES_REASON:[[:space:]]*/ { reason = length($0) <= 2048 ? $0 : "" } END { print reason }' \
@@ -577,6 +594,9 @@ jobs:
     outputs:
       login: ${{ steps.agent.outputs.login }}
       quota: ${{ steps.agent.outputs.quota }}
+      admission_failed: ${{ steps.agent.outputs.admission_failed }}
+      admission_reason: ${{ steps.agent.outputs.admission_reason }}
+      selftest_blocked: ${{ steps.export.outputs.selftest_blocked }}
       base_sha: ${{ steps.start.outputs.base_sha }}
     concurrency:
       group: tri-agent-agent-${{ github.run_id }}
@@ -656,12 +676,18 @@ jobs:
         working-directory: ${{ runner.temp }}/control
         env:
           BUILDER: ${{ needs.prepare.outputs.builder }}
+          TEST_MODE: ${{ steps.render.outputs.test_mode }}
         run: |
           started_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ || true)
           started=$SECONDS
           code=0
+          rm -f "${RUNNER_TEMP}/builder-selftest-stats.json" 2>/dev/null || true
+          extra_args=()
+          if [ "${TEST_MODE:-disabled}" = "enabled" ] || [ -S "/run/ai-sota-test/control.sock" ] || [ -f "/usr/local/lib/ai-sota-test/mcp.py" ]; then
+            extra_args+=(--builder-test-require-admission)
+          fi
           "$RUNNER_TEMP/control/run-agent.sh" "$BUILDER" builder "$GITHUB_WORKSPACE/.tri-agent/prompt.md" "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/.tri-agent/cifix.out" \
-            --builder-test-stage ci-fix --builder-test-phase code --builder-test-run-id "$GITHUB_RUN_ID" --builder-test-run-attempt "$GITHUB_RUN_ATTEMPT" --builder-test-stats-out "$RUNNER_TEMP/builder-selftest-stats.json" || code=$?
+            --builder-test-stage ci-fix --builder-test-phase code --builder-test-run-id "$GITHUB_RUN_ID" --builder-test-run-attempt "$GITHUB_RUN_ATTEMPT" --builder-test-stats-out "$RUNNER_TEMP/builder-selftest-stats.json" ${extra_args[@]+"${extra_args[@]}"} || code=$?
           duration_ms=$(( (SECONDS - started) * 1000 ))
           completed_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ || true)
           printf 'CI-Fix Builder %s 耗时：%ss（退出码 %s）\n' "$BUILDER" "$((SECONDS - started))" "$code"
@@ -672,6 +698,14 @@ jobs:
           } 2>/dev/null || echo "::warning::写入 ci-fix 计时文件失败（已降级忽略）" >&2
           if [ "$code" -eq 10 ]; then echo "login=true" >> "$GITHUB_OUTPUT"; fi
           if [ "$code" -eq 11 ]; then echo "quota=true" >> "$GITHUB_OUTPUT"; fi
+          if [ "$code" -eq 12 ] && [ -f "$RUNNER_TEMP/builder-selftest-stats.json" ] && command -v python3 >/dev/null 2>&1; then
+            reason=$(python3 -I -c 'import json,re,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); ok=(isinstance(d, dict) and d.get("status")=="fallback_plain" and d.get("admission_aborted") is True); r=str(d.get("fallback_reason") or ""); print(("1:" + (r if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", r) else "")) if ok else "")' "$RUNNER_TEMP/builder-selftest-stats.json" 2>/dev/null || true)
+            if [ "${reason#1:}" != "$reason" ]; then
+              echo "admission_failed=true" >> "$GITHUB_OUTPUT"
+              val="${reason#1:}"
+              [ -n "$val" ] && echo "admission_reason=${val}" >> "$GITHUB_OUTPUT"
+            fi
+          fi
           exit "$code"
 
       - name: 断言 Builder 未自行提交
@@ -683,10 +717,11 @@ jobs:
           }
 
       - name: 导出 CI 自修补丁
+        id: export
         run: |
           set -euo pipefail
           git add -A
-          python3 -I "$RUNNER_TEMP/control/builder-test-session.py" --check-required ci-fix "$RUNNER_TEMP/builder-selftest-stats.json"
+          python3 -I "$RUNNER_TEMP/control/builder-test-session.py" --check-required ci-fix "$RUNNER_TEMP/builder-selftest-stats.json" || { echo "selftest_blocked=true" >> "$GITHUB_OUTPUT"; exit 1; }
           git diff --cached --binary > .tri-agent/change.patch
           if [ ! -s .tri-agent/change.patch ]; then
             awk '/^NO_CHANGES_REASON:[[:space:]]*/ { reason = length($0) <= 2048 ? $0 : "" } END { print reason }' \
@@ -1269,6 +1304,9 @@ jobs:
     outputs:
       login: ${{ steps.agent.outputs.login }}
       quota: ${{ steps.agent.outputs.quota }}
+      admission_failed: ${{ steps.agent.outputs.admission_failed }}
+      admission_reason: ${{ steps.agent.outputs.admission_reason }}
+      selftest_blocked: ${{ steps.export.outputs.selftest_blocked }}
       base_sha: ${{ steps.start.outputs.base_sha }}
     concurrency:
       group: tri-agent-agent-${{ github.run_id }}
@@ -1336,8 +1374,8 @@ jobs:
           template="$RUNNER_TEMP/control/design.md"
           [ "$PHASE" = "code" ] && template="$RUNNER_TEMP/control/dev.md"
           test_mode="disabled"
-          # 三家 Builder 均支持会话级受控 MCP 注入（Antigravity 按方案 §4.6 增补走 agy acp 会话路径，
-          # 入口未就绪或握手被拒时由 run-agent.sh 回退原 --print 路径）；review/设计阶段保持关闭。
+          # 三家 Builder 均支持会话级受控 MCP 注入（Antigravity 按方案 §4.6 增补走 agy acp 会话路径）；
+          # 当控制套接字或 mcp.py 任一存在（或渲染已启用）时开启严格准入，握手被拒或入口异常以退出码 12 提前阻断，仅两者均未安装时保留兼容路径；review/设计阶段保持关闭。
           if [ "$PHASE" = "code" ] \
              && { [ "$BUILDER" = "opencode" ] || [ "$BUILDER" = "codex" ] || [ "$BUILDER" = "antigravity" ]; } \
              && [ -S "/run/ai-sota-test/control.sock" ] && [ -f "/usr/local/lib/ai-sota-test/mcp.py" ]; then
@@ -1357,13 +1395,18 @@ jobs:
         env:
           BUILDER: ${{ needs.prepare.outputs.builder }}
           PHASE: ${{ needs.prepare.outputs.phase }}
+          TEST_MODE: ${{ steps.render.outputs.test_mode }}
         run: |
           started_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ || true)
           started=$SECONDS
           code=0
+          rm -f "${RUNNER_TEMP}/builder-selftest-stats.json" 2>/dev/null || true
           extra_args=()
           if [ "$PHASE" = "code" ] && { [ "$BUILDER" = "opencode" ] || [ "$BUILDER" = "codex" ] || [ "$BUILDER" = "antigravity" ]; }; then
             extra_args+=(--builder-test-stage revise --builder-test-phase "$PHASE" --builder-test-run-id "$GITHUB_RUN_ID" --builder-test-run-attempt "${GITHUB_RUN_ATTEMPT:-1}" --builder-test-stats-out "${RUNNER_TEMP}/builder-selftest-stats.json")
+            if [ "${TEST_MODE:-disabled}" = "enabled" ] || [ -S "/run/ai-sota-test/control.sock" ] || [ -f "/usr/local/lib/ai-sota-test/mcp.py" ]; then
+              extra_args+=(--builder-test-require-admission)
+            fi
           fi
           bash "$RUNNER_TEMP/control/run-agent.sh" "$BUILDER" builder ".tri-agent/prompt.md" "$GITHUB_WORKSPACE" ".tri-agent/revise.out" ${extra_args[@]+"${extra_args[@]}"} || code=$?
           duration_ms=$(( (SECONDS - started) * 1000 ))
@@ -1376,6 +1419,14 @@ jobs:
           } 2>/dev/null || echo "::warning::写入 revise 计时文件失败（已降级忽略）" >&2
           if [ "$code" -eq 10 ]; then echo "login=true" >> "$GITHUB_OUTPUT"; fi
           if [ "$code" -eq 11 ]; then echo "quota=true" >> "$GITHUB_OUTPUT"; fi
+          if [ "$code" -eq 12 ] && [ "$PHASE" = "code" ] && [ -f "$RUNNER_TEMP/builder-selftest-stats.json" ] && command -v python3 >/dev/null 2>&1; then
+            reason=$(python3 -I -c 'import json,re,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); ok=(isinstance(d, dict) and d.get("phase")=="code" and d.get("status")=="fallback_plain" and d.get("admission_aborted") is True); r=str(d.get("fallback_reason") or ""); print(("1:" + (r if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", r) else "")) if ok else "")' "$RUNNER_TEMP/builder-selftest-stats.json" 2>/dev/null || true)
+            if [ "${reason#1:}" != "$reason" ]; then
+              echo "admission_failed=true" >> "$GITHUB_OUTPUT"
+              val="${reason#1:}"
+              [ -n "$val" ] && echo "admission_reason=${val}" >> "$GITHUB_OUTPUT"
+            fi
+          fi
           exit "$code"
 
       - name: 断言 Builder 未自行提交
@@ -1387,10 +1438,11 @@ jobs:
           }
 
       - name: 导出修订补丁
+        id: export
         run: |
           set -euo pipefail
           git add -A
-          python3 -I "$RUNNER_TEMP/control/builder-test-session.py" --check-required revise "$RUNNER_TEMP/builder-selftest-stats.json"
+          python3 -I "$RUNNER_TEMP/control/builder-test-session.py" --check-required revise "$RUNNER_TEMP/builder-selftest-stats.json" || { echo "selftest_blocked=true" >> "$GITHUB_OUTPUT"; exit 1; }
           git diff --cached --binary > .tri-agent/change.patch
           if [ ! -s .tri-agent/change.patch ]; then
             awk '/^NO_CHANGES_REASON:[[:space:]]*/ { reason = length($0) <= 2048 ? $0 : "" } END { print reason }' \
@@ -1608,9 +1660,12 @@ jobs:
              needs.archive.outputs.escalated == 'true' ||
              needs.archive.outputs.auto_resume_exhausted == 'true' ||
              needs.build.outputs.login == 'true' || needs.build.outputs.quota == 'true' ||
+             needs.build.outputs.admission_failed == 'true' || needs.build.outputs.selftest_blocked == 'true' ||
              needs.ci-fix.outputs.login == 'true' || needs.ci-fix.outputs.quota == 'true' ||
+             needs.ci-fix.outputs.admission_failed == 'true' || needs.ci-fix.outputs.selftest_blocked == 'true' ||
              needs.review.outputs.login == 'true' || needs.review.outputs.quota == 'true' ||
-             needs.revise.outputs.login == 'true' || needs.revise.outputs.quota == 'true'))) }}
+             needs.revise.outputs.login == 'true' || needs.revise.outputs.quota == 'true' ||
+             needs.revise.outputs.admission_failed == 'true' || needs.revise.outputs.selftest_blocked == 'true'))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 8
     permissions:
@@ -1655,12 +1710,21 @@ jobs:
           REVIEW_EPOCH: ${{ needs.prepare.outputs.review_epoch }}
           BUILD_LOGIN: ${{ needs.build.outputs.login }}
           BUILD_QUOTA: ${{ needs.build.outputs.quota }}
+          BUILD_ADMISSION_FAILED: ${{ needs.build.outputs.admission_failed }}
+          BUILD_ADMISSION_REASON: ${{ needs.build.outputs.admission_reason }}
+          BUILD_SELFTEST_BLOCKED: ${{ needs.build.outputs.selftest_blocked }}
           CIFIX_LOGIN: ${{ needs.ci-fix.outputs.login }}
           CIFIX_QUOTA: ${{ needs.ci-fix.outputs.quota }}
+          CIFIX_ADMISSION_FAILED: ${{ needs.ci-fix.outputs.admission_failed }}
+          CIFIX_ADMISSION_REASON: ${{ needs.ci-fix.outputs.admission_reason }}
+          CIFIX_SELFTEST_BLOCKED: ${{ needs.ci-fix.outputs.selftest_blocked }}
           REVIEW_LOGIN: ${{ needs.review.outputs.login }}
           REVIEW_QUOTA: ${{ needs.review.outputs.quota }}
           REVISE_LOGIN: ${{ needs.revise.outputs.login }}
           REVISE_QUOTA: ${{ needs.revise.outputs.quota }}
+          REVISE_ADMISSION_FAILED: ${{ needs.revise.outputs.admission_failed }}
+          REVISE_ADMISSION_REASON: ${{ needs.revise.outputs.admission_reason }}
+          REVISE_SELFTEST_BLOCKED: ${{ needs.revise.outputs.selftest_blocked }}
         run: |
           set -euo pipefail
           notify() {
@@ -1683,9 +1747,27 @@ jobs:
           if [ "$AUTO_RESUME_EXHAUSTED" = "true" ]; then notify review_resume_exhausted review --review-epoch "$REVIEW_EPOCH"; fi
           if [ "$BUILD_LOGIN" = "true" ]; then notify login_required build; fi
           if [ "$BUILD_QUOTA" = "true" ]; then notify quota_exhausted build; fi
+          if [ "$BUILD_ADMISSION_FAILED" = "true" ]; then
+            reason_args=()
+            [ -n "$BUILD_ADMISSION_REASON" ] && reason_args=(--reason "$BUILD_ADMISSION_REASON")
+            notify builder_test_admission_failed build ${reason_args[@]+"${reason_args[@]}"}
+          fi
+          if [ "$BUILD_SELFTEST_BLOCKED" = "true" ]; then notify builder_selftest_blocked build; fi
           if [ "$CIFIX_LOGIN" = "true" ]; then notify login_required revise; fi
           if [ "$CIFIX_QUOTA" = "true" ]; then notify quota_exhausted revise; fi
+          if [ "$CIFIX_ADMISSION_FAILED" = "true" ]; then
+            reason_args=()
+            [ -n "$CIFIX_ADMISSION_REASON" ] && reason_args=(--reason "$CIFIX_ADMISSION_REASON")
+            notify builder_test_admission_failed revise ${reason_args[@]+"${reason_args[@]}"}
+          fi
+          if [ "$CIFIX_SELFTEST_BLOCKED" = "true" ]; then notify builder_selftest_blocked revise; fi
           if [ "$REVIEW_LOGIN" = "true" ]; then notify login_required review; fi
           if [ "$REVIEW_QUOTA" = "true" ]; then notify quota_exhausted review; fi
           if [ "$REVISE_LOGIN" = "true" ]; then notify login_required revise; fi
           if [ "$REVISE_QUOTA" = "true" ]; then notify quota_exhausted revise; fi
+          if [ "$REVISE_ADMISSION_FAILED" = "true" ]; then
+            reason_args=()
+            [ -n "$REVISE_ADMISSION_REASON" ] && reason_args=(--reason "$REVISE_ADMISSION_REASON")
+            notify builder_test_admission_failed revise ${reason_args[@]+"${reason_args[@]}"}
+          fi
+          if [ "$REVISE_SELFTEST_BLOCKED" = "true" ]; then notify builder_selftest_blocked revise; fi
