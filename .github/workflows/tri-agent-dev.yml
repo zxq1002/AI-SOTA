@@ -652,13 +652,15 @@ jobs:
 
       - name: 运行 Builder 执行 CI 自修（${{ needs.prepare.outputs.builder }}，code）
         id: agent
+        # 只从可信控制目录启动适配器，PR 工作树作为显式输入。
+        working-directory: ${{ runner.temp }}/control
         env:
           BUILDER: ${{ needs.prepare.outputs.builder }}
         run: |
           started_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ || true)
           started=$SECONDS
           code=0
-          bash "$RUNNER_TEMP/control/run-agent.sh" "$BUILDER" builder ".tri-agent/prompt.md" "$GITHUB_WORKSPACE" ".tri-agent/cifix.out" \
+          "$RUNNER_TEMP/control/run-agent.sh" "$BUILDER" builder "$GITHUB_WORKSPACE/.tri-agent/prompt.md" "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/.tri-agent/cifix.out" \
             --builder-test-stage ci-fix --builder-test-phase code --builder-test-run-id "$GITHUB_RUN_ID" --builder-test-run-attempt "$GITHUB_RUN_ATTEMPT" --builder-test-stats-out "$RUNNER_TEMP/builder-selftest-stats.json" || code=$?
           duration_ms=$(( (SECONDS - started) * 1000 ))
           completed_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ || true)
