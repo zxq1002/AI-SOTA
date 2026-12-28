@@ -116,7 +116,7 @@ function groupView(origin, group) {
   return { slug: group.slug, title: group.title, url: groupUrl(origin, group.slug) };
 }
 
-function summaryItem(store, row, origin, groupMap, { query, includeSnippet = false } = {}) {
+function summaryItem(store, row, origin, groupMap, { query, includeSnippet = false, visibleContentOnly = false } = {}) {
   const group = row.group_id ? groupMap.get(row.group_id) : null;
   return {
     slug: row.slug,
@@ -129,7 +129,7 @@ function summaryItem(store, row, origin, groupMap, { query, includeSnippet = fal
     current_version: currentVersion(row),
     words: row.cur_words ?? 0,
     ...(group ? { group: groupView(origin, group) } : {}),
-    ...(includeSnippet ? { snippet: store.snippet(row.id, query) } : {}),
+    ...(includeSnippet ? { snippet: store.snippet(row.id, query, { visibleContentOnly }) } : {}),
     url: publicUrl(origin, row.slug),
   };
 }
@@ -165,12 +165,14 @@ export function searchReports(deps, args = {}) {
   const tag = tagArg(input, fail);
   const { page, limit } = pageArgs(input, fail);
   const excludeReportId = excludeReportIdOf(deps);
+  const visibleContentOnly = deps?.visibleContentOnly === true;
   const result = store.listReports({
     publicOnly: true, q: query, category, tag, page, pageSize: limit, clampPage: false,
     ...(excludeReportId !== null ? { excludeReportId } : {}),
+    ...(visibleContentOnly ? { visibleContentOnly: true } : {}),
   });
   const groupMap = store.getGroupsByIds(result.rows.map((row) => row.group_id).filter(Boolean));
-  const items = result.rows.map((row) => summaryItem(store, row, origin, groupMap, { query, includeSnippet: true }));
+  const items = result.rows.map((row) => summaryItem(store, row, origin, groupMap, { query, includeSnippet: true, visibleContentOnly }));
   return pageResult(result, limit, items);
 }
 

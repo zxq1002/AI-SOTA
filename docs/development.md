@@ -67,7 +67,7 @@ src/
 public/                  样式（css/）、前端脚本（js/）、标志、字体（fonts/）、分享图（img/og-cover.png）、关于页视频与封面（media/）；vendor/ 为构建时拷贝的 mermaid
 cli/                     本地发布命令 publish.sh / publish.mjs（零依赖）
 discuss/                 讨论组执行器 worker.py（Python 3 标准库）及其单元测试 test_worker.py；
-                         test_site_reports.py 覆盖 r1 站内公开报告回环代理、配额、不可信边界/快照/私有登记与终审护栏；
+                         test_site_reports.py 覆盖 r1 站内公开报告回环代理、配额、不可信边界/CLI 输出、快照/私有登记、真实 HTTP 降级、多用户目录权限与终审护栏，并纳入 test/worker-python.test.js 聚合入口；
                          discussion-group.lock 固定已验证的讨论组提交，test_discussion_compat.py 与 fixtures/ 为接口兼容测试
 deploy/                  deploy.sh、discuss-setup.sh（执行器安装）、agent-launch.sh（模型身份启动器）、docker-compose.yml、配置模板
 scripts/                 vendor.mjs（拷贝 mermaid）、check-sensitive.mjs（提交前检查）、check-public-url.mjs（部署时校验 PUBLIC_URL）、
@@ -75,7 +75,7 @@ scripts/                 vendor.mjs（拷贝 mermaid）、check-sensitive.mjs（
                          builder-test/（Dockerfile、fingerprint.py、ai-sota-test、ai-sota-test.socket、ai-sota-test@.service、diagnostics.py、mcp.py：Builder 隔离自测共享测试镜像、宿主受控入口与 stdio MCP）
 test/                    node:test 测试；worker.test.js 驱动执行器全流程；discuss-isolation.sh 为 UID 隔离集成测试；
                          report-mcp-read.test.js 覆盖 `/mcp/reports` 只读检索工具、公开隔离、章节读取、图片策略、分类限流与 schema；
-                         topics.test.js 另覆盖 `/internal/worker/reports/*` 鉴权、公开隔离、参数白名单、截断上限与按稳定报告 ID 排除自引；
+                         topics.test.js 另覆盖 `/internal/worker/reports/*` 鉴权、公开隔离、隐藏历史搜索隔离、参数白名单、截断上限、按稳定报告 ID 排除自引与真实重提代次透传；
                          check-sensitive.test.js 校验项目文档白名单与 .gitignore 一致；
                          builder-image.test.js、builder-runner.test.js、builder-mcp.test.js 与 run-agent.test.js 校验测试镜像指纹、宿主准入/隔离回收、MCP 协议边界及 OpenCode/Codex/Antigravity ACP 会话桥接与回退
 docs/                    项目文档（入口与导航见根目录 README.md，更新历史见 CHANGELOG.md）

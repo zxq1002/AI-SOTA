@@ -4299,6 +4299,15 @@ def _clean_site_report_body(value):
     return _neutralize_site_report_tags(text)
 
 
+def _site_report_plain_field(value, limit=2000):
+    """宿主输出中所有报告来源文本都先清洗，并且只放进不可信边界内。"""
+    if isinstance(value, str):
+        return _site_report_clean_meta(value, limit)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return str(value)
+    return ""
+
+
 def _sanitize_site_report_value(value, *, depth=0):
     if depth > 6:
         return ""
@@ -4450,7 +4459,17 @@ def _site_report_header_lines(meta):
 
 
 def _site_report_excerpt(meta, body_lines, first_line, snapshot_truncated):
-    lines = [f'<untrusted-site-report slug="{_site_report_attr(meta["slug"])}" version="{_site_report_attr("r" + str(meta["seq"]))}">']
+    next_text = meta["next_offset"] if meta["next_offset"] is not None else "null"
+    lines = [
+        f'<untrusted-site-report slug="{_site_report_attr(meta["slug"])}" version="{_site_report_attr("r" + str(meta["seq"]))}">',
+        f"标题：{meta['title']}",
+        f"版本号：{meta['version_text']}",
+        f"章节：{meta['section_desc']}",
+        f"公开 URL：{meta['url']}",
+        f"抓取时间（UTC）：{meta['fetched_at']}",
+        f"偏移与截断：offset={meta['offset']}, total_chars={meta['total_chars']}, "
+        f"truncated={'true' if meta['truncated'] else 'false'}, next_offset={next_text}",
+    ]
     shown = 0
     chars = 0
     omitted = False
@@ -4485,7 +4504,11 @@ def _open_site_report_dir(wd):
         fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         for index, name in enumerate(names):
-            mode = 0o770 if index == 0 else 0o750
+            is_leaf = index == len(names) - 1
+            # 顶层 debates 在生产多用户部署中归模型用户所有；与 verify_workdir_identity() 保持一致，
+            # 只要求其为目录，不要求调度器拥有；wd/sota/site-reports 仍严格校验属主。
+            owner_exempt = base == HOME and index == 0 and name == "debates"
+            mode = 0o750 if is_leaf else 0o770
             created = False
             try:
                 os.mkdir(name, mode, dir_fd=fd)
@@ -4495,21 +4518,16 @@ def _open_site_report_dir(wd):
             nfd = os.open(name, _DIR_FLAGS, dir_fd=fd)
             try:
                 st = os.fstat(nfd)
-                if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+                if not stat.S_ISDIR(st.st_mode) or (not owner_exempt and st.st_uid != os.geteuid()):
                     raise UnsafePath(f"站内报告目录属主或类型无效：{name}")
-                if index == len(names) - 1:
+                if is_leaf or created:
                     if multiuser and st.st_gid != agent_gid:
                         try:
                             os.fchown(nfd, -1, agent_gid)
                         except OSError:
-                            raise RuntimeError(f"站内报告目录属组无效：{name}") from None
-                    os.fchmod(nfd, mode)
-                elif created:
-                    if multiuser and st.st_gid != agent_gid:
-                        try:
-                            os.fchown(nfd, -1, agent_gid)
-                        except OSError:
-                            pass
+                            if is_leaf:
+                                raise RuntimeError(f"站内报告目录属组无效：{name}") from None
+                            raise RuntimeError(f"站内报告目录属组无法设置：{name}") from None
                     os.fchmod(nfd, mode)
             except BaseException:
                 os.close(nfd)
@@ -5069,17 +5087,38 @@ class SiteReportSession:
                     "slug", "title", "category", "tags", "summary", "snippet", "published_at",
                     "updated_at", "current_version", "words", "group", "url") if k in item}
                 clean_items.append(_sanitize_site_report_value(picked))
-            total = result.get("total") if type(result.get("total")) is int else len(clean_items)
-            page = result.get("page") if type(result.get("page")) is int else normalized["page"]
-            limit = result.get("limit") if type(result.get("limit")) is int else normalized["limit"]
-            search_excerpt = "<untrusted-site-report type=\"search\">\n" + "\n".join(
-                f"- {item.get('slug', '')}: {item.get('title', '')} — {item.get('summary', '')} {item.get('snippet', '')}".strip()
-                for item in clean_items[:8]
-            ) + "\n</untrusted-site-report>"
+            total = result.get("total") if type(result.get("total")) is int and result.get("total") >= 0 else len(clean_items)
+            page = result.get("page") if type(result.get("page")) is int and result.get("page") >= 1 else normalized["page"]
+            limit = result.get("limit") if type(result.get("limit")) is int and 1 <= result.get("limit") <= SITE_REPORT_SEARCH_MAX_LIMIT else normalized["limit"]
+            item_locators = []
+            for item in clean_items:
+                locator = {}
+                slug = _site_report_clean_meta(item.get("slug"), SITE_REPORT_SLUG_MAX_CHARS)
+                if slug:
+                    locator["slug"] = slug
+                url = _site_report_clean_meta(item.get("url"), 2048)
+                if url:
+                    locator["url"] = url
+                version = item.get("current_version") if isinstance(item.get("current_version"), dict) else {}
+                seq = version.get("seq")
+                if type(seq) is int and 0 <= seq <= SITE_REPORT_MAX_SAFE_INT:
+                    locator["version_seq"] = seq
+                item_locators.append(locator)
+            search_lines = []
+            for item in clean_items:
+                tags = item.get("tags") if isinstance(item.get("tags"), list) else []
+                tag_text = ", ".join(t for t in (_site_report_plain_field(x, SITE_REPORT_TAG_MAX_CHARS) for x in tags[:12]) if t)
+                search_lines.append(
+                    f"- {_site_report_plain_field(item.get('slug'), SITE_REPORT_SLUG_MAX_CHARS)}: "
+                    f"{_site_report_plain_field(item.get('title'), 300)}"
+                    f"（分类：{_site_report_plain_field(item.get('category'), SITE_REPORT_CATEGORY_MAX_CHARS)}；标签：{tag_text}）"
+                    f" — {_site_report_plain_field(item.get('summary'))} {_site_report_plain_field(item.get('snippet'))}".rstrip()
+                )
+            search_excerpt = "<untrusted-site-report type=\"search\">\n" + "\n".join(search_lines) + "\n</untrusted-site-report>"
             response = {
                 "action": "search", "ok": True, "untrusted": True, "notice": SITE_REPORT_UNTRUSTED_NOTICE,
                 "total": total, "page": page, "limit": limit, "has_more": result.get("has_more") is True,
-                "items": clean_items, "excerpt": search_excerpt,
+                "items": item_locators, "excerpt": search_excerpt,
                 "message": ("未找到匹配的站内公开报告，可跳过站内检索并继续外部一手调研。"
                             if not clean_items else
                             f"命中 {total} 篇站内公开报告（仅作背景参考，不得替代一手外部核验）。"),
@@ -5093,24 +5132,44 @@ class SiteReportSession:
             allowed = ("slug", "title", "category", "tags", "summary", "published_at", "updated_at",
                        "current_version", "words", "url", "group", "toc", "related_reports")
             clean_outline = {k: _sanitize_site_report_value(result[k]) for k in allowed if k in result}
+            slug = _site_report_clean_meta(clean_outline.get("slug") or normalized["slug"], SITE_REPORT_SLUG_MAX_CHARS)
+            url = _site_report_clean_meta(clean_outline.get("url"), 2048)
+            version = clean_outline.get("current_version") if isinstance(clean_outline.get("current_version"), dict) else {}
+            seq = version.get("seq") if type(version.get("seq")) is int and version.get("seq") >= 0 else 0
+            label = _site_report_clean_meta(version.get("label"), 80)
+            version_text = f"r{seq}（{label}）" if label else f"r{seq}"
+            tags = clean_outline.get("tags") if isinstance(clean_outline.get("tags"), list) else []
+            tag_text = ", ".join(t for t in (_site_report_plain_field(x, SITE_REPORT_TAG_MAX_CHARS) for x in tags[:12]) if t)
+            toc = clean_outline.get("toc") if isinstance(clean_outline.get("toc"), list) else []
+            related = clean_outline.get("related_reports") if isinstance(clean_outline.get("related_reports"), list) else []
             toc_lines = [
-                f"- {entry.get('text', '')}" for entry in (clean_outline.get("toc") or [])[:80]
-                if isinstance(entry, dict)
+                f"- #{_site_report_plain_field(entry.get('id'), SITE_REPORT_SLUG_MAX_CHARS)} "
+                f"{_site_report_plain_field(entry.get('text'), 500)}".rstrip()
+                for entry in toc[:80] if isinstance(entry, dict)
             ]
             related_lines = [
-                f"- {entry.get('slug', '')}: {entry.get('title', '')}"
-                for entry in (clean_outline.get("related_reports") or [])[:20]
-                if isinstance(entry, dict)
+                f"- {_site_report_plain_field(entry.get('slug'), SITE_REPORT_SLUG_MAX_CHARS)}: "
+                f"{_site_report_plain_field(entry.get('title'), 300)} "
+                f"({_site_report_plain_field(entry.get('url'), 2048)})".rstrip()
+                for entry in related[:20] if isinstance(entry, dict)
             ]
             outline_excerpt = "\n".join([
-                f'<untrusted-site-report type="outline" slug="{_site_report_attr(clean_outline.get("slug", ""))}">',
-                f"{clean_outline.get('title', '')} — {clean_outline.get('summary', '')}".strip(),
-                *toc_lines, *related_lines,
+                f'<untrusted-site-report type="outline" slug="{_site_report_attr(slug)}">',
+                f"标题：{_site_report_plain_field(clean_outline.get('title'), 300)}",
+                f"分类：{_site_report_plain_field(clean_outline.get('category'), SITE_REPORT_CATEGORY_MAX_CHARS)}；标签：{tag_text}",
+                f"版本号：{version_text}",
+                f"摘要：{_site_report_plain_field(clean_outline.get('summary'))}",
+                f"公开 URL：{url}",
+                "目录：",
+                *toc_lines,
+                "关联报告：",
+                *related_lines,
                 "</untrusted-site-report>",
             ])
             response = {
                 "action": "outline", "ok": True, "untrusted": True, "notice": SITE_REPORT_UNTRUSTED_NOTICE,
-                **clean_outline, "excerpt": outline_excerpt,
+                "slug": slug, "url": url, "toc_count": len(toc), "related_count": len(related),
+                "excerpt": outline_excerpt,
             }
             with self.lock:
                 self._check_session_locked(req_deadline)
@@ -5145,14 +5204,16 @@ class SiteReportSession:
                 })
             response = {
                 "action": "read", "ok": True, "untrusted": True, "notice": SITE_REPORT_UNTRUSTED_NOTICE,
-                **{k: _sanitize_site_report_value(result[k]) for k in (
-                    "slug", "title", "current_version", "url", "section", "section_url",
-                    "total_chars", "offset", "truncated", "next_offset") if k in result},
+                "slug": meta["slug"],
                 "path": meta["path"], "sha256": meta["sha256"], "bytes": meta["bytes"],
                 "firstContentLine": meta["firstContentLine"], "lastContentLine": meta["lastContentLine"],
-                "locator": meta["locator"], "excerpt": meta["excerpt"],
+                "locator": meta["locator"],
+                "total_chars": result.get("total_chars") if type(result.get("total_chars")) is int and result.get("total_chars") >= 0 else 0,
+                "offset": result.get("offset") if type(result.get("offset")) is int and result.get("offset") >= 0 else normalized["offset"],
+                "truncated": result.get("truncated") is True,
+                "next_offset": result.get("next_offset") if type(result.get("next_offset")) is int and result.get("next_offset") >= 0 else None,
+                "excerpt": meta["excerpt"],
             }
-            response["slug"] = response.get("slug") or meta["slug"]
             self.cache[cache_key] = json.loads(json.dumps(response))
             _safe_stat(self, "bump", "read", "succeeded")
             _safe_stat(self, "bump", "read", "snapshots")

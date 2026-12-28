@@ -2134,6 +2134,26 @@ test('执行器站内报告内部路由：鉴权、公开隔离、参数白名�
   assert.equal(tooLongSlug.json().code, 'invalid_arguments');
 
   // read：章节截取、隐藏历史、歧义、版本变化、max_chars 钳位、排除自引
+  // 内部搜索只能命中前台可见正文：仅隐藏历史命中时不得计数/分页/展示，片段也不得跨越隐藏章节
+  const hiddenOnly = await get(`/internal/worker/reports/search?query=${encodeURIComponent('隐藏历史内容')}`);
+  assert.equal(hiddenOnly.statusCode, 200);
+  assert.equal(hiddenOnly.json().total, 0);
+  assert.deepEqual(hiddenOnly.json().items, []);
+  await seedReport(app, {
+    slug: 'history-window', title: '历史窗口',
+    content: '# 历史窗口\n\n## 一、背景\n\nalpha 可见正文。\n\n## 更新历史\n\nHIDDEN_HISTORY_TOKEN 不应被搜索或片段带出。\n\n## 二、结论\n\n后续可见正文。',
+  });
+  const windowSearch = await get('/internal/worker/reports/search?query=alpha&limit=10');
+  assert.equal(windowSearch.statusCode, 200);
+  const windowItem = windowSearch.json().items.find((item) => item.slug === 'history-window');
+  assert.ok(windowItem, '可见正文仍应正常命中');
+  assert.ok(!windowItem.snippet.includes('HIDDEN_HISTORY_TOKEN'));
+  assert.ok(!windowItem.snippet.includes('更新历史'));
+  const hiddenToken = await get(`/internal/worker/reports/search?query=${encodeURIComponent('HIDDEN_HISTORY_TOKEN')}`);
+  assert.equal(hiddenToken.statusCode, 200);
+  assert.equal(hiddenToken.json().total, 0, '仅隐藏章节命中时不得计入 total');
+  assert.deepEqual(hiddenToken.json().items, []);
+
   r = await get('/internal/worker/reports/main?section=%E4%B8%80%E3%80%81%E8%83%8C%E6%99%AF&max_chars=4');
   assert.equal(r.statusCode, 200);
   body = r.json();
@@ -2235,4 +2255,21 @@ test('执行器站内报告路由：slug=search 可读且 report_review 改名�
   const siblingAll = await app.inject({ url: '/internal/worker/reports/sibling/outline', headers: worker });
   assert.deepEqual(siblingAll.json().related_reports.map((item) => item.slug), ['orig-renamed']);
   assert.ok(sibling.id);
+});
+
+test('执行器领取真实透传重提代次，重提后旧代次登记隔离仍由执行器校验', async () => {
+  const { app, sent, db } = await makeApp();
+  const { pid } = await submitVerified(app, sent, { title: '重提代次议题', email: 'resubmit@example.com' });
+  const row = topicRow(db, pid);
+  app.topics.reject(row.id, '需要收窄范围', 'admin', { allowResubmit: true });
+  const resubmitted = app.topics.resubmit(pid, { title: '重提代次议题（修订）', body: '收窄后的说明' });
+  assert.equal(resubmitted.resubmits, 1);
+  app.topics.approve(row.id, 'admin');
+  const claim = await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker });
+  assert.equal(claim.statusCode, 200);
+  assert.equal(claim.json().topic.id, row.id);
+  assert.equal(claim.json().topic.resubmits, 1, '真实领取载荷必须携带当前非负代次');
+  const info = await app.inject({ url: `/internal/worker/topics/${row.id}`, headers: worker });
+  assert.equal(info.statusCode, 200);
+  assert.equal(info.json().topic.resubmits, 1);
 });

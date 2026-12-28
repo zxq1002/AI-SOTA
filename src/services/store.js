@@ -6,7 +6,7 @@ import { now } from '../db.js';
 import { BUILTIN_RULES } from '../lib/rules-builtin.js';
 import { compileRulesDetailed, scan, applyDecisions, summarize, validatePattern, ACTIONS } from '../lib/scanner.js';
 import { extractMeta, slugify, suggestTags } from '../lib/meta.js';
-import { renderMarkdown, RENDER_REV } from '../lib/markdown.js';
+import { renderMarkdown, RENDER_REV, extractMarkdownSection } from '../lib/markdown.js';
 import { parseTerms } from '../lib/doc-history.js';
 import { sha256, hashPassword, newToken } from '../lib/auth.js';
 import { setCategories, categories, getCategory, normCategory, fallbackCategory, KEY_RE } from '../lib/categories.js';
@@ -821,11 +821,49 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15, onReportMu
       : 'r.updated_at DESC, r.id DESC';
   }
 
+  // 供内部执行器检索使用：只匹配前台可见正文（应用更新历史隐藏规则），不改变原始 content。
+  function visibleContentForSearch(report, content) {
+    const raw = String(content ?? '');
+    if (!raw) return '';
+    try {
+      const visible = extractMarkdownSection(raw, {
+        title: report?.title || '', hideHistory: true, history: historyOptions(report),
+      }).content;
+      return visible.replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, ' ');
+    } catch {
+      return raw.replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, ' ');
+    }
+  }
+
+  function listReportsByVisibleContent(opts) {
+    const terms = [...new Set(String(opts.q || '').trim().toLowerCase().split(/\s+/).filter(Boolean).slice(0, 5))];
+    const { whereSql, params } = reportFilter({ ...opts, q: '' });
+    const candidates = db.all(`SELECT ${REPORT_COLS}, v.content AS search_content FROM reports r LEFT JOIN versions v ON v.id = r.current_version_id
+      ${whereSql} ORDER BY ${reportOrder(opts)}`, params);
+    const matched = [];
+    for (const row of candidates) {
+      const visible = visibleContentForSearch(row, row.search_content);
+      delete row.search_content;
+      const haystack = [row.title || '', row.summary || '', row.tags || '', visible].join('\n').toLowerCase();
+      if (terms.every((term) => haystack.includes(term))) matched.push(row);
+    }
+    const pageSize = Math.min(pageInteger(opts.pageSize, 20), 2000);
+    const total = matched.length;
+    const pages = Math.max(1, Math.ceil(total / pageSize));
+    const requested = pageInteger(opts.page, 1);
+    const page = opts.clampPage === false ? requested : Math.min(requested, pages);
+    const rows = opts.clampPage === false && (total === 0 || page > pages)
+      ? []
+      : matched.slice((page - 1) * pageSize, page * pageSize);
+    return { rows, total, page, pageSize, pages };
+  }
+
   /**
    * 报告列表
-   * opts: { publicOnly, status, category, tag, q, page, pageSize, since, timeBasis, clampPage }
+   * opts: { publicOnly, status, category, tag, q, page, pageSize, since, timeBasis, clampPage, visibleContentOnly }
    */
   function listReports(opts = {}) {
+    if (opts.visibleContentOnly) return listReportsByVisibleContent(opts);
     const { whereSql, params } = reportFilter(opts);
     const pageSize = Math.min(pageInteger(opts.pageSize, 20), 2000);
     const total = db.get(`SELECT COUNT(*) AS n FROM reports r LEFT JOIN versions v ON v.id = r.current_version_id ${whereSql}`, params).n;
@@ -852,14 +890,22 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15, onReportMu
     return map;
   }
 
-  // 若查询命中正文，优先选取能解释最多查询词的片段
-  function snippet(reportId, q) {
+  // 若查询命中正文，优先选取能解释最多查询词的片段；内部检索可只使用前台可见正文
+  function snippet(reportId, q, { visibleContentOnly = false } = {}) {
     const terms = [...new Set(String(q || '').trim().toLowerCase().split(/\s+/).filter(Boolean).slice(0, 5))];
     if (!terms.length) return '';
-    const row = db.get('SELECT v.content FROM reports r JOIN versions v ON v.id = r.current_version_id WHERE r.id = :id', { id: reportId });
-    if (!row) return '';
-    // 内联图片载荷不参与检索与片段展示，避免 base64 乱码污染搜索结果。
-    const text = String(row.content).replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, ' ');
+    let text;
+    if (visibleContentOnly) {
+      const report = getReport(reportId);
+      const version = report ? getVersionById(report.current_version_id) : null;
+      if (!version) return '';
+      text = visibleContentForSearch(report, version.content);
+    } else {
+      const row = db.get('SELECT v.content FROM reports r JOIN versions v ON v.id = r.current_version_id WHERE r.id = :id', { id: reportId });
+      if (!row) return '';
+      // 内联图片载荷不参与检索与片段展示，避免 base64 乱码污染搜索结果。
+      text = String(row.content).replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, ' ');
+    }
     const content = text.toLowerCase();
     let best = null;
     for (const term of terms) {

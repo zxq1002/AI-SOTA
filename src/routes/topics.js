@@ -846,9 +846,10 @@ export function createTopicRoutes(d) {
       }
       return raw;
     };
-    const reportDeps = (excludeReportId) => ({
+    const reportDeps = (excludeReportId, extra = {}) => ({
       store, origin: siteOrigin || '',
       ...(excludeReportId !== null ? { excludeReportId } : {}),
+      ...extra,
     });
     const sendReportError = (reply, error) => {
       if (!error || typeof error.status !== 'number') throw error;
@@ -875,6 +876,7 @@ export function createTopicRoutes(d) {
 
       const brief = (t) => t && ({ id: t.id, publicId: t.public_id, title: t.title, body: t.body, status: t.status, workdir: t.workdir, createdAt: t.created_at, queuedAt: t.queued_at,
         reportBodyMaxWords: t.report_body_max_words, reportType: t.report_type,
+        ...(Number.isInteger(t.resubmits) && t.resubmits >= 0 ? { resubmits: t.resubmits } : {}),
         ...(t.kind && t.kind !== 'discussion' ? { kind: t.kind } : {}),
         ...(t.kind === 'report_review' ? { review: JSON.parse(t.source_snapshot), sourceReportId: t.source_report_id } : {}),
       });
@@ -1004,7 +1006,7 @@ export function createTopicRoutes(d) {
           if (q.tag !== undefined) args.tag = q.tag;
           const exclude = q.exclude_report_id !== undefined
             ? parseReportInt(q.exclude_report_id, 'exclude_report_id', { min: 1 }) : null;
-          return searchReports(reportDeps(exclude), args);
+          return searchReports(reportDeps(exclude, { visibleContentOnly: true }), args);
         } catch (error) {
           return sendReportError(reply, error);
         }

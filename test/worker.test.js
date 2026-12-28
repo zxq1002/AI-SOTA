@@ -2,6 +2,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import http from 'node:http';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, chmodSync, readFileSync, existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
@@ -90,7 +91,7 @@ test('执行器与讨论组项目的接口兼容（Python unittest）', { skip: 
 
 // 假 claude：按提示词中的阶段结果路径写出阶段结果；FAKE_FAIL_STAGE 指定的阶段不写结果（模拟失败）
 const FAKE_CLAUDE = `#!/usr/bin/env python3
-import json, os, re, sys, time
+import json, os, re, subprocess, sys, time
 args = sys.argv[1:]
 if args and args[0] == "--version":
     print("9.9.9 (Claude Code)"); sys.exit(0)
@@ -121,6 +122,29 @@ if os.environ.get("FAKE_REVIEW_CONTENT"):
     if stage == "final": assert "定稿版本号为正式版本 v1.0" not in prompt and "升第二位（v2.4）" in prompt
 log = os.path.join(os.environ["FAKE_LOG"])
 open(log, "a").write(stage + "\\n")
+site_cli_expected = os.environ.get("FAKE_SITE_REPORTS_CLI")
+if stage == "r1" and site_cli_expected:
+    settings = json.loads(args[args.index("--settings") + 1])
+    settings_env = settings.get("env", {})
+    assert "DISCUSS_WORKER_TOKEN" not in os.environ and "DISCUSS_WORKER_TOKEN" not in settings_env
+    assert "SOTA_API" not in os.environ and "SOTA_API" not in settings_env
+    child = dict(os.environ)
+    child.update(settings_env)
+    proc = subprocess.run(
+        [sys.executable, os.environ["FAKE_SITE_WORKER_PATH"], "--site-reports", "search", "alpha beta"],
+        cwd=d, env=child, capture_output=True, text=True, timeout=25,
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    payload = json.loads(proc.stdout)
+    if site_cli_expected == "empty":
+        assert payload.get("ok") is True and payload.get("total") == 0 and "未找到" in payload.get("message", ""), proc.stdout
+    elif site_cli_expected == "degraded":
+        assert payload.get("ok") is False and payload.get("degraded") is True and "跳过" in payload.get("message", ""), proc.stdout
+    else:
+        assert payload.get("ok") is True and payload.get("items"), proc.stdout
+    open(os.environ["FAKE_SITE_EVIDENCE"], "w").write(json.dumps({
+        "stdout": proc.stdout, "stderr": proc.stderr, "settings_env": settings_env,
+    }, ensure_ascii=False))
 if stage == os.environ.get("FAKE_ACTIVITY_STAGE"):
     assert args[args.index("--output-format") + 1] == "stream-json"
     settings = json.loads(args[args.index("--settings") + 1])
@@ -273,6 +297,39 @@ function stopProcess(proc) {
       resolve();
     }
   });
+}
+
+async function startApiWrapper(targetBase, reportMode, t) {
+  const target = new URL(targetBase);
+  const server = http.createServer((req, res) => {
+    if (reportMode && req.url.startsWith('/internal/worker/reports/')) {
+      res.writeHead(reportMode === 'old404' ? 404 : 500, { 'content-type': 'application/json' });
+      res.end(reportMode === 'old404' ? '{"error":"接口不存在"}' : '{"error":"内部故障"}');
+      return;
+    }
+    const upstream = http.request({
+      hostname: target.hostname,
+      port: target.port,
+      path: req.url,
+      method: req.method,
+      headers: { ...req.headers, host: target.host },
+      agent: false,
+    }, (up) => {
+      res.writeHead(up.statusCode || 502, up.headers);
+      up.pipe(res);
+    });
+    upstream.on('error', () => {
+      if (!res.headersSent) res.writeHead(502, { 'content-type': 'application/json' });
+      res.end('{"error":"proxy"}');
+    });
+    req.pipe(upstream);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => {
+    server.closeAllConnections?.();
+    server.close(resolve);
+  }));
+  return `http://127.0.0.1:${server.address().port}`;
 }
 
 function startWorker(s, extraEnv = {}) {
@@ -971,4 +1028,133 @@ test('端到端：会话偏离冻结宿主且恰好等于部署默认值时仍�
     assert.equal(host.init_model, 'claude-opus-5-5', name);
     assert.equal(host.model_verification, 'mismatch', name);
   }
+});
+
+test('端到端：假宿主经真实 CLI 与回环代理经历站内报告异常降级或空结果后完成全流程', { skip: !hasPython && '未安装 python3', timeout: 60000 }, async (t) => {
+  for (const mode of ['degraded', 'empty']) {
+    const s = await setup(`site-cli-${mode}`, t);
+    const appBase = `http://127.0.0.1:${s.app.server.address().port}`;
+    const apiBase = mode === 'degraded' ? await startApiWrapper(appBase, '500', t) : appBase;
+    const evidenceFile = join(s.home, `site-report-${mode}.json`);
+    const w = startWorker(s, {
+      SOTA_API: apiBase,
+      FAKE_SITE_REPORTS_CLI: mode,
+      FAKE_SITE_WORKER_PATH: join(ROOT, 'discuss', 'worker.py'),
+      FAKE_SITE_EVIDENCE: evidenceFile,
+    });
+    const done = await waitFor(() => s.db.get("SELECT * FROM topics WHERE id = :id AND status = 'completed'", { id: s.topicId }), 45000);
+    assert.ok(done, `${mode}: ${w.output()}`);
+    const evidence = JSON.parse(readFileSync(evidenceFile, 'utf8'));
+    const payload = JSON.parse(evidence.stdout);
+    if (mode === 'degraded') {
+      assert.equal(payload.ok, false);
+      assert.equal(payload.degraded, true);
+      assert.match(payload.message, /跳过/);
+    } else {
+      assert.equal(payload.ok, true);
+      assert.equal(payload.total, 0);
+      assert.deepEqual(payload.items, []);
+      assert.match(payload.message, /未找到/);
+    }
+    assert.equal(evidence.settings_env.DISCUSS_WORKER_TOKEN, undefined);
+    assert.equal(evidence.settings_env.SOTA_API, undefined);
+    assert.ok(!existsSync(join(s.discussHome, done.workdir, 'sota', 'site-reports')), '降级或空结果不得生成无效快照');
+    assert.ok(existsSync(join(s.discussHome, done.workdir, 'final', '测试报告-v1.0.md')), '后续阶段应正常完成');
+  }
+});
+
+test('端到端：真实领取载荷的重提代次隔离旧站内摘要，同代续做仍可读取', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async (t) => {
+  const s = await setup('site-registry-resubmit', t);
+  const row = s.db.get('SELECT * FROM topics WHERE id = :id', { id: s.topicId });
+  s.app.topics.reject(row.id, '退回修订', 'test', { allowResubmit: true });
+  const resubmitted = s.app.topics.resubmit(row.public_id, { title: `${row.title}（修订）`, body: `${row.body} 补充` });
+  assert.equal(resubmitted.resubmits, 1);
+  s.app.topics.approve(row.id, 'test');
+  const claimRes = await s.app.inject({ method: 'POST', url: '/internal/worker/claim', headers: { authorization: 'Bearer wt-e2e' } });
+  assert.equal(claimRes.statusCode, 200, claimRes.body);
+  const claim = claimRes.json();
+  assert.equal(claim.topic.id, row.id);
+  assert.equal(claim.topic.resubmits, 1, '真实领取载荷必须含重提代次');
+  const info = await s.app.inject({ url: `/internal/worker/topics/${row.id}`, headers: { authorization: 'Bearer wt-e2e' } });
+  assert.equal(info.json().topic.resubmits, 1);
+
+  const helper = join(s.home, 'site-registry-helper.py');
+  writeFileSync(helper, `import hashlib, json, os, sys
+from pathlib import Path
+sys.path.insert(0, os.path.join(os.environ["WORKER_REPO_ROOT"], "discuss"))
+import worker
+data = json.load(sys.stdin)
+wd = Path(data["wd"])
+snapshot_dir = wd / "sota" / "site-reports"
+snapshot_dir.mkdir(parents=True, exist_ok=True)
+
+def write_snapshot(text):
+    raw = text.encode("utf-8")
+    digest = hashlib.sha256(raw).hexdigest()
+    path = snapshot_dir / (digest + ".md")
+    path.write_bytes(raw)
+    path.chmod(0o440)
+    return digest, len(raw)
+
+def meta(size):
+    return {"slug": "demo", "version_seq": 1, "section_id": "", "url": "https://reports.test/r/demo",
+            "fetched_at": "2026-12-28T00:00:00.000Z", "bytes": size}
+
+if data["action"] == "register":
+    old_digest, old_size = write_snapshot("旧代快照正文\\n")
+    worker.register_site_report_snapshot(data["old_topic"], old_digest, meta(old_size))
+    old_registered = old_digest in worker.load_site_report_registry(data["old_topic"])
+    claim_loaded = worker.load_site_report_registry(data["claim_topic"])
+    old_sources = f"- 旧快照：sota/site-reports/{old_digest}.md:1\\n"
+    old_excerpt = worker.site_report_snapshot_excerpts(wd, old_sources, trusted_digests=claim_loaded)
+    old_not_adopted = old_digest not in claim_loaded and "未在当前议题的可信登记中登记" in old_excerpt and "旧代快照正文" not in old_excerpt
+    new_digest, new_size = write_snapshot("新代快照正文\\n")
+    worker.register_site_report_snapshot(data["claim_topic"], new_digest, meta(new_size))
+    new_loaded = worker.load_site_report_registry(data["claim_topic"])
+    new_sources = f"- 新快照：sota/site-reports/{new_digest}.md:1\\n"
+    new_excerpt = worker.site_report_snapshot_excerpts(wd, new_sources, trusted_digests=new_loaded)
+    new_adopted = new_digest in new_loaded and old_digest not in new_loaded and "新代快照正文" in new_excerpt
+    print(json.dumps({"old_registered": old_registered, "old_not_adopted": old_not_adopted,
+                      "new_registered": new_digest in new_loaded, "new_adopted": new_adopted,
+                      "new_digest": new_digest}, ensure_ascii=False))
+else:
+    loaded = worker.load_site_report_registry(data["claim_topic"])
+    print(json.dumps({"has_new": data["digest"] in loaded}, ensure_ascii=False))
+`);
+  const stateDir = join(s.home, '.ai-sota-worker');
+  const helperEnv = {
+    ...process.env, HOME: s.home, DISCUSS_HOME: s.discussHome,
+    WORKER_STATE_DIR: stateDir, WORKER_REPO_ROOT: ROOT,
+  };
+  const wd = join(s.home, 'registry-wd');
+  mkdirSync(wd, { recursive: true });
+  const first = spawnSync(pythonBin, [helper], {
+    cwd: ROOT, encoding: 'utf8', env: helperEnv, input: JSON.stringify({
+      action: 'register',
+      old_topic: { id: row.id, publicId: row.public_id, resubmits: 0 },
+      claim_topic: claim.topic,
+      wd,
+    }),
+  });
+  assert.equal(first.status, 0, first.stderr || first.stdout);
+  const firstResult = JSON.parse(first.stdout);
+  assert.equal(firstResult.old_registered, true);
+  assert.equal(firstResult.old_not_adopted, true, '重提后的真实领取载荷不得采纳旧代次快照登记');
+  assert.equal(firstResult.new_registered, true);
+  assert.equal(firstResult.new_adopted, true);
+
+  // 同代续做：中断/重排后再次领取仍携带 resubmits=1，可读取本代登记
+  s.app.topics.cancel(row.id, 'test');
+  s.app.topics.requeue(row.id, 'test');
+  const claim2Res = await s.app.inject({ method: 'POST', url: '/internal/worker/claim', headers: { authorization: 'Bearer wt-e2e' } });
+  assert.equal(claim2Res.statusCode, 200, claim2Res.body);
+  const claim2 = claim2Res.json();
+  assert.equal(claim2.topic.resubmits, 1);
+  const second = spawnSync(pythonBin, [helper], {
+    cwd: ROOT, encoding: 'utf8', env: helperEnv, input: JSON.stringify({
+      action: 'check', claim_topic: claim2.topic, digest: firstResult.new_digest, wd,
+    }),
+  });
+  assert.equal(second.status, 0, second.stderr || second.stdout);
+  assert.equal(JSON.parse(second.stdout).has_new, true, '同代续做仍可读取本代可信登记');
 });
