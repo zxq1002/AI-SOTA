@@ -694,7 +694,9 @@ test('tri-agent-dev.yml 与 dev.md：条件工具提示词渲染及受控接入�
   assert.match(ciFixJob, /--builder-test-stage ci-fix/);
   for (const [job, stage] of [[buildJob, 'build'], [reviseJob, 'revise'], [ciFixJob, 'ci-fix']]) {
     assert.match(job, new RegExp("git add -A\\s+python3 -I .*--check-required " + stage + " .*\\s+git diff --cached --binary"));
+    assert.match(job, /\[ -S "\/run\/ai-sota-test\/control\.sock" \] \|\| \[ -f "\/usr\/local\/lib\/ai-sota-test\/mcp\.py" \]/, stage);
     assert.match(job, /--builder-test-require-admission/, stage);
+    assert.match(job, /admission_aborted/, stage);
     assert.match(job, /admission_failed: \$\{\{ steps\.agent\.outputs\.admission_failed \}\}/, stage);
     assert.match(job, /selftest_blocked: \$\{\{ steps\.export\.outputs\.selftest_blocked \}\}/, stage);
   }

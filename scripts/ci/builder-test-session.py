@@ -1633,8 +1633,9 @@ def _fallback_stats_payload(
     run_id: int,
     run_attempt: int,
     reason: str,
+    admission_aborted: bool = False,
 ) -> dict[str, Any]:
-    return {
+    payload: dict[str, Any] = {
         "schema": 1,
         "stage": _sanitize_field(stage),
         "phase": _sanitize_field(phase),
@@ -1651,6 +1652,9 @@ def _fallback_stats_payload(
         "other_count": None,
         "by_op": {},
     }
+    if admission_aborted:
+        payload["admission_aborted"] = True
+    return payload
 
 
 def check_required_tests(stage: str, stats_path: str) -> int:
@@ -1702,7 +1706,7 @@ def _abort_admission_failure(
         stats_out,
         _fallback_stats_payload(
             stage=stage, phase=phase, run_id=run_id, run_attempt=run_attempt,
-            reason=safe_reason,
+            reason=safe_reason, admission_aborted=True,
         ),
     )
     msg = f"[builder-test] 严格准入未放行（category={safe_reason}），已中止启动 Builder：{detail}"

@@ -2581,6 +2581,224 @@ srv.close()
   assert.equal(existsSync(marker), false, '控制入口不可用且严格准入时不得启动 opencode');
   const recordedStats = JSON.parse(readFileSync(statsOut, 'utf8'));
   assert.equal(recordedStats.status, 'fallback_plain');
+  assert.equal(recordedStats.admission_aborted, true);
   assert.ok(['missing_mcp_script', 'handshake_FileNotFoundError', 'handshake_ConnectionRefusedError'].includes(recordedStats.fallback_reason), recordedStats.fallback_reason);
 });
+
+test('工作流 agent 步骤与 run-agent.sh：单组件缺失触发严格准入阻断，设计阶段与握手后 CLI 返回 12 不误报', async (t) => {
+  const SESSION_SCRIPT = new URL('../scripts/ci/builder-test-session.py', import.meta.url).pathname;
+  const WF_PATH = new URL('../.github/workflows/tri-agent-dev.yml', import.meta.url).pathname;
+  const yaml = await import('js-yaml');
+  const devWf = yaml.load(readFileSync(WF_PATH, 'utf8'));
+
+  const dir = mkdtempSync(join(tmpdir(), 'tri-p1-p2-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const home = join(dir, 'home');
+  const binDir = join(home, '.local', 'bin');
+  const work = join(dir, 'work');
+  const rtemp = join(dir, 'rtemp');
+  const controlDir = join(rtemp, 'control');
+  const scriptsCiDir = join(controlDir, 'scripts', 'ci');
+  mkdirSync(binDir, { recursive: true });
+  mkdirSync(work, { recursive: true });
+  mkdirSync(scriptsCiDir, { recursive: true });
+
+  const promptFile = join(work, '.tri-agent', 'prompt.md');
+  mkdirSync(join(work, '.tri-agent'), { recursive: true });
+  writeFileSync(promptFile, 'implement or design\n');
+
+  const marker = join(dir, 'cli-ran.txt');
+  const cliScript = join(binDir, 'opencode');
+  writeFileSync(cliScript, `#!/bin/sh\necho ran > ${JSON.stringify(marker)}\nexit "\${CLI_EXIT:-0}"\n`, { mode: 0o755 });
+
+  const sockPath = join(dir, 'control.sock');
+  const mcpPath = join(dir, 'mcp.py');
+  const sessionPatched = readFileSync(SESSION_SCRIPT, 'utf8')
+    .replace('CONTROL_SOCKET = "/run/ai-sota-test/control.sock"', `CONTROL_SOCKET = ${JSON.stringify(sockPath)}`)
+    .replace('MCP_SCRIPT = "/usr/local/lib/ai-sota-test/mcp.py"', `MCP_SCRIPT = ${JSON.stringify(mcpPath)}`);
+  writeFileSync(join(controlDir, 'builder-test-session.py'), sessionPatched);
+  writeFileSync(join(scriptsCiDir, 'builder-test-session.py'), sessionPatched);
+
+  const runAgentPatched = readFileSync(SCRIPT, 'utf8')
+    .replaceAll('/run/ai-sota-test/control.sock', sockPath)
+    .replaceAll('/usr/local/lib/ai-sota-test/mcp.py', mcpPath);
+  const runAgentCopy = join(controlDir, 'run-agent.sh');
+  writeFileSync(runAgentCopy, runAgentPatched, { mode: 0o755 });
+
+  // 1) P1：三个代码阶段 agent 步骤分别测试「仅有 socket 缺 mcp.py」与「仅有 mcp.py 缺 socket」
+  const stepSpecs = [
+    ['build', '运行 Builder（', 'build'],
+    ['ci-fix', '运行 Builder 执行 CI 自修', 'ci-fix'],
+    ['revise', '运行 Builder 原地修订', 'revise'],
+  ];
+  for (const [modeName, setupFn, expectedReason] of [
+    ['only_sock', () => {
+      rmSync(mcpPath, { force: true });
+      rmSync(sockPath, { force: true });
+      // 用 Python 在后台绑定真实 Unix socket，确保 bash `-S` 检测为真
+      const sockProc = spawnSync('python3', ['-c', `
+import socket, os, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(sys.argv[1])
+s.listen(1)
+s.close()
+`, sockPath], { encoding: 'utf8' });
+      assert.equal(sockProc.status, 0, sockProc.stderr);
+    }, 'missing_mcp_script'],
+    ['only_mcp', () => {
+      rmSync(sockPath, { force: true });
+      writeFileSync(mcpPath, '# stub\n');
+    }, 'handshake_FileNotFoundError'],
+  ]) {
+    setupFn();
+    for (const [jobName, stepPrefix] of stepSpecs) {
+      rmSync(marker, { force: true });
+      const step = devWf.jobs[jobName].steps.find((s) => s.name?.startsWith(stepPrefix));
+      assert.ok(step, jobName);
+      const stepScript = step.run
+        .replaceAll('/run/ai-sota-test/control.sock', sockPath)
+        .replaceAll('/usr/local/lib/ai-sota-test/mcp.py', mcpPath);
+      const ghOut = join(dir, `out-${modeName}-${jobName}`);
+      writeFileSync(ghOut, '');
+      const res = spawnSync('bash', ['-eo', 'pipefail', '-c', stepScript], {
+        cwd: jobName === 'ci-fix' ? controlDir : work,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          HOME: home,
+          PATH: '/usr/bin:/bin',
+          LANG: 'C',
+          RUNNER_TEMP: rtemp,
+          GITHUB_WORKSPACE: work,
+          GITHUB_OUTPUT: ghOut,
+          GITHUB_RUN_ID: '201',
+          GITHUB_RUN_ATTEMPT: '1',
+          BUILDER: 'opencode',
+          PHASE: 'code',
+          TEST_MODE: 'disabled',
+          TRI_AGENT_OPENCODE_MODEL: 'opencode-go/kimi-k3',
+          CLI_EXIT: '0',
+        },
+        timeout: 20000,
+      });
+      assert.equal(res.status, 12, `${modeName}/${jobName}: ${res.stderr}`);
+      assert.equal(existsSync(marker), false, `${modeName}/${jobName} 不得启动 CLI`);
+      const outText = readFileSync(ghOut, 'utf8');
+      assert.match(outText, /admission_failed=true/);
+      assert.match(outText, new RegExp(`admission_reason=${expectedReason}`));
+      assert.match(res.stderr, /BUILDER_TEST_ADMISSION_FAILED/);
+    }
+  }
+
+  // 2) P2 反例 A：设计阶段（PHASE=design）CLI 自身退出 12，不得误报准入失败
+  rmSync(sockPath, { force: true });
+  rmSync(mcpPath, { force: true });
+  rmSync(marker, { force: true });
+  const buildStep = devWf.jobs.build.steps.find((s) => s.name?.startsWith('运行 Builder（'));
+  const designStepScript = buildStep.run
+    .replaceAll('/run/ai-sota-test/control.sock', sockPath)
+    .replaceAll('/usr/local/lib/ai-sota-test/mcp.py', mcpPath);
+  const ghOutDesign = join(dir, 'out-design-12');
+  writeFileSync(ghOutDesign, '');
+  const designRes = spawnSync('bash', ['-eo', 'pipefail', '-c', designStepScript], {
+    cwd: work,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      HOME: home,
+      PATH: '/usr/bin:/bin',
+      LANG: 'C',
+      RUNNER_TEMP: rtemp,
+      GITHUB_WORKSPACE: work,
+      GITHUB_OUTPUT: ghOutDesign,
+      GITHUB_RUN_ID: '202',
+      GITHUB_RUN_ATTEMPT: '1',
+      BUILDER: 'opencode',
+      PHASE: 'design',
+      TEST_MODE: 'disabled',
+      TRI_AGENT_OPENCODE_MODEL: 'opencode-go/kimi-k3',
+      CLI_EXIT: '12',
+    },
+    timeout: 20000,
+  });
+  assert.equal(designRes.status, 12, designRes.stderr);
+  assert.equal(existsSync(marker), true, '设计阶段应正常启动 CLI');
+  assert.equal(readFileSync(ghOutDesign, 'utf8'), '', '设计阶段 CLI 返回 12 不得写 admission_failed');
+  assert.doesNotMatch(designRes.stderr, /BUILDER_TEST_ADMISSION_FAILED/);
+  assert.match(designRes.stderr, /执行失败（退出码 12）/);
+
+  // 3) P2 反例 B：code 阶段握手通过后，已启动的 CLI 自身返回 12，也不得误报准入失败
+  rmSync(marker, { force: true });
+  rmSync(sockPath, { force: true });
+  writeFileSync(mcpPath, '# stub\n');
+  const ghOutPostHandshake = join(dir, 'out-post-handshake-12');
+  writeFileSync(ghOutPostHandshake, '');
+  const pyHandshakeOk = `
+import json, os, socket, subprocess, threading
+sock_path = ${JSON.stringify(sockPath)}
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(4)
+stop = threading.Event()
+def serve():
+    srv.settimeout(0.1)
+    while not stop.is_set():
+        try:
+            conn, _ = srv.accept()
+        except TimeoutError:
+            continue
+        with conn:
+            while True:
+                line = b""
+                while not line.endswith(b"\\n"):
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    line += chunk
+                if not line:
+                    break
+                msg = json.loads(line.decode())
+                if msg.get("type") == "handshake":
+                    conn.sendall(b'{"type":"handshake","ok":true}\\n')
+                elif msg.get("type") == "verify_snapshot":
+                    conn.sendall(('{"type":"verify_snapshot","ok":true,"status":"MATCH","snapshot_sha256":"' + ("a"*64) + '"}\\n').encode())
+t = threading.Thread(target=serve, daemon=True)
+t.start()
+env = os.environ.copy()
+res = subprocess.run(["bash", "-eo", "pipefail", "-c", ${JSON.stringify(designStepScript)}],
+                     cwd=${JSON.stringify(work)}, env=env, text=True, capture_output=True)
+stop.set()
+srv.close()
+print(json.dumps({"returncode": res.returncode, "stderr": res.stderr}))
+`;
+  const postResRaw = spawnSync('python3', ['-I', '-B', '-c', pyHandshakeOk], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      HOME: home,
+      PATH: '/usr/bin:/bin',
+      LANG: 'C',
+      RUNNER_TEMP: rtemp,
+      GITHUB_WORKSPACE: work,
+      GITHUB_OUTPUT: ghOutPostHandshake,
+      GITHUB_RUN_ID: '203',
+      GITHUB_RUN_ATTEMPT: '1',
+      BUILDER: 'opencode',
+      PHASE: 'code',
+      TEST_MODE: 'enabled',
+      TRI_AGENT_OPENCODE_MODEL: 'opencode-go/kimi-k3',
+      CLI_EXIT: '12',
+    },
+    timeout: 20000,
+  });
+  assert.equal(postResRaw.status, 0, postResRaw.stderr);
+  const postRes = JSON.parse(postResRaw.stdout.trim());
+  assert.equal(postRes.returncode, 12, postRes.stderr);
+  assert.equal(existsSync(marker), true, '握手通过后应正常启动 CLI');
+  assert.equal(readFileSync(ghOutPostHandshake, 'utf8'), '', '握手成功后 CLI 返回 12 不得写 admission_failed');
+  assert.doesNotMatch(postRes.stderr, /BUILDER_TEST_ADMISSION_FAILED/);
+  assert.match(postRes.stderr, /执行失败（退出码 12）/);
+});
+
 

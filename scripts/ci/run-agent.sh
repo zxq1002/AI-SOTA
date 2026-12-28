@@ -156,6 +156,39 @@ resolve_builder_test_session_script() {
   return 1
 }
 
+ADMISSION_SELF_ABORTED=0
+ADMISSION_TRACK_FILE=""
+TEMP_ADMISSION_STATS=""
+if [ "$ROLE" = "builder" ] && [ "$BUILDER_TEST_REQUIRE_ADMISSION" = "1" ]; then
+  if [ -n "$BUILDER_TEST_STATS_OUT" ]; then
+    ADMISSION_TRACK_FILE="$BUILDER_TEST_STATS_OUT"
+  else
+    TEMP_ADMISSION_STATS="$(mktemp "${RUNNER_TEMP:-/tmp}/tri-admission-stats.XXXXXX" 2>/dev/null || mktemp)"
+    ADMISSION_TRACK_FILE="$TEMP_ADMISSION_STATS"
+  fi
+fi
+
+cleanup_temp_admission_stats() {
+  if [ -n "${TEMP_ADMISSION_STATS:-}" ]; then
+    rm -f "$TEMP_ADMISSION_STATS" 2>/dev/null || true
+  fi
+}
+
+write_self_admission_abort() {
+  local reason="$1"
+  local target="${BUILDER_TEST_STATS_OUT:-}"
+  [ -n "$target" ] || return 0
+  printf '{"schema":1,"status":"fallback_plain","fallback_reason":"%s","admission_aborted":true}\n' "$reason" > "$target" 2>/dev/null || true
+}
+
+admission_aborted_confirmed() {
+  [ "$ROLE" = "builder" ] || return 1
+  [ "$BUILDER_TEST_REQUIRE_ADMISSION" = "1" ] || return 1
+  [ -n "$ADMISSION_TRACK_FILE" ] && [ -f "$ADMISSION_TRACK_FILE" ] || return 1
+  command -v python3 >/dev/null 2>&1 || return 1
+  python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); sys.exit(0 if isinstance(d, dict) and d.get("status") == "fallback_plain" and d.get("admission_aborted") is True else 1)' "$ADMISSION_TRACK_FILE" 2>/dev/null
+}
+
 builder_test_session_params_ready() {
   [ "$ROLE" = "builder" ] || return 1
   [ "$BUILDER_TEST_PHASE" = "code" ] || return 1
@@ -194,7 +227,11 @@ run_codex() {
     if [ -n "$session_script" ] && { builder_test_session_ready || { [ "$BUILDER_TEST_REQUIRE_ADMISSION" = "1" ] && builder_test_session_params_ready; }; }; then
       (
         stats_args=()
-        [ -n "$BUILDER_TEST_STATS_OUT" ] && stats_args=(--stats-out "$BUILDER_TEST_STATS_OUT")
+        if [ -n "$BUILDER_TEST_STATS_OUT" ]; then
+          stats_args=(--stats-out "$BUILDER_TEST_STATS_OUT")
+        elif [ -n "$ADMISSION_TRACK_FILE" ]; then
+          stats_args=(--stats-out "$ADMISSION_TRACK_FILE")
+        fi
         require_args=()
         [ "$BUILDER_TEST_REQUIRE_ADMISSION" = "1" ] && require_args=(--require-admission)
         cd "$WORKDIR" && python3 -I "$session_script" --cli codex \
@@ -214,6 +251,12 @@ run_codex() {
       return $?
     fi
     if [ "$BUILDER_TEST_REQUIRE_ADMISSION" = "1" ]; then
+      ADMISSION_SELF_ABORTED=1
+      if [ -z "$session_script" ]; then
+        write_self_admission_abort "missing_session_script"
+      else
+        write_self_admission_abort "invalid_session_params"
+      fi
       echo "::error::BUILDER_TEST_ADMISSION_FAILED：严格准入模式下缺少受控自测会话脚本或必要运行参数，已阻止启动 Builder（codex）" >&2
       return 12
     fi
@@ -231,7 +274,11 @@ run_agy() {
     if [ -n "$session_script" ] && { builder_test_session_ready || { [ "$BUILDER_TEST_REQUIRE_ADMISSION" = "1" ] && builder_test_session_params_ready; }; }; then
       (
         stats_args=()
-        [ -n "$BUILDER_TEST_STATS_OUT" ] && stats_args=(--stats-out "$BUILDER_TEST_STATS_OUT")
+        if [ -n "$BUILDER_TEST_STATS_OUT" ]; then
+          stats_args=(--stats-out "$BUILDER_TEST_STATS_OUT")
+        elif [ -n "$ADMISSION_TRACK_FILE" ]; then
+          stats_args=(--stats-out "$ADMISSION_TRACK_FILE")
+        fi
         require_args=()
         [ "$BUILDER_TEST_REQUIRE_ADMISSION" = "1" ] && require_args=(--require-admission)
         cd "$WORKDIR" && python3 -I "$session_script" --cli antigravity \
@@ -251,6 +298,12 @@ run_agy() {
       return $?
     fi
     if [ "$BUILDER_TEST_REQUIRE_ADMISSION" = "1" ]; then
+      ADMISSION_SELF_ABORTED=1
+      if [ -z "$session_script" ]; then
+        write_self_admission_abort "missing_session_script"
+      else
+        write_self_admission_abort "invalid_session_params"
+      fi
       echo "::error::BUILDER_TEST_ADMISSION_FAILED：严格准入模式下缺少受控自测会话脚本或必要运行参数，已阻止启动 Builder（antigravity）" >&2
       return 12
     fi
@@ -344,7 +397,11 @@ run_opencode() {
     if [ -n "$session_script" ] && { builder_test_session_ready || { [ "$BUILDER_TEST_REQUIRE_ADMISSION" = "1" ] && builder_test_session_params_ready; }; }; then
       (
         stats_args=()
-        [ -n "$BUILDER_TEST_STATS_OUT" ] && stats_args=(--stats-out "$BUILDER_TEST_STATS_OUT")
+        if [ -n "$BUILDER_TEST_STATS_OUT" ]; then
+          stats_args=(--stats-out "$BUILDER_TEST_STATS_OUT")
+        elif [ -n "$ADMISSION_TRACK_FILE" ]; then
+          stats_args=(--stats-out "$ADMISSION_TRACK_FILE")
+        fi
         require_args=()
         [ "$BUILDER_TEST_REQUIRE_ADMISSION" = "1" ] && require_args=(--require-admission)
         cd "$WORKDIR" && python3 -I "$session_script" --cli opencode \
@@ -363,6 +420,12 @@ run_opencode() {
       return $?
     fi
     if [ "$BUILDER_TEST_REQUIRE_ADMISSION" = "1" ]; then
+      ADMISSION_SELF_ABORTED=1
+      if [ -z "$session_script" ]; then
+        write_self_admission_abort "missing_session_script"
+      else
+        write_self_admission_abort "invalid_session_params"
+      fi
       echo "::error::BUILDER_TEST_ADMISSION_FAILED：严格准入模式下缺少受控自测会话脚本或必要运行参数，已阻止启动 Builder（opencode）" >&2
       return 12
     fi
@@ -381,19 +444,23 @@ esac
 code=$?
 
 if [ "$code" -ne 0 ]; then
-  # 桥接层已规范化的 ACP 认证/限流/严格准入退出码直接沿用，避免日志格式变化丢失诊断。
+  # 桥接层已规范化的 ACP 认证/限流退出码直接沿用，严格准入仅在确认主动阻断时归类为 12 准入失败。
   if [ "$code" -eq 10 ]; then
+    cleanup_temp_admission_stats
     echo "AUTH_EXPIRED：${AGENT} 订阅登录态已失效，请在工作站重新登录后重试" >&2
     exit 10
   fi
   if [ "$code" -eq 11 ]; then
+    cleanup_temp_admission_stats
     echo "QUOTA_EXHAUSTED：${AGENT} 订阅窗口限流或额度耗尽，请等待恢复后重试" >&2
     exit 11
   fi
-  if [ "$code" -eq 12 ]; then
+  if [ "$code" -eq 12 ] && { [ "$ADMISSION_SELF_ABORTED" = "1" ] || admission_aborted_confirmed; }; then
+    cleanup_temp_admission_stats
     echo "BUILDER_TEST_ADMISSION_FAILED：${AGENT} 受控自测准入未放行，已阻止启动 Builder（日志：${LOG}）" >&2
     exit 12
   fi
+  cleanup_temp_admission_stats
   if [ "$AGENT" = codex ]; then
     # Codex 的日志还包含工具输出和所读源码，只用末条 CLI 错误诊断分类。
     combined="$(grep -Ei '^(error:|not logged in([[:space:].]|$))' "$LOG" | tail -n 1 || true)"
@@ -451,6 +518,8 @@ PY
   print_log_excerpt 120
   exit "$code"
 fi
+
+cleanup_temp_admission_stats
 
 if [ ! -s "$OUT" ]; then
   echo "EMPTY_OUTPUT：${AGENT}（${BIN}）退出码 0 但未产生最终输出（输出文件为空或不存在：${OUT}），日志：${LOG}" >&2

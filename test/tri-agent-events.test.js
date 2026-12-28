@@ -739,11 +739,11 @@ test('工作流脚本级回归：计时文件不可写时保留 build/ci-fix/rev
   const devWf = loadYaml(readFileSync(join(REPO_ROOT, '.github/workflows/tri-agent-dev.yml'), 'utf8'));
   const deployWf = loadYaml(readFileSync(join(REPO_ROOT, '.github/workflows/deploy.yml'), 'utf8'));
 
-  // 1) build / ci-fix / revise：把 *-timing.json 预先建为目录以触发写入失败（EISDIR），并验证退出码 10/11/12 保留
+  // 1) build / ci-fix / revise：把 *-timing.json 预先建为目录以触发写入失败（EISDIR），并验证退出码 10/11/12 保留（普通 12 不误报准入失败）
   for (const [jobName, timingName, stepPrefix, cases] of [
-    ['build', 'build-timing.json', '运行 Builder（', [[0, ''], [10, 'login=true\n'], [11, 'quota=true\n'], [12, 'admission_failed=true\n']]],
-    ['ci-fix', 'cifix-timing.json', '运行 Builder 执行 CI 自修', [[0, ''], [11, 'quota=true\n'], [12, 'admission_failed=true\n']]],
-    ['revise', 'revise-timing.json', '运行 Builder 原地修订', [[0, ''], [11, 'quota=true\n'], [12, 'admission_failed=true\n']]],
+    ['build', 'build-timing.json', '运行 Builder（', [[0, ''], [10, 'login=true\n'], [11, 'quota=true\n'], [12, '']]],
+    ['ci-fix', 'cifix-timing.json', '运行 Builder 执行 CI 自修', [[0, ''], [11, 'quota=true\n'], [12, '']]],
+    ['revise', 'revise-timing.json', '运行 Builder 原地修订', [[0, ''], [11, 'quota=true\n'], [12, '']]],
   ]) {
     const step = devWf.jobs[jobName].steps.find((s) => s.name?.startsWith(stepPrefix));
     assert.ok(step, jobName);
@@ -773,12 +773,40 @@ test('工作流脚本级回归：计时文件不可写时保留 build/ci-fix/rev
       assert.equal(readFileSync(ghOut, 'utf8'), expectedOutput, `${jobName} GITHUB_OUTPUT`);
       assert.match(finalRun.stderr, /计时文件失败（已降级忽略）/);
     }
-    // 1.1) 退出码 12 且存在 stats 文件时同时提取受限 admission_reason
+    // 1.1) 握手成功后 CLI 自身退出 12（stats.status=ok）也不得误报 admission_failed
     const statsFile = join(runnerTemp, 'builder-selftest-stats.json');
-    writeFileSync(statsFile, JSON.stringify({ status: 'fallback_plain', fallback_reason: 'WORKFLOW_DIGEST_MISMATCH' }));
+    const postHandshakeStep = step.run.replace(/rm -f "\$\{RUNNER_TEMP\}\/builder-selftest-stats\.json".*\n/, '');
+    writeFileSync(statsFile, JSON.stringify({ status: 'ok', calls: 1 }));
+    const ghOutPostHandshake = join(dir, `out-${jobName}-12-post-handshake`);
+    writeFileSync(ghOutPostHandshake, '');
+    const postHandshakeRun = spawnSync('bash', ['-eo', 'pipefail', '-c', postHandshakeStep], {
+      cwd: work,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        RUNNER_TEMP: runnerTemp,
+        GITHUB_WORKSPACE: work,
+        GITHUB_OUTPUT: ghOutPostHandshake,
+        GITHUB_RUN_ID: '100',
+        GITHUB_RUN_ATTEMPT: '1',
+        BUILDER: 'opencode',
+        PHASE: 'code',
+        AGENT_EXIT: '12',
+      },
+    });
+    assert.equal(postHandshakeRun.status, 12, postHandshakeRun.stderr);
+    assert.equal(readFileSync(ghOutPostHandshake, 'utf8'), '');
+
+    // 1.2) 仅当 stats 文件确认 admission_aborted=true 时才写入 admission_failed 与受限 admission_reason
+    writeFileSync(statsFile, JSON.stringify({
+      phase: 'code',
+      status: 'fallback_plain',
+      fallback_reason: 'WORKFLOW_DIGEST_MISMATCH',
+      admission_aborted: true,
+    }));
     const ghOutReason = join(dir, `out-${jobName}-12-reason`);
     writeFileSync(ghOutReason, '');
-    const reasonRun = spawnSync('bash', ['-eo', 'pipefail', '-c', step.run], {
+    const reasonRun = spawnSync('bash', ['-eo', 'pipefail', '-c', postHandshakeStep], {
       cwd: work,
       encoding: 'utf8',
       env: {
