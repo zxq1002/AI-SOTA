@@ -1,7 +1,7 @@
 // 报告 MCP 公开报告只读检索服务：
 // 复用 store 的公开过滤、搜索、分组与片段能力，以及 markdown.js / inline-images.js 的
 // 同一解析链路，统一完成参数校验、白名单 DTO、版本一致性、紧急禁图、章节截取与字符续读。
-import { normCategory } from './store.js';
+import { normCategory, VISIBLE_SEARCH_TEXT } from './store.js';
 import { extractMarkdownSection } from '../lib/markdown.js';
 import { inspectMarkdownInlineImages } from '../lib/inline-images.js';
 
@@ -129,7 +129,12 @@ function summaryItem(store, row, origin, groupMap, { query, includeSnippet = fal
     current_version: currentVersion(row),
     words: row.cur_words ?? 0,
     ...(group ? { group: groupView(origin, group) } : {}),
-    ...(includeSnippet ? { snippet: store.snippet(row.id, query, { visibleContentOnly }) } : {}),
+    ...(includeSnippet ? {
+      snippet: store.snippet(row.id, query, {
+        visibleContentOnly,
+        ...(visibleContentOnly && row[VISIBLE_SEARCH_TEXT] !== undefined ? { visibleText: row[VISIBLE_SEARCH_TEXT] } : {}),
+      }),
+    } : {}),
     url: publicUrl(origin, row.slug),
   };
 }

@@ -778,6 +778,7 @@ class LoopbackAndCliTest(SiteReportsBase):
 class RealHttpSiteReportTest(SiteReportsBase):
     def start_server(self, responder):
         calls = []
+        events = []
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, format, *args):
@@ -785,15 +786,39 @@ class RealHttpSiteReportTest(SiteReportsBase):
 
             def do_GET(self):
                 calls.append(self.path)
-                status, body = responder(self.path, calls)
+                record = {
+                    "path": self.path,
+                    "headers_sent": threading.Event(),
+                    "body_started": threading.Event(),
+                }
+                events.append(record)
+                result = responder(self.path, calls)
+                stream = None
+                if isinstance(result, tuple) and len(result) == 3:
+                    status, body, stream = result
+                else:
+                    status, body = result
                 data = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode("utf-8")
                 try:
                     self.send_response(status)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
-                    self.wfile.write(data)
-                except (BrokenPipeError, ConnectionResetError):
+                    record["headers_sent"].set()
+                    if stream:
+                        chunk_size = max(1, int(stream.get("chunk_size", 8)))
+                        interval = float(stream.get("interval", 0.05))
+                        for offset in range(0, len(data), chunk_size):
+                            if offset:
+                                time.sleep(interval)
+                            self.wfile.write(data[offset:offset + chunk_size])
+                            self.wfile.flush()
+                            record["body_started"].set()
+                    else:
+                        self.wfile.write(data)
+                        self.wfile.flush()
+                        record["body_started"].set()
+                except (BrokenPipeError, ConnectionResetError, OSError):
                     pass
 
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -801,7 +826,7 @@ class RealHttpSiteReportTest(SiteReportsBase):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(lambda: (server.shutdown(), server.server_close()))
-        return f"http://127.0.0.1:{server.server_port}", calls
+        return f"http://127.0.0.1:{server.server_port}", calls, events
 
     def test_real_http_errors_empty_degrade_no_cache_no_snapshot(self):
         wd = self.fresh_wd("real-http")
@@ -826,7 +851,7 @@ class RealHttpSiteReportTest(SiteReportsBase):
                 return 404, {"error": "Section not found", "code": "section_not_found"}
             return 200, _outline_result()
 
-        base_url, _ = self.start_server(responder)
+        base_url, _, _ = self.start_server(responder)
         session = self.make_session(wd=wd, timeout=5, api_base=base_url, token="worker-token")
 
         mode["kind"] = "500"
@@ -905,6 +930,56 @@ class RealHttpSiteReportTest(SiteReportsBase):
         self.assertEqual(slow.remaining["search"], 3)
         self.assertFalse((slow_wd / "sota" / "site-reports").exists())
         self.assertEqual(worker.load_site_report_registry(slow.topic), {})
+
+    def test_real_http_slow_body_after_headers_degrades_within_total_budget(self):
+        # 服务立即返回响应头并分块慢速写正文（块间隔小于单次 socket 超时），覆盖成功与 HTTPError 错误正文读取路径。
+        mode = {"kind": "slow_error"}
+
+        def responder(path, calls):
+            if mode["kind"] == "slow_error":
+                return 500, {"error": "boom " + ("x" * 1200)}, {"chunk_size": 32, "interval": 0.05}
+            if mode["kind"] == "slow_read":
+                content = "# report\n\n" + ("slow-body " * 120)
+                return 200, _read_result(content=content), {"chunk_size": 32, "interval": 0.05}
+            return 500, {"error": "unexpected"}
+
+        base_url, calls, events = self.start_server(responder)
+
+        error_wd = self.fresh_wd("real-http-slow-body-error")
+        error_session = self.make_session(wd=error_wd, timeout=0.35, api_base=base_url, token="worker-token")
+        started = time.monotonic()
+        error_result = error_session.request("search", {"query": "slow-body"})
+        self.assertLess(time.monotonic() - started, 1.2, "慢错误正文不得突破会话总预算")
+        self.assertFalse(error_result["ok"])
+        self.assertTrue(error_result["degraded"])
+        self.assertIn("超时", error_result["message"])
+        self.assertIn("跳过", error_result["message"])
+        self.assertIn("外部", error_result["message"])
+        self.assertTrue(events[-1]["headers_sent"].wait(0.5), "服务应先返回响应头")
+        self.assertTrue(events[-1]["body_started"].wait(0.5), "应已进入 HTTPError 错误正文分块读取")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(error_session.cache, {}, "慢错误正文超时不得缓存")
+        self.assertEqual(error_session.remaining["search"], 3)
+        self.assertFalse((error_wd / "sota" / "site-reports").exists())
+        self.assertEqual(worker.load_site_report_registry(error_session.topic), {})
+
+        time.sleep(0.1)
+        mode["kind"] = "slow_read"
+        read_wd = self.fresh_wd("real-http-slow-body-read")
+        read_session = self.make_session(wd=read_wd, timeout=0.35, api_base=base_url, token="worker-token")
+        started = time.monotonic()
+        read_result = read_session.request("read", {"slug": "demo"})
+        self.assertLess(time.monotonic() - started, 1.2, "慢成功正文不得突破会话总预算")
+        self.assertFalse(read_result["ok"])
+        self.assertTrue(read_result["degraded"])
+        self.assertIn("超时", read_result["message"])
+        self.assertIn("跳过", read_result["message"])
+        self.assertTrue(events[-1]["headers_sent"].wait(0.5))
+        self.assertTrue(events[-1]["body_started"].wait(0.5), "应已进入成功正文分块读取")
+        self.assertEqual(read_session.cache, {}, "慢成功正文超时不得缓存")
+        self.assertEqual(read_session.remaining["read"], 3)
+        self.assertFalse((read_wd / "sota" / "site-reports").exists(), "未读完正文不得落盘快照")
+        self.assertEqual(worker.load_site_report_registry(read_session.topic), {})
 
 
 class CliOutputBoundaryTest(SiteReportsBase):

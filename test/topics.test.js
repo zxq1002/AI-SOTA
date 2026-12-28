@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDb } from '../src/db.js';
 import { buildApp } from '../src/app.js';
+import { VISIBLE_SEARCH_BATCH_SIZE } from '../src/services/store.js';
 import { maskEmail, normEmail } from '../src/lib/mailer.js';
 import { newAccessCode } from '../src/services/topics.js';
 import { spawnSync } from 'node:child_process';
@@ -2206,6 +2207,120 @@ test('执行器站内报告内部路由：鉴权、公开隔离、参数白名�
   assert.equal(longRead.statusCode, 200);
   assert.ok(Array.from(longRead.json().content).length <= 12000);
   assert.equal(longRead.json().truncated, true);
+});
+
+test('内部站内报告搜索：改名后按持久化目录隐藏历史，解析异常拒绝回退原文', async () => {
+  const { app, db } = await makeApp();
+  const get = (url) => app.inject({ url, headers: worker });
+  await seedReport(app, {
+    slug: 'renamed-hidden', title: 'X',
+    content: '# A\n\n公开正文 VISIBLERENAMEDMARKER。\n\n# 更新历史\n\n历史说明。\n\n## 旧版细节\n\nHIDDENRENAMEDMARKER。',
+  });
+  const row = app.store.getReportBySlug('renamed-hidden');
+  app.store.updateReport(row.id, { title: 'A' }, 'admin');
+  const hidden = await get('/internal/worker/reports/search?query=HIDDENRENAMEDMARKER');
+  assert.equal(hidden.statusCode, 200);
+  assert.equal(hidden.json().total, 0, '改名后隐藏历史章节仍不得命中');
+  assert.deepEqual(hidden.json().items, []);
+  const visible = await get('/internal/worker/reports/search?query=VISIBLERENAMEDMARKER');
+  assert.equal(visible.statusCode, 200);
+  assert.equal(visible.json().total, 1);
+  assert.ok(visible.json().items[0].snippet.includes('VISIBLERENAMEDMARKER'));
+  assert.ok(!visible.json().items[0].snippet.includes('HIDDENRENAMEDMARKER'));
+  const read = await get('/internal/worker/reports/renamed-hidden');
+  assert.equal(read.statusCode, 200);
+  assert.ok(read.json().content.includes('VISIBLERENAMEDMARKER'));
+  assert.ok(!read.json().content.includes('HIDDENRENAMEDMARKER'));
+
+  // 损坏的单篇历史规则让可见正文解析抛错：不得回退原始 Markdown，匹配与摘要都按空可见正文处理。
+  const broken = await seedReport(app, {
+    slug: 'broken-history', title: '损坏规则',
+    content: '# 损坏规则\n\n## 正文\n\nBROKENVISIBLEMARKER 可见片段。\n\n## 更新历史\n\nBROKENHIDDENMARKER 隐藏片段。',
+  });
+  db.run('UPDATE reports SET history_hide = :hide WHERE id = :id', { hide: '[{"toString":null}]', id: broken.id });
+  for (const query of ['BROKENVISIBLEMARKER', 'BROKENHIDDENMARKER']) {
+    const res = await get(`/internal/worker/reports/search?query=${query}`);
+    assert.equal(res.statusCode, 200, query);
+    assert.equal(res.json().total, 0, `解析异常不得匹配原始正文：${query}`);
+    assert.deepEqual(res.json().items, []);
+  }
+  const metadataOnly = await get(`/internal/worker/reports/search?query=${encodeURIComponent('损坏规则')}`);
+  // 标题/摘要元数据命中仍不以原文兜底摘要。
+  assert.equal(metadataOnly.statusCode, 200);
+  assert.equal(metadataOnly.json().total, 1, '标题元数据仍可命中，但不解析正文');
+  assert.equal(metadataOnly.json().items[0].snippet, '', '解析异常时摘要不得回退原文');
+});
+
+test('内部站内报告搜索：保留 SQL 预筛、有界批量读取并复用当前页可见正文摘要', async () => {
+  const { app, db } = await makeApp();
+  const reportCount = VISIBLE_SEARCH_BATCH_SIZE + 5;
+  for (let i = 0; i < reportCount; i++) {
+    await seedReport(app, {
+      slug: `bulk-${String(i).padStart(2, '0')}`,
+      title: `批量报告 ${i}`,
+      content: `# 批量报告 ${i}\n\n## 正文\n\nsharedbatch 可见内容 ${i}。\n\n## 更新历史\n\nHIDDENBATCHTOKEN 隐藏内容 ${i}。`,
+    });
+  }
+  const originalAll = db.all;
+  const originalGetMeta = db.getMeta;
+  const batches = [];
+  let historyRuleReads = 0;
+  db.all = (sql, params = {}) => {
+    const rows = originalAll(sql, params);
+    if (sql.includes('v.content AS search_content')) batches.push({ sql, params, rows: rows.length });
+    return rows;
+  };
+  db.getMeta = (key) => {
+    if (key === 'history_rules') historyRuleReads++;
+    return originalGetMeta(key);
+  };
+  const get = (url) => app.inject({ url, headers: worker });
+  try {
+    const page = await get('/internal/worker/reports/search?query=sharedbatch&limit=2&page=2');
+    assert.equal(page.statusCode, 200);
+    const pageBody = page.json();
+    assert.equal(pageBody.total, reportCount);
+    assert.equal(pageBody.page, 2);
+    assert.equal(pageBody.items.length, 2);
+    assert.equal(pageBody.has_more, true);
+    assert.ok(pageBody.items.every((item) => item.snippet.includes('sharedbatch')));
+    assert.ok(pageBody.items.every((item) => !item.snippet.includes('HIDDENBATCHTOKEN')));
+    assert.equal(batches.length, 2, '候选应按有界批次读取（不再一次性加载全库正文）');
+    assert.ok(batches.every((batch) => batch.rows <= VISIBLE_SEARCH_BATCH_SIZE));
+    assert.ok(batches.every((batch) => batch.params.batchLimit === VISIBLE_SEARCH_BATCH_SIZE));
+    assert.ok(batches.every((batch) => batch.sql.includes('LIKE :q0') && batch.params.q0 === '%sharedbatch%'),
+      '保留 SQL 关键词条件作为候选预筛');
+    assert.equal(historyRuleReads, 1, '整次搜索只读取一次历史规则，摘要复用当前页可见正文不再解析');
+
+    batches.length = 0;
+    historyRuleReads = 0;
+    const hidden = await get('/internal/worker/reports/search?query=HIDDENBATCHTOKEN&limit=10');
+    assert.equal(hidden.statusCode, 200);
+    assert.equal(hidden.json().total, 0);
+    assert.deepEqual(hidden.json().items, []);
+    assert.equal(batches.length, 2, '仅隐藏章节命中的候选也按批次复核并全部排除');
+    assert.ok(batches.every((batch) => batch.rows <= VISIBLE_SEARCH_BATCH_SIZE));
+
+    batches.length = 0;
+    const absent = await get('/internal/worker/reports/search?query=NOSUCHCANDIDATETOKEN');
+    assert.equal(absent.statusCode, 200);
+    assert.equal(absent.json().total, 0);
+    assert.deepEqual(absent.json().items, []);
+    assert.equal(batches.length, 1, '无 SQL 候选时只执行一次空批次查询');
+    assert.equal(batches[0].rows, 0);
+    assert.equal(batches[0].params.q0, '%NOSUCHCANDIDATETOKEN%');
+    assert.ok(batches[0].sql.includes('r.title LIKE :q0'));
+
+    batches.length = 0;
+    const beyond = await get('/internal/worker/reports/search?query=sharedbatch&limit=2&page=99');
+    assert.equal(beyond.statusCode, 200);
+    assert.equal(beyond.json().total, reportCount);
+    assert.equal(beyond.json().page, 99);
+    assert.deepEqual(beyond.json().items, []);
+  } finally {
+    db.all = originalAll;
+    db.getMeta = originalGetMeta;
+  }
 });
 
 test('执行器站内报告路由：slug=search 可读且 report_review 改名后仍排除原报告', async () => {
