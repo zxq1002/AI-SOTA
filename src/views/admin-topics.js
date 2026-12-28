@@ -339,29 +339,51 @@ function autoR4Panel(t, events, attempts, position) {
   }
   if (!rows.length && !autoResumes.length) return '';
   const used = rows.filter((r) => r.outcome === 'queued' && Number.isInteger(r.auto_no)).length;
-  const latestSuccess = rows.filter((r) => r.outcome === 'queued').sort((a, b) => (a.auto_no || 0) - (b.auto_no || 0)).at(-1) || null;
   const latestAttempt = rows.at(-1) || null;
-  const latestResume = (events || []).filter((e) => e.kind === 'resume').at(-1);
-  let guidance = null;
-  if (latestResume && latestResume.message) {
-    try { guidance = JSON.parse(latestResume.message); } catch { guidance = null; }
+  const resumeRecords = [];
+  for (const e of events || []) {
+    if (e.kind !== 'resume') continue;
+    try {
+      const g = JSON.parse(e.message);
+      if (g && typeof g === 'object' && !Array.isArray(g)) resumeRecords.push({ id: e.id, ...g });
+    } catch { /* ignore malformed legacy resume note */ }
   }
-  const autoResume = guidance && (guidance.mode === 'auto' || guidance.autoResumeId) && guidance.queuedAt === t.queued_at;
+  const guidance = [...resumeRecords].reverse().find((g) => g.queuedAt === t.queued_at) || null;
+  const mode = guidance?.mode === 'auto' ? 'auto' : guidance?.mode === 'manual' ? 'manual' : 'unknown';
+  const autoActive = Boolean(guidance && guidance.mode === 'auto' && guidance.queuedAt === t.queued_at);
   let progress = {};
   try { progress = JSON.parse(t.progress || '{}') || {}; } catch { progress = {}; }
-  let state = '人工或未知';
+  const waiting = t.status === 'discussing' && progress.waiting && progress.waiting.until ? progress.waiting : null;
+  const stageNames = {
+    'resume-r4': '续做前修订', r4: '第四轮追加复核', rev4: '按第 4 轮意见修订', final: '定稿与 Codex 终审',
+    ...Object.fromEntries(WORKER_STAGE_NAMES),
+  };
+  let state = mode === 'manual' ? '人工接管' : '人工或未知';
   if (t.status === 'cancelled') state = '已取消';
   else if (t.status === 'completed') state = '已完成';
-  else if (t.status === 'failed' && used >= 2) state = '转人工 · 次数已用完';
-  else if (t.status === 'failed') state = `转人工 · ${AUTO_R4_REASON_LABELS[latestAttempt?.reason] || '保留中断'}`;
-  else if (t.status === 'queued' && used > 0) state = `自动续修 ${used}/2 · 等待重新领取`;
-  else if (t.status === 'discussing' && autoResume) {
-    state = progress.current === 'r4' ? '第四轮追加复核' : '续做前修订';
+  else if (t.status === 'failed') state = used >= 2
+    ? '转人工 · 次数已用完'
+    : `转人工 · ${AUTO_R4_REASON_LABELS[latestAttempt?.reason] || '保留中断'}`;
+  else if (t.status === 'queued') {
+    if (autoActive) state = `自动续修 ${used}/2 · 等待重新领取`;
+    else if (mode === 'manual') state = '人工接管 · 等待重新领取';
+    else state = '等待重新领取';
+  } else if (t.status === 'discussing') {
+    if (waiting) {
+      state = '已暂停 · 等待恢复';
+    } else {
+      const current = typeof progress.current === 'string' && progress.current ? progress.current : null;
+      let stageName = current ? (stageNames[current] || current) : (autoActive ? '续做前修订' : '执行中');
+      if (autoActive && current === 'r4') stageName = '第四轮追加复核';
+      else if (autoActive && (current === 'resume-r4' || !current)) stageName = '续做前修订';
+      state = mode === 'manual' ? `人工接管 · ${stageName}` : stageName;
+    }
   }
+  const enqueueLabel = mode === 'auto' ? '自动' : mode === 'manual' ? '人工' : '人工或未知';
   const reason = latestAttempt?.reason ? (AUTO_R4_REASON_LABELS[latestAttempt.reason] || latestAttempt.reason) : '无';
   return html`<section class="panel" data-r4-auto>
     <h2>第四轮自动续修</h2>
-    <p class="desc">最近入队方式：${latestSuccess || autoResume ? '自动' : '人工或未知'} · 累计自动续修：${used}/2 · 固定原因：${reason}${position ? ` · 队列第 ${position} 位` : ''} · 当前状态：${state}</p>
+    <p class="desc">最近入队方式：${enqueueLabel} · 累计自动续修：${used}/2 · 固定原因：${reason}${position ? ` · 队列第 ${position} 位` : ''} · 当前状态：${state}</p>
     <p class="hint">仅正常技术调研第四轮、经协议核实且满足强席内容类 REVISE 与独立票源门槛时自动排到队尾；终审退回、来源不明、已取消与次数用尽转人工处理。</p>
   </section>`;
 }
