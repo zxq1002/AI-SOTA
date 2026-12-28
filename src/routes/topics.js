@@ -16,6 +16,7 @@ import { preprocessBilingualForReview } from '../lib/bilingual-fences.js';
 import { isPublicHttpsUrl } from '../lib/source-url.js';
 import { getInterpretationFormatSpec, publishInterpretationReport, validateInterpretationOutput } from '../services/report-publish.js';
 import { resolveInterpretationRunners } from '../services/discussion-models.js';
+import { searchReports, getReportOutline, getReport } from '../services/report-read.js';
 
 const NEW_COOKIE = 'rs_tnew';
 const NEW_TTL = 30 * 60;
@@ -814,6 +815,51 @@ export function createTopicRoutes(d) {
   // 讨论执行器内部接口：宿主机经本机回环端口访问，Caddy 对外屏蔽 /internal/
   // ============================================================
   function registerWorker(app) {
+    const REPORT_SEARCH_DEFAULT_LIMIT = 8;
+    const REPORT_SEARCH_MAX_LIMIT = 10;
+    const REPORT_MAX_CHARS = 12000;
+    const reportQueryFail = (message) => {
+      const error = new Error(message);
+      Object.assign(error, { status: 400, code: 'invalid_arguments' });
+      throw error;
+    };
+    const parseReportQuery = (query, allowed) => {
+      if (query === undefined || query === null) return {};
+      if (typeof query !== 'object' || Array.isArray(query)) reportQueryFail('Invalid query string');
+      const out = {};
+      for (const [key, value] of Object.entries(query)) {
+        if (!allowed.includes(key)) reportQueryFail(`Unknown query parameter: ${key}`);
+        if (typeof value !== 'string') reportQueryFail(`Invalid ${key}`);
+        out[key] = value;
+      }
+      return out;
+    };
+    const parseReportInt = (raw, name, { min = 0, max = Number.MAX_SAFE_INTEGER } = {}) => {
+      if (typeof raw !== 'string' || !/^(?:0|[1-9]\d*)$/.test(raw)) reportQueryFail(`Invalid ${name}`);
+      const value = Number(raw);
+      if (!Number.isSafeInteger(value) || value < min || value > max) reportQueryFail(`Invalid ${name}`);
+      return value;
+    };
+    const parseReportSlug = (raw) => {
+      if (typeof raw !== 'string' || raw.length < 1 || raw.length > 200 || /[\x00-\x1f\x7f-\x9f]/.test(raw)) {
+        reportQueryFail('Invalid slug');
+      }
+      return raw;
+    };
+    const reportDeps = (excludeReportId) => ({
+      store, origin: siteOrigin || '',
+      ...(excludeReportId !== null ? { excludeReportId } : {}),
+    });
+    const sendReportError = (reply, error) => {
+      if (!error || typeof error.status !== 'number') throw error;
+      const payload = { error: error.message || '报告读取失败', code: error.code || 'error' };
+      if (error.code === 'ambiguous_section' && Array.isArray(error.data?.candidates)) payload.candidates = error.data.candidates;
+      if (error.code === 'version_changed' && error.data && error.data.current_version !== undefined) {
+        payload.current_version = error.data.current_version;
+      }
+      return reply.code(error.status).send(payload);
+    };
+
     app.register(async (w) => {
       w.addHook('preHandler', async (req, reply) => {
         if (!config.workerToken) return reply.code(404).send({ error: '接口不存在' });
@@ -830,7 +876,7 @@ export function createTopicRoutes(d) {
       const brief = (t) => t && ({ id: t.id, publicId: t.public_id, title: t.title, body: t.body, status: t.status, workdir: t.workdir, createdAt: t.created_at, queuedAt: t.queued_at,
         reportBodyMaxWords: t.report_body_max_words, reportType: t.report_type,
         ...(t.kind && t.kind !== 'discussion' ? { kind: t.kind } : {}),
-        ...(t.kind === 'report_review' ? { review: JSON.parse(t.source_snapshot) } : {}),
+        ...(t.kind === 'report_review' ? { review: JSON.parse(t.source_snapshot), sourceReportId: t.source_report_id } : {}),
       });
 
       w.post('/internal/worker/heartbeat', async (req) => {
@@ -900,6 +946,72 @@ export function createTopicRoutes(d) {
         store.db.setMeta('worker_status', JSON.stringify(status));
         return { ok: true };
       });
+
+      const handleReportOutline = async (req, reply, rawSlug) => {
+        reply.header('Cache-Control', 'private, no-store');
+        try {
+          const slug = parseReportSlug(rawSlug);
+          const q = parseReportQuery(req.query, ['exclude_report_id']);
+          const exclude = q.exclude_report_id !== undefined
+            ? parseReportInt(q.exclude_report_id, 'exclude_report_id', { min: 1 }) : null;
+          return getReportOutline(reportDeps(exclude), { slug });
+        } catch (error) {
+          return sendReportError(reply, error);
+        }
+      };
+
+      const handleReportRead = async (req, reply, rawSlug) => {
+        reply.header('Cache-Control', 'private, no-store');
+        try {
+          const slug = parseReportSlug(rawSlug);
+          const q = parseReportQuery(req.query, ['section', 'expected_version', 'offset', 'max_chars', 'exclude_report_id']);
+          const args = { slug };
+          if (q.section !== undefined) args.section = q.section;
+          if (q.expected_version !== undefined) args.expected_version = parseReportInt(q.expected_version, 'expected_version', { min: 1 });
+          if (q.offset !== undefined) args.offset = parseReportInt(q.offset, 'offset', { min: 0 });
+          args.max_chars = q.max_chars !== undefined
+            ? Math.min(parseReportInt(q.max_chars, 'max_chars', { min: 1 }), REPORT_MAX_CHARS)
+            : REPORT_MAX_CHARS;
+          const exclude = q.exclude_report_id !== undefined
+            ? parseReportInt(q.exclude_report_id, 'exclude_report_id', { min: 1 }) : null;
+          return getReport(reportDeps(exclude), args);
+        } catch (error) {
+          return sendReportError(reply, error);
+        }
+      };
+
+      w.get('/internal/worker/reports/search', async (req, reply) => {
+        reply.header('Cache-Control', 'private, no-store');
+        // 静态 /reports/search 优先于 /reports/:slug；当公开报告 slug 恰为 search 且未带 query 参数时按正文读取处理。
+        const rawQuery = req.query;
+        const hasQueryKey = rawQuery && typeof rawQuery === 'object' && !Array.isArray(rawQuery)
+          && Object.prototype.hasOwnProperty.call(rawQuery, 'query');
+        if (!hasQueryKey) {
+          const row = store.getReportBySlug('search');
+          if (row && row.status === 'published' && row.visibility === 'public' && row.current_version_id) {
+            return handleReportRead(req, reply, 'search');
+          }
+        }
+        try {
+          const q = parseReportQuery(rawQuery, ['query', 'category', 'tag', 'page', 'limit', 'exclude_report_id']);
+          const args = {
+            query: q.query,
+            page: q.page !== undefined ? parseReportInt(q.page, 'page', { min: 1 }) : 1,
+            limit: q.limit !== undefined
+              ? parseReportInt(q.limit, 'limit', { min: 1, max: REPORT_SEARCH_MAX_LIMIT }) : REPORT_SEARCH_DEFAULT_LIMIT,
+          };
+          if (q.category !== undefined) args.category = q.category;
+          if (q.tag !== undefined) args.tag = q.tag;
+          const exclude = q.exclude_report_id !== undefined
+            ? parseReportInt(q.exclude_report_id, 'exclude_report_id', { min: 1 }) : null;
+          return searchReports(reportDeps(exclude), args);
+        } catch (error) {
+          return sendReportError(reply, error);
+        }
+      });
+
+      w.get('/internal/worker/reports/:slug/outline', async (req, reply) => handleReportOutline(req, reply, req.params.slug));
+      w.get('/internal/worker/reports/:slug', async (req, reply) => handleReportRead(req, reply, req.params.slug));
 
       w.post('/internal/worker/preflight/claim', async (req, reply) => {
         const b = req.body || {};

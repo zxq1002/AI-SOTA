@@ -2010,3 +2010,229 @@ test('重新排队显示上次判定，续做说明仅交给本次领取和恢�
   await requeue();
   assert.equal((await claim()).topic.resumeGuidance, null);
 });
+
+async function seedReport(app, { slug, title = slug, content, visibility = 'public', publish = true, category = 'external', tags = '', groupId = null } = {}) {
+  const raw = content || `# ${title}\n\n## 一、背景\n\n${title}正文。`;
+  const draft = app.store.createDraft({
+    sourceName: `${slug}.md`, raw, origin: 'web', actor: 'admin',
+    overrides: { title, summary: `${title}摘要`, category, tags, visibility, slug },
+  });
+  const committed = app.store.commitDraft(draft.id, {
+    publish, password: visibility === 'private' ? 'private-pass' : undefined,
+  }, 'admin');
+  if (groupId) app.store.setReportGroup(committed.report.id, groupId, null, 'admin');
+  return committed.report;
+}
+
+test('执行器站内报告内部路由：鉴权、公开隔离、参数白名单、截断上限与排除自引', async () => {
+  const { app } = await makeApp();
+  const groupId = app.store.saveGroup({ title: '专题分组' }, 'admin');
+  const main = await seedReport(app, {
+    slug: 'main', title: '站内主报告', tags: '共识,云原生', groupId,
+    content: '# 站内主报告\n\n## 一、背景\n\n针头内容 needle alpha。\n\n## 二、结论\n\n结论内容。\n\n## 更新历史\n\n隐藏历史内容。',
+  });
+  const related = await seedReport(app, { slug: 'related', title: '关联报告', groupId });
+  const privateReport = await seedReport(app, { slug: 'secret', title: '私密报告', visibility: 'private' });
+  const unpublished = await seedReport(app, { slug: 'unpub', title: '已下架报告', groupId });
+  app.store.setStatus(unpublished.id, 'unpublished', 'admin');
+  const draftOnly = await seedReport(app, { slug: 'draft-only', title: '草稿报告', publish: false });
+  const groupedPrivate = await seedReport(app, { slug: 'group-secret', title: '私密关联', visibility: 'private', groupId });
+  assert.ok(privateReport.id && draftOnly.id && groupedPrivate.id);
+
+  // 鉴权：缺令牌 / 错误令牌 401；响应 private, no-store；未配置 workerToken 时 404
+  for (const path of [
+    '/internal/worker/reports/search?query=alpha',
+    '/internal/worker/reports/main/outline',
+    '/internal/worker/reports/main',
+  ]) {
+    const missing = await app.inject({ url: path, headers: { host: 'reports.test' } });
+    assert.equal(missing.statusCode, 401, path);
+    assert.equal(missing.headers['cache-control'], 'private, no-store');
+    const wrong = await app.inject({ url: path, headers: { ...worker, authorization: 'Bearer wrong' } });
+    assert.equal(wrong.statusCode, 401, path);
+  }
+  const disabled = await makeApp({ extra: { workerToken: '' } });
+  const disabledRes = await disabled.app.inject({ url: '/internal/worker/reports/search?query=alpha', headers: worker });
+  assert.equal(disabledRes.statusCode, 404);
+  assert.equal(disabledRes.headers['cache-control'], 'private, no-store');
+
+  // 连续失败触发既有认证限流（独立应用实例，避免影响本用例后续请求）
+  const limited = await makeApp();
+  for (let i = 0; i < 20; i++) {
+    const bad = await limited.app.inject({ url: '/internal/worker/reports/search?query=alpha', headers: { host: 'reports.test', authorization: 'Bearer bad' } });
+    assert.equal(bad.statusCode, 401);
+  }
+  const blocked = await limited.app.inject({ url: '/internal/worker/reports/search?query=alpha', headers: worker });
+  assert.equal(blocked.statusCode, 429);
+
+  const get = (url) => app.inject({ url, headers: worker });
+
+  // search：仅公开已上架报告，白名单字段，limit 默认 8、上限 10
+  let r = await get('/internal/worker/reports/search?query=alpha');
+  assert.equal(r.statusCode, 200);
+  assert.equal(r.headers['cache-control'], 'private, no-store');
+  let body = r.json();
+  assert.equal(body.limit, 8);
+  assert.deepEqual(body.items.map((item) => item.slug), ['main']);
+  assert.ok(body.items[0].snippet.includes('needle') || body.items[0].snippet.includes('alpha'));
+  assert.equal(body.items[0].content, undefined);
+  assert.equal(body.items[0].id, undefined);
+  for (const slug of ['secret', 'unpub', 'draft-only', 'group-secret']) {
+    assert.ok(!JSON.stringify(body).includes(slug), slug);
+  }
+  r = await get('/internal/worker/reports/search?query=%E7%AB%99%E5%86%85%E4%B8%BB%E6%8A%A5%E5%91%8A&category=external&tag=%E4%BA%91%E5%8E%9F%E7%94%9F');
+  assert.equal(r.statusCode, 200);
+  assert.deepEqual(r.json().items.map((item) => item.slug), ['main']);
+  // 分页与排除原报告：COUNT/分页结果一致
+  r = await get(`/internal/worker/reports/search?query=${'%E6%8A%A5%E5%91%8A'}&limit=1&page=1&exclude_report_id=${related.id}`);
+  assert.equal(r.statusCode, 200);
+  assert.ok(r.json().items.every((item) => item.slug !== 'related'));
+  const page2 = await get(`/internal/worker/reports/search?query=${'%E6%8A%A5%E5%91%8A'}&limit=1&page=2&exclude_report_id=${related.id}`);
+  assert.ok(page2.json().items.every((item) => item.slug !== 'related'), '分页第二页同样排除');
+  for (const bad of [
+    '/internal/worker/reports/search',
+    '/internal/worker/reports/search?query=',
+    `/internal/worker/reports/search?query=${'x'.repeat(81)}`,
+    '/internal/worker/reports/search?query=alpha&limit=11',
+    '/internal/worker/reports/search?query=alpha&limit=0',
+    '/internal/worker/reports/search?query=alpha&page=0',
+    '/internal/worker/reports/search?query=alpha&page=1.5',
+    '/internal/worker/reports/search?query=alpha&extra=1',
+    '/internal/worker/reports/search?query=alpha&exclude_report_id=0',
+    '/internal/worker/reports/search?query=alpha&exclude_report_id=abc',
+    '/internal/worker/reports/search?query=alpha&query=beta',
+  ]) {
+    const badRes = await get(bad);
+    assert.equal(badRes.statusCode, 400, bad);
+    assert.equal(badRes.json().code, 'invalid_arguments');
+  }
+
+  // outline：白名单元数据、TOC、同组公开关联；私密/下架/被排除统一 404
+  r = await get('/internal/worker/reports/main/outline');
+  assert.equal(r.statusCode, 200);
+  body = r.json();
+  assert.equal(body.slug, 'main');
+  assert.ok(body.toc.some((entry) => entry.text === '一、背景'));
+  assert.ok(body.toc.every((entry) => entry.text !== '更新历史'));
+  assert.deepEqual(body.related_reports.map((item) => item.slug), ['related']);
+  assert.equal(body.content, undefined);
+  r = await get(`/internal/worker/reports/main/outline?exclude_report_id=${related.id}`);
+  assert.equal(r.statusCode, 200);
+  assert.deepEqual(r.json().related_reports, []);
+  for (const slug of ['secret', 'unpub', 'group-secret', 'missing']) {
+    const res = await get(`/internal/worker/reports/${slug}/outline`);
+    assert.equal(res.statusCode, 404, slug);
+    assert.equal(res.json().code, 'not_found');
+  }
+  r = await get(`/internal/worker/reports/main/outline?exclude_report_id=${main.id}`);
+  assert.equal(r.statusCode, 404);
+  assert.equal((await get('/internal/worker/reports/main/outline?x=1')).statusCode, 400);
+  assert.equal((await get('/internal/worker/reports/main/outline?exclude_report_id=-1')).statusCode, 400);
+  assert.equal((await get(`/internal/worker/reports/${'a'.repeat(200)}/outline`)).statusCode, 404);
+  const tooLongSlug = await get(`/internal/worker/reports/${'a'.repeat(201)}/outline`);
+  assert.equal(tooLongSlug.statusCode, 400);
+  assert.equal(tooLongSlug.json().code, 'invalid_arguments');
+
+  // read：章节截取、隐藏历史、歧义、版本变化、max_chars 钳位、排除自引
+  r = await get('/internal/worker/reports/main?section=%E4%B8%80%E3%80%81%E8%83%8C%E6%99%AF&max_chars=4');
+  assert.equal(r.statusCode, 200);
+  body = r.json();
+  assert.ok(body.section.id);
+  assert.ok(body.content.length <= 4);
+  assert.equal(body.truncated, true);
+  assert.ok(Number.isInteger(body.next_offset));
+  const hidden = await get('/internal/worker/reports/main?section=%E6%9B%B4%E6%96%B0%E5%8E%86%E5%8F%B2');
+  assert.equal(hidden.statusCode, 404);
+  assert.equal(hidden.json().code, 'section_not_found');
+  const full = await get('/internal/worker/reports/main?max_chars=99999');
+  assert.equal(full.statusCode, 200);
+  assert.ok(full.json().content.length <= 12000);
+  assert.ok(!full.json().content.includes('隐藏历史内容'));
+  for (const slug of ['secret', 'unpub', 'missing']) {
+    const res = await get(`/internal/worker/reports/${slug}`);
+    assert.equal(res.statusCode, 404, slug);
+    assert.equal(res.json().code, 'not_found');
+  }
+  r = await get(`/internal/worker/reports/main?exclude_report_id=${main.id}`);
+  assert.equal(r.statusCode, 404);
+  r = await get('/internal/worker/reports/main?expected_version=99');
+  assert.equal(r.statusCode, 409);
+  assert.equal(r.json().code, 'version_changed');
+  assert.ok(r.json().current_version && r.json().current_version.seq === 1);
+  assert.equal((await get('/internal/worker/reports/main?max_chars=0')).statusCode, 400);
+  assert.equal((await get('/internal/worker/reports/main?offset=-1')).statusCode, 400);
+  assert.equal((await get('/internal/worker/reports/main?expected_version=0')).statusCode, 400);
+  assert.equal((await get('/internal/worker/reports/main?foo=bar')).statusCode, 400);
+
+  // 歧义章节保留 candidates；内联 base64 剥离；紧急禁图整篇拒绝
+  await seedReport(app, { slug: 'dup', title: '重复节', content: '# 重复节\n\n## Duplicate Section\n\n第一份。\n\n## Duplicate Section\n\n第二份。' });
+  const amb = await get('/internal/worker/reports/dup?section=Duplicate%20Section');
+  assert.equal(amb.statusCode, 400);
+  assert.equal(amb.json().code, 'ambiguous_section');
+  assert.ok(Array.isArray(amb.json().candidates) && amb.json().candidates.length === 2);
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString('base64');
+  await seedReport(app, { slug: 'with-image', title: '图文', content: `# 图文\n\n## 图\n\n![小图](data:image/png;base64,${png})` });
+  const imageRead = await get('/internal/worker/reports/with-image');
+  assert.equal(imageRead.statusCode, 200);
+  assert.ok(!imageRead.json().content.includes(png));
+  app.store.disableInlineImages('admin');
+  const disabledImage = await get('/internal/worker/reports/with-image');
+  assert.equal(disabledImage.statusCode, 409);
+  assert.equal(disabledImage.json().code, 'inline_images_disabled');
+
+  // 长文重复补齐/截断仍受 12000 上限约束
+  await seedReport(app, { slug: 'long', title: '长文', content: `# 长文\n\n## 节\n\n${'字'.repeat(13000)}` });
+  const longRead = await get('/internal/worker/reports/long?max_chars=99999');
+  assert.equal(longRead.statusCode, 200);
+  assert.ok(Array.from(longRead.json().content).length <= 12000);
+  assert.equal(longRead.json().truncated, true);
+});
+
+test('执行器站内报告路由：slug=search 可读且 report_review 改名后仍排除原报告', async () => {
+  const { app } = await makeApp();
+  // 无同名报告时缺少 query 仍按参数错误处理
+  assert.equal((await app.inject({ url: '/internal/worker/reports/search', headers: worker })).statusCode, 400);
+  await seedReport(app, { slug: 'search', title: '搜索报告', content: '# 搜索报告\n\n## 背景\n\n同名 slug 正文。' });
+  const asRead = await app.inject({ url: '/internal/worker/reports/search', headers: worker });
+  assert.equal(asRead.statusCode, 200);
+  assert.equal(asRead.json().slug, 'search');
+  assert.ok(asRead.json().content.includes('同名 slug 正文'));
+  const asOutline = await app.inject({ url: '/internal/worker/reports/search/outline', headers: worker });
+  assert.equal(asOutline.statusCode, 200);
+  assert.equal(asOutline.json().slug, 'search');
+  const asSearch = await app.inject({ url: '/internal/worker/reports/search?query=%E6%90%9C%E7%B4%A2', headers: worker });
+  assert.equal(asSearch.statusCode, 200);
+  assert.equal(asSearch.json().items[0].slug, 'search');
+
+  // report_review 领取携带稳定 sourceReportId；领取后原报告改名仍按 ID 排除
+  const groupId = app.store.saveGroup({ title: '再审议分组' }, 'admin');
+  const original = await seedReport(app, { slug: 'orig', title: '原报告', groupId, content: '# 原报告\n\n## 背景\n\n原报告 needle。' });
+  const sibling = await seedReport(app, { slug: 'sibling', title: '同组报告', groupId });
+  const reviewTopic = app.topics.createReportReview({
+    reportId: original.id, versionId: original.current_version_id, body: '核实原报告', reportBodyMaxWords: 1000,
+  }, 'admin');
+  assert.equal(reviewTopic.kind, 'report_review');
+  const claim = await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker });
+  assert.equal(claim.statusCode, 200);
+  assert.equal(claim.json().topic.id, reviewTopic.id);
+  assert.equal(claim.json().topic.sourceReportId, original.id);
+  const info = await app.inject({ url: `/internal/worker/topics/${reviewTopic.id}`, headers: worker });
+  assert.equal(info.json().topic.sourceReportId, original.id);
+  app.store.updateReport(original.id, { slug: 'orig-renamed' }, 'admin');
+  const renamedRow = app.store.getReport(original.id);
+  assert.equal(renamedRow.slug, 'orig-renamed');
+  const search = await app.inject({ url: `/internal/worker/reports/search?query=needle&exclude_report_id=${original.id}`, headers: worker });
+  assert.equal(search.statusCode, 200);
+  assert.ok(search.json().items.every((item) => item.slug !== 'orig-renamed'));
+  const siblings = await app.inject({ url: `/internal/worker/reports/sibling/outline?exclude_report_id=${original.id}`, headers: worker });
+  assert.equal(siblings.statusCode, 200);
+  assert.deepEqual(siblings.json().related_reports, []);
+  const outline = await app.inject({ url: `/internal/worker/reports/orig-renamed/outline?exclude_report_id=${original.id}`, headers: worker });
+  assert.equal(outline.statusCode, 404);
+  const direct = await app.inject({ url: `/internal/worker/reports/orig-renamed?exclude_report_id=${original.id}`, headers: worker });
+  assert.equal(direct.statusCode, 404);
+  // 不带排除时同组仍可看到关联报告（回归：仅排除指定 ID）
+  const siblingAll = await app.inject({ url: '/internal/worker/reports/sibling/outline', headers: worker });
+  assert.deepEqual(siblingAll.json().related_reports.map((item) => item.slug), ['orig-renamed']);
+  assert.ok(sibling.id);
+});

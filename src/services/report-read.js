@@ -28,6 +28,11 @@ function failer(deps) {
   return typeof deps?.fail === 'function' ? deps.fail : defaultFail;
 }
 
+function excludeReportIdOf(deps) {
+  const value = deps?.excludeReportId;
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
 function asArgs(args, fail) {
   if (args === undefined || args === null) return {};
   if (typeof args !== 'object' || Array.isArray(args)) fail(400, 'invalid_arguments', 'Arguments must be an object');
@@ -159,8 +164,10 @@ export function searchReports(deps, args = {}) {
   const category = categoryArg(input, fail);
   const tag = tagArg(input, fail);
   const { page, limit } = pageArgs(input, fail);
+  const excludeReportId = excludeReportIdOf(deps);
   const result = store.listReports({
     publicOnly: true, q: query, category, tag, page, pageSize: limit, clampPage: false,
+    ...(excludeReportId !== null ? { excludeReportId } : {}),
   });
   const groupMap = store.getGroupsByIds(result.rows.map((row) => row.group_id).filter(Boolean));
   const items = result.rows.map((row) => summaryItem(store, row, origin, groupMap, { query, includeSnippet: true }));
@@ -196,8 +203,12 @@ export function getReportOutline(deps, args = {}) {
   const input = asArgs(args, fail);
   rejectUnknown(input, ['slug'], fail);
   const slug = requiredString(input, 'slug', MAX_SLUG_LENGTH, fail);
+  const excludeReportId = excludeReportIdOf(deps);
   const row = store.getReportBySlug(slug);
   if (!row || row.status !== 'published' || row.visibility !== 'public' || !row.current_version_id) {
+    fail(404, 'not_found', 'Report not found');
+  }
+  if (excludeReportId !== null && row.id === excludeReportId) {
     fail(404, 'not_found', 'Report not found');
   }
   const version = store.getVersionById(row.current_version_id);
@@ -206,7 +217,7 @@ export function getReportOutline(deps, args = {}) {
   const group = row.group_id ? groupMap.get(row.group_id) : null;
   const related = row.group_id
     ? store.groupMembers(row.group_id, { publicOnly: true })
-      .filter((member) => member.id !== row.id && member.status === 'published' && member.visibility === 'public')
+      .filter((member) => member.id !== row.id && member.id !== excludeReportId && member.status === 'published' && member.visibility === 'public')
       .map((member) => ({
         slug: member.slug,
         title: member.title,
@@ -252,8 +263,12 @@ export function getReport(deps, args = {}) {
     min: 1, max: HARD_MAX_CHARS, fallback: DEFAULT_MAX_CHARS, clamp: true,
   }, fail);
 
+  const excludeReportId = excludeReportIdOf(deps);
   const row = store.getReportBySlug(slug);
   if (!row || row.status !== 'published' || row.visibility !== 'public' || !row.current_version_id) {
+    fail(404, 'not_found', 'Report not found');
+  }
+  if (excludeReportId !== null && row.id === excludeReportId) {
     fail(404, 'not_found', 'Report not found');
   }
   const version = store.getVersionById(row.current_version_id);

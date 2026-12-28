@@ -789,6 +789,10 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15, onReportMu
     const p = {};
     if (opts.publicOnly) where.push("r.status = 'published' AND r.visibility = 'public'");
     if (opts.status) { where.push('r.status = :status'); p.status = opts.status; }
+    if (Number.isSafeInteger(opts.excludeReportId) && opts.excludeReportId > 0) {
+      where.push('r.id != :excludeReportId');
+      p.excludeReportId = opts.excludeReportId;
+    }
     const cat = normCategory(opts.category);
     if (cat) { where.push('r.category = :category'); p.category = cat; }
     if (opts.tag) { where.push("(',' || r.tags || ',') LIKE :tag ESCAPE '\\'"); p.tag = `%,${likeEscape(opts.tag)},%`; }
