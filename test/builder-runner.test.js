@@ -1097,11 +1097,262 @@ with tempfile.TemporaryDirectory(prefix="ast-exec-", dir="/tmp") as tmp:
     refused = json.loads(journal.getvalue())
     assert refused["category"] == "RATE_LIMITED" and refused["rest_calls"] == 1 and refused["rate_remaining"] == 0
     assert "触发匿名 GitHub REST 限流" in refused.get("error", ""), refused
-    summary = mod._audit_error_summary("失败 token=ghp_1234567890abcdefghij ::error::注入\\n第二行")
+    summary, summary_truncated = mod._audit_error_summary("失败 token=ghp_1234567890abcdefghij ::error::注入\\n第二行")
+    assert not summary_truncated
     assert "ghp_" not in summary and "[已脱敏]" in summary and "\\n" not in summary and "::error::" not in summary, summary
+    long_summary, long_truncated = mod._audit_error_summary("x" * 300)
+    assert long_truncated and len(long_summary) <= 240 and long_summary.endswith("…"), (len(long_summary), long_truncated)
+    def long_fail(*args, **kwargs):
+        raise mod.WrapperError("ADMISSION_UNAVAILABLE", "y" * 300)
+    eng_live.http_get = long_fail
+    journal.seek(0)
+    journal.truncate()
+    r2, w2 = os.pipe()
+    with os.fdopen(w2, "wb") as sender:
+        sender.write(b'{"type":"handshake","run_id":501,"run_attempt":1}' + bytes([10]))
+    with patch.object(sys, "stderr", journal), os.fdopen(r2, "rb") as inp:
+        assert eng_live.serve_connection(inp, io.BytesIO(), peer) == 1
+    long_refused = json.loads(journal.getvalue())
+    assert long_refused["category"] == "ADMISSION_UNAVAILABLE" and long_refused.get("error_truncated") is True, long_refused
+    assert len(long_refused.get("error", "")) <= 240
 
 print("EXECUTION_AND_LEDGER_OK")
 `;
   const res = runPy(py, [REPO_ROOT]);
   assert.match(res.stdout, /EXECUTION_AND_LEDGER_OK/);
+});
+
+test('§4.2 真实 HTTPS 适配层：超限不重试且保留原因，503 错误正文读取超时仍可重试，403/429 不重试', () => {
+  const py = `
+import hashlib, importlib.machinery, importlib.util, json, sys, tempfile, urllib.error
+from datetime import datetime, timezone
+from email.message import Message
+from pathlib import Path
+
+loader = importlib.machinery.SourceFileLoader("ast_mod", sys.argv[1])
+spec = importlib.util.spec_from_loader("ast_mod", loader)
+mod = importlib.util.module_from_spec(spec)
+sys.modules["ast_mod"] = mod
+loader.exec_module(mod)
+
+wf_bytes = b"name: tri-agent-dev # trusted workflow"
+wf_sha = hashlib.sha256(wf_bytes).hexdigest()
+now_utc = datetime(2026, 12, 15, 1, 6, 0, tzinfo=timezone.utc)
+hs = {"type": "handshake", "run_id": 9001, "run_attempt": 1}
+
+def headers(**kw):
+    m = Message()
+    for k, v in kw.items():
+        m[k.replace("_", "-")] = str(v)
+    return m
+
+class FakeResponse:
+    def __init__(self, status, hdrs, body):
+        self.status = status
+        self.headers = hdrs
+        self._body = body
+    def __enter__(self):
+        return self
+    def __exit__(self, *exc):
+        return False
+    def read(self, n=-1):
+        if n is None or n < 0:
+            n = len(self._body)
+        chunk, self._body = self._body[:n], self._body[n:]
+        return chunk
+
+class TimeoutBody:
+    def __init__(self):
+        self.closed = 0
+    def read(self, *args):
+        raise TimeoutError("error body timeout")
+    def close(self):
+        self.closed += 1
+
+run_obj = {
+    "id": 9001,
+    "repository": {"full_name": "zxq1002/AI-SOTA"},
+    "path": ".github/workflows/tri-agent-dev.yml",
+    "event": "workflow_dispatch",
+    "head_branch": "main",
+    "run_attempt": 1,
+    "status": "in_progress",
+    "conclusion": None,
+    "created_at": "2026-12-15T01:02:00Z",
+    "head_sha": "a" * 40,
+    "actor": {"login": "zxq1002"},
+    "triggering_actor": {"login": "zxq1002"},
+}
+jobs_obj = {
+    "total_count": 2,
+    "jobs": [
+        {"name": "prepare", "status": "completed", "conclusion": "success"},
+        {
+            "name": "build (opencode)",
+            "status": "in_progress",
+            "runner_id": 77,
+            "runner_name": "ora2",
+            "started_at": "2026-12-15T01:05:00Z",
+            "steps": [{"name": "运行 Builder（opencode，code）", "status": "in_progress"}],
+        },
+    ],
+}
+
+class Opener:
+    def __init__(self, handler):
+        self.handler = handler
+    def open(self, req, timeout=None):
+        return self.handler(req.full_url, timeout)
+
+orig_build_opener = mod.urllib.request.build_opener
+
+def run_with_handler(handler, fn):
+    mod.urllib.request.build_opener = lambda *a, **k: Opener(handler)
+    try:
+        return fn()
+    finally:
+        mod.urllib.request.build_opener = orig_build_opener
+
+with tempfile.TemporaryDirectory(prefix="ast-https-") as tmp:
+    checkout = Path(tmp) / "checkout"
+    (checkout / "src").mkdir(parents=True)
+    cfg = mod.HostConfig(
+        repo="zxq1002/AI-SOTA", runner_id=77, runner_name="ora2", checkout_root=checkout,
+        allowed_maintainers=frozenset({"zxq1002"}), enabled_seats=frozenset({"opencode"}),
+        allowed_workflow_sha256=wf_sha, enabled_at="2026-12-15T00:00:00Z",
+        allowed_uid=1002, state_dir=Path(tmp) / "state",
+        step_poll_retries=0, step_poll_delay_sec=0.0,
+    )
+
+    # 1) REST 返回 200 且正文超限：只请求一次、保留超限原因、不进入瞬态重试
+    rest_calls = []
+    sleeps = []
+    def rest_oversize(url, timeout):
+        rest_calls.append(url)
+        return FakeResponse(200, headers(x_ratelimit_remaining=55, x_ratelimit_reset=1797336000), b"x" * (mod.MAX_REST_BODY_BYTES + 1))
+    def check_rest_oversize():
+        try:
+            mod.verify_handshake_admission(hs, cfg, http_get=mod.default_https_get, wall_now=lambda: now_utc, sleep_fn=sleeps.append)
+            raise AssertionError("REST 超限必须失败")
+        except mod.WrapperError as exc:
+            assert exc.category == "ADMISSION_UNAVAILABLE", exc.category
+            assert "响应超过大小上限" in exc.message and not exc.message.startswith("HTTPS 请求失败:"), exc.message
+    run_with_handler(rest_oversize, check_rest_oversize)
+    assert len(rest_calls) == 1 and sleeps == [], (rest_calls, sleeps)
+
+    # 2) raw workflow 正文超限：仅发起 1 次 raw 请求、保留超限原因
+    raw_calls = []
+    sleeps = []
+    def raw_oversize(url, timeout):
+        if url.startswith("https://raw.githubusercontent.com/"):
+            raw_calls.append(url)
+            return FakeResponse(200, headers(), b"w" * (mod.MAX_RAW_WORKFLOW_BYTES + 1))
+        return FakeResponse(200, headers(x_ratelimit_remaining=55, x_ratelimit_reset=1797336000), json.dumps(run_obj).encode())
+    def check_raw_oversize():
+        try:
+            mod.verify_handshake_admission(hs, cfg, http_get=mod.default_https_get, wall_now=lambda: now_utc, sleep_fn=sleeps.append)
+            raise AssertionError("raw 超限必须失败")
+        except mod.WrapperError as exc:
+            assert exc.category == "ADMISSION_UNAVAILABLE", exc.category
+            assert "响应超过大小上限" in exc.message and not exc.message.startswith("HTTPS 请求失败:"), exc.message
+    run_with_handler(raw_oversize, check_raw_oversize)
+    assert len(raw_calls) == 1 and sleeps == [], (raw_calls, sleeps)
+
+    # 3) REST 首次 503 且错误正文读取超时：关闭错误响应并重试一次后准入成功
+    state = {"run": 0, "bodies": []}
+    sleeps = []
+    def rest_503_body_timeout_once(url, timeout):
+        if url.startswith("https://raw.githubusercontent.com/"):
+            return FakeResponse(200, headers(), wf_bytes)
+        if "/attempts/" in url:
+            return FakeResponse(200, headers(x_ratelimit_remaining=55, x_ratelimit_reset=1797336000), json.dumps(jobs_obj).encode())
+        state["run"] += 1
+        if state["run"] == 1:
+            body = TimeoutBody()
+            state["bodies"].append(body)
+            raise urllib.error.HTTPError(url, 503, "Service Unavailable", headers(x_ratelimit_remaining=55), body)
+        return FakeResponse(200, headers(x_ratelimit_remaining=55, x_ratelimit_reset=1797336000), json.dumps(run_obj).encode())
+    def check_rest_503_once():
+        adm = mod.verify_handshake_admission(hs, cfg, http_get=mod.default_https_get, wall_now=lambda: now_utc, sleep_fn=sleeps.append)
+        assert (adm.stage, adm.rest_calls) == ("build", 4), (adm.stage, adm.rest_calls)
+    run_with_handler(rest_503_body_timeout_once, check_rest_503_once)
+    assert state["run"] == 3 and len(sleeps) == 1 and state["bodies"][0].closed >= 1, (state, sleeps)
+
+    # 4) raw 首次 503 且错误正文读取超时：重试一次后准入成功
+    state = {"raw": 0, "bodies": []}
+    sleeps = []
+    def raw_503_body_timeout_once(url, timeout):
+        if url.startswith("https://raw.githubusercontent.com/"):
+            state["raw"] += 1
+            if state["raw"] == 1:
+                body = TimeoutBody()
+                state["bodies"].append(body)
+                raise urllib.error.HTTPError(url, 503, "Service Unavailable", headers(), body)
+            return FakeResponse(200, headers(), wf_bytes)
+        if "/attempts/" in url:
+            return FakeResponse(200, headers(x_ratelimit_remaining=55, x_ratelimit_reset=1797336000), json.dumps(jobs_obj).encode())
+        return FakeResponse(200, headers(x_ratelimit_remaining=55, x_ratelimit_reset=1797336000), json.dumps(run_obj).encode())
+    def check_raw_503_once():
+        adm = mod.verify_handshake_admission(hs, cfg, http_get=mod.default_https_get, wall_now=lambda: now_utc, sleep_fn=sleeps.append)
+        assert adm.stage == "build", adm.stage
+    run_with_handler(raw_503_body_timeout_once, check_raw_503_once)
+    assert state["raw"] == 2 and len(sleeps) == 1 and state["bodies"][0].closed >= 1, (state, sleeps)
+
+    # 5) REST 持续 503：最多请求 2 次并保留 HTTP 503 诊断
+    state = {"run": 0, "bodies": []}
+    sleeps = []
+    def rest_503_always(url, timeout):
+        if "/actions/runs/" in url and "/attempts/" not in url:
+            state["run"] += 1
+            body = TimeoutBody()
+            state["bodies"].append(body)
+            raise urllib.error.HTTPError(url, 503, "Service Unavailable", headers(x_ratelimit_remaining=55), body)
+        raise AssertionError("持续 503 后不得继续请求其他地址")
+    try:
+        run_with_handler(rest_503_always, lambda: mod.verify_handshake_admission(
+            hs, cfg, http_get=mod.default_https_get, wall_now=lambda: now_utc, sleep_fn=sleeps.append))
+        raise AssertionError("持续 503 必须失败")
+    except mod.WrapperError as exc:
+        assert exc.category == "ADMISSION_UNAVAILABLE" and "HTTP 503" in exc.message, exc.message
+    assert state["run"] == 2 and len(sleeps) == 1 and all(b.closed >= 1 for b in state["bodies"]), (state, sleeps)
+
+    # 6) raw 持续 503：最多请求 2 次并保留 HTTP 503 诊断
+    state = {"raw": 0, "bodies": []}
+    sleeps = []
+    def raw_503_always(url, timeout):
+        if url.startswith("https://raw.githubusercontent.com/"):
+            state["raw"] += 1
+            body = TimeoutBody()
+            state["bodies"].append(body)
+            raise urllib.error.HTTPError(url, 503, "Service Unavailable", headers(), body)
+        if "/attempts/" in url:
+            raise AssertionError("raw 持续 503 后不得继续请求")
+        return FakeResponse(200, headers(x_ratelimit_remaining=55, x_ratelimit_reset=1797336000), json.dumps(run_obj).encode())
+    try:
+        run_with_handler(raw_503_always, lambda: mod.verify_handshake_admission(
+            hs, cfg, http_get=mod.default_https_get, wall_now=lambda: now_utc, sleep_fn=sleeps.append))
+        raise AssertionError("raw 持续 503 必须失败")
+    except mod.WrapperError as exc:
+        assert exc.category == "ADMISSION_UNAVAILABLE" and "HTTP 503" in exc.message, exc.message
+    assert state["raw"] == 2 and len(sleeps) == 1 and all(b.closed >= 1 for b in state["bodies"]), (state, sleeps)
+
+    # 7) 403/429：限流分类保持不变且不重试
+    for status in (403, 429):
+        calls = []
+        sleeps = []
+        def rate_limited(url, timeout, status=status):
+            calls.append(url)
+            raise urllib.error.HTTPError(url, status, "Rate limited", headers(x_ratelimit_remaining=0, x_ratelimit_reset=1797336000), TimeoutBody())
+        try:
+            run_with_handler(rate_limited, lambda: mod.verify_handshake_admission(
+                hs, cfg, http_get=mod.default_https_get, wall_now=lambda: now_utc, sleep_fn=sleeps.append))
+            raise AssertionError("限流必须失败")
+        except mod.WrapperError as exc:
+            assert exc.category == "RATE_LIMITED", (status, exc.category, exc.message)
+        assert len(calls) == 1 and sleeps == [], (status, calls, sleeps)
+
+print("HTTPS_ADAPTER_OK")
+`;
+  const res = runPy(py, [REPO_ROOT]);
+  assert.match(res.stdout, /HTTPS_ADAPTER_OK/);
 });

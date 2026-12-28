@@ -445,12 +445,17 @@ def default_https_get(url: str, *, accept: str = "application/json", timeout: fl
                 chunks.append(chunk)
             hdrs = {k.lower(): v for k, v in resp.headers.items()}
             return HttpResponse(status=int(resp.status), headers=hdrs, body=b"".join(chunks))
-    except RedirectBlockedError:
+    except WrapperError:
+        # 响应超限与重定向保持原类别、原因和消息，不得被通用异常改写或进入瞬态重试。
         raise
     except urllib.error.HTTPError as exc:
         hdrs = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
-        body = exc.read(65536) if hasattr(exc, "read") else b""
-        return HttpResponse(status=int(exc.code), headers=hdrs, body=body)
+        try:
+            exc.close()
+        except Exception:
+            pass
+        # 非成功响应的分类只需状态码与响应头；不读取可能超时的错误正文。
+        return HttpResponse(status=int(exc.code), headers=hdrs, body=b"")
     except Exception as exc:
         raise WrapperError("ADMISSION_UNAVAILABLE", f"HTTPS 请求失败: {type(exc).__name__}") from exc
 
@@ -1389,13 +1394,13 @@ def audit(event: str, **fields: Any) -> None:
         pass
 
 
-def _audit_error_summary(message: Any, limit: int = 240) -> str:
-    """生成可写入宿主审计日志的单行脱敏错误摘要，避免正文或凭据落入日志。"""
+def _audit_error_summary(message: Any, limit: int = 240) -> tuple[str, bool]:
+    """生成可写入宿主审计日志的单行脱敏错误摘要，并返回本次截断状态。"""
     cleaned, truncated = diagnostics.clean_text(str(message or ""), limit=limit)
     text = " ".join(cleaned.split())
     if truncated and text and not text.endswith("…"):
         text = text[:-1] + "…" if len(text) >= limit else text + "…"
-    return text
+    return text, truncated
 
 
 def reconcile_ledgers(
@@ -2011,8 +2016,9 @@ class BuilderTestEngine:
                     "duration_ms": int((self.clock() - start) * 1000),
                 }
                 if not obj["ok"] and isinstance(obj.get("error"), str) and obj["error"]:
-                    fields["error"] = _audit_error_summary(obj["error"])
-                    if obj.get("truncated"):
+                    summary, summary_truncated = _audit_error_summary(obj["error"])
+                    fields["error"] = summary
+                    if obj.get("truncated") or summary_truncated:
                         fields["error_truncated"] = True
                 audit("handshake", **fields)
             elif obj["type"] == "run":
@@ -2243,7 +2249,11 @@ def main(argv: list[str] | None = None) -> int:
             os.write(1, err)
         except OSError:
             pass
-        audit("handshake", ok=False, category=exc.category, rest_calls=0, error=_audit_error_summary(exc.message))
+        summary, summary_truncated = _audit_error_summary(exc.message)
+        fields: dict[str, Any] = {"ok": False, "category": exc.category, "rest_calls": 0, "error": summary}
+        if summary_truncated:
+            fields["error_truncated"] = True
+        audit("handshake", **fields)
         return 1
 
     engine = BuilderTestEngine(config)
