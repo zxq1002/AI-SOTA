@@ -2290,6 +2290,8 @@ class ReviewBlockingRegressionTests(TrackingBase):
                  "routeRevision": "1", "responsibility": "主持", "effort": "high"},
                 {"id": "skeptic", "model": "seat-model", "routeId": "route-test",
                  "routeRevision": "1", "responsibility": "质疑", "effort": "high"},
+                {"id": "verifier", "model": "seat-model", "routeId": "route-test",
+                 "routeRevision": "1", "responsibility": "核验", "effort": "high"},
             ]
         class FakeProxy:
             base_url = "http://127.0.0.1:1"
@@ -2328,7 +2330,8 @@ class ReviewBlockingRegressionTests(TrackingBase):
                                      cancel=threading.Event(), model_config={}, proxy=FakeProxy(),
                                      get_route_by_id=lambda _rid: route, report=lambda *a, **k: None)
             with patch.object(worker, "configured_seats", return_value={"seats": rows()}), \
-                    patch.object(worker, "compatible_council_seats", return_value=["primary-chair", "skeptic"]):
+                    patch.object(worker, "compatible_council_seats",
+                                 return_value=["primary-chair", "skeptic", "verifier"]):
                 cd = worker.CouncilDispatch(runner, self.wd, stage, attempt)
             cd.project_env = {}
             return cd
@@ -2400,7 +2403,11 @@ class ReviewBlockingRegressionTests(TrackingBase):
             (self.wd / "sota" / "r4-evidence.md").write_text("漂移后的新证据。\n", encoding="utf-8")
             cd3.request("dispatch", {"archive": str(archive3), "seat": "skeptic",
                                      "phase": "independent-advice", "prompt": "合成议题\n漂移后的新证据。\n"})
-        for seat in ("primary-chair", "skeptic"):
+            # 漂移后即使文件再次变化/恢复，后续席位也不得重新绑定该路径
+            (self.wd / "sota" / "r4-evidence.md").write_text("再次写入的新版本。\n", encoding="utf-8")
+            cd3.request("dispatch", {"archive": str(archive3), "seat": "verifier",
+                                     "phase": "independent-advice", "prompt": "合成议题\n再次写入的新版本。\n"})
+        for seat in ("primary-chair", "skeptic", "verifier"):
             binding = worker.load_material_snapshot(
                 self.topic, "r4", run_id=run_id3, archive_root=("runs", "r4-3"), seat_id=seat)
             self.assertNotIn("sota/r4-evidence.md", binding["materials"])
@@ -2574,12 +2581,16 @@ class ReviewBlockingRegressionTests(TrackingBase):
         short_new = "# 合成报告\n## 条款\n条款 C-03 95\n"
         run_case("short-value-anchor", short_parent, short_new,
                  "条款 C-03 0.8", "条款 C-03 95", "C-03", target_object="条款 C-03")
+        p95_parent = "# 合成报告\n## 条款\n条款 C-03 请求延迟 P95 阈值为 80 ms。\n"
+        p95_new = "# 合成报告\n## 条款\n条款 C-03 请求延迟 P99 阈值为 95 ms。\n"
+        run_case("p95-p99-anchor", p95_parent, p95_new,
+                 "条款 C-03 请求延迟 P95 阈值为 80 ms。",
+                 "条款 C-03 请求延迟 P99 阈值为 95 ms。", "C-03", target_object="请求延迟")
+        run_case("p95-p99-no-anchor", p95_parent, p95_new,
+                 "条款 C-03 请求延迟 P95 阈值为 80 ms。",
+                 "条款 C-03 请求延迟 P99 阈值为 95 ms。", None, target_object="请求延迟")
 
     def test_quote_front_qualifier_and_value_revision_continue(self):
-        approve = {
-            "strong_objections": [], "passable": True, "not_passable_reasons": [],
-            "seat_verdicts": [dict(s, final="APPROVE") for s in self.fx["verdict"]["seat_verdicts"]],
-        }
         worker.strong_blocker_ledger_path(self.topic).unlink(missing_ok=True)
         parent_text = "# 合成报告\n## 证据章节\n条款 C-01 要求提供可复现的一手来源和版本日期。\n"
         new_text = "# 合成报告\n## 证据章节\n生产环境下，条款 C-01 要求提供可复现的一手来源和版本日期。\n"
@@ -2622,6 +2633,56 @@ class ReviewBlockingRegressionTests(TrackingBase):
             "claim_dimension": "threshold_spec", "continuation_id": bid3,
         }])
         self.assertEqual(l4["items"][0]["linkStatus"], "continued")
+
+    def test_per_seat_material_binding_drives_revision_count_closure_and_reopen(self):
+        def prepare_round(archive, evidence_content, seat_text=None):
+            (self.wd / "sota" / "r4-evidence.md").write_text(evidence_content, encoding="utf-8")
+            self.set_report(self.fx["report"]["text"])
+            r, v, c = self.make_full_round(archive, seat_text=seat_text)
+            # 模拟反向派发：primary-chair 未收到证据文件，skeptic 收到该文件
+            worker.record_dispatch_material_snapshot(
+                self.wd, self.topic, "r4", c.run_id, ("runs", archive), "primary-chair",
+                "合成议题\n" + self.fx["report"]["text"])
+            return r, v, c
+        def evidence_block(quote, **extra):
+            return {
+                "ordinal": 0, "seatIndex": 1, "seat": "skeptic", "phase": "critiques",
+                "materialRole": "evidence", "location": "sota/r4-evidence.md:1",
+                "startLine": 1, "endLine": 1, "quote": quote,
+                "proposition": "证据需要补充", "scope": "适用范围：合成产品生产部署",
+                "target_object": "条款 C-09", "claim_dimension": "fact_evidence", **extra,
+            }
+        old_ev = "条款 C-09 要求提供可复现证据。\n"
+        r1, v1, c1 = prepare_round("r4-seat1", old_ev)
+        l1 = self.run_tracker(r1, v1, c1, [evidence_block(old_ev.strip())])
+        item = l1["items"][0]
+        bid = item["blockerId"]
+        self.assertEqual(item["evidenceQuality"], "verified")
+        self.assertIn("r4-evidence.md", item["history"][-1]["manuscript"]["r4MaterialsSha256"] or {})
+        # 次轮仅更新 skeptic 收到的证据文件，工作稿不变：按阻塞项所属席位计次
+        ev2 = "条款 C-09 要求提供可复现证据并标注采集日期。\n"
+        r2, v2, c2 = prepare_round("r4-seat2", ev2)
+        l2 = self.run_tracker(
+            r2, v2, c2, [evidence_block(ev2.strip(), continuation_id=bid)],
+            revision_context={"executionMode": "auto", "revisionExecuted": True})
+        self.assertEqual(l2["items"][0]["linkStatus"], "continued")
+        self.assertEqual(l2["items"][0]["autoFailures"], 1)
+        self.assertEqual(l2["items"][0]["consecutiveFailures"], 1)
+        # 再次仅更新 skeptic 证据文件：显式机器行可闭环
+        ev3 = "条款 C-09 要求提供可复现证据并标注采集日期与版本。\n"
+        machine_line = f"BLOCKER_RESOLVED: {bid}"
+        r3, v3, c3 = prepare_round("r4-seat3", ev3,
+                                   seat_text=f"## 复核\n\n{machine_line}\n\nVERDICT: REVISE\n")
+        l3 = self.run_tracker(r3, v3, c3, [])
+        self.assertEqual(l3["items"][0]["currentStatus"], "RESOLVED")
+        # 已闭环后仅更新 skeptic 证据文件：带新证据可重开
+        ev4 = "条款 C-09 要求提供可复现证据并标注采集日期、版本与责任方。\n"
+        r4, v4, c4 = prepare_round("r4-seat4", ev4)
+        l4 = self.run_tracker(r4, v4, c4, [evidence_block(ev4.strip(), continuation_id=bid,
+                                                          reopen_reason="new_evidence")])
+        self.assertEqual(l4["items"][0]["currentStatus"], "REOPENED")
+        self.assertEqual(l4["items"][0]["reopenCount"], 1)
+        self.assertEqual(l4["items"][0]["lastReopenReason"], "new_evidence")
 
     def test_missing_trusted_material_binding_never_falls_back_to_live_workspace(self):
         self.set_report(self.fx["report"]["text"])

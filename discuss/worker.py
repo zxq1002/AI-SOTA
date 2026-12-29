@@ -10900,7 +10900,7 @@ def record_dispatch_material_snapshot(wd, topic, stage, run_id, archive_root, se
             record = {
                 "version": MATERIAL_SNAPSHOT_VERSION, "stage": stage, "runId": run_id,
                 "archiveRoot": list(root), "manuscript": None, "materials": {},
-                "seats": {}, "capturedAt": now_iso(),
+                "seats": {}, "driftedMaterials": [], "capturedAt": now_iso(),
             }
         else:
             record = json.loads(json.dumps(existing, ensure_ascii=False))
@@ -10916,11 +10916,17 @@ def record_dispatch_material_snapshot(wd, topic, stage, run_id, archive_root, se
             }
             record["materials"] = _clean_material_entries(record.get("materials")) or {}
             record["manuscript"] = _clean_manuscript_snapshot(record.get("manuscript"))
+        drifted = ({rel for rel in record.get("driftedMaterials", []) if isinstance(rel, str)}
+                   if isinstance(record.get("driftedMaterials"), list) else set())
+        for rel in drifted:
+            seat_materials.pop(rel, None)
         had_seats = bool(record["seats"])
-        bound_rels = set(record["materials"].keys())
+        bound_rels = set(record["materials"].keys()) | set(drifted)
         for item in record["seats"].values():
             bound_rels.update(item.get("materials", {}).keys())
         for rel in bound_rels:
+            if rel in drifted:
+                continue
             try:
                 current_sha = _sha256_text(safe_read(wd, *split_rel(rel), errors="strict"))
             except Exception:
@@ -10932,11 +10938,13 @@ def record_dispatch_material_snapshot(wd, topic, stage, run_id, archive_root, se
                 if rel in item.get("materials", {}):
                     stored_shas.add(item["materials"][rel]["sha256"])
             if current_sha is None or any(sha != current_sha for sha in stored_shas):
-                # 磁盘版本在席位间发生漂移/缺失：该材料从所有席位绑定移除，不允许作为证据。
+                # 磁盘版本在席位间发生漂移/缺失：该路径永久禁止在本 run 后续席位重新绑定。
+                drifted.add(rel)
                 seat_materials.pop(rel, None)
                 record["materials"].pop(rel, None)
                 for item in record["seats"].values():
                     item.get("materials", {}).pop(rel, None)
+        record["driftedMaterials"] = sorted(drifted)
         if not had_seats:
             record["manuscript"] = current_manuscript
         elif record["manuscript"] != current_manuscript:
@@ -11541,8 +11549,14 @@ def _strip_quote_locator(quote, anchor_id=None):
 def _claim_edit_core(quote, anchor_id=None):
     key = _claim_atom_key(_strip_quote_locator(quote, anchor_id))
     key = key.replace("：", "").replace(":", "")
-    key = re.sub(r"[0-9０-９]+(?:\.[0-9０-９]+)?%?", "", key)
-    return re.sub(r"[和与及或]", "", key)
+    kept = []
+    for part in re.findall(r"[a-z0-9]+|[^a-z0-9]+", key):
+        # 保留 P95 / ISO27001 等字母前缀标识中的数字，只忽略独立数值（阈值/百分比/时长等）。
+        if re.fullmatch(r"[a-z][a-z0-9]*[0-9][a-z0-9]*", part):
+            kept.append(part)
+        else:
+            kept.append(re.sub(r"[0-9]+", "", part))
+    return re.sub(r"[和与及或]", "", "".join(kept))
 
 
 def _quote_local_edit_compatible(parent_quote, current_quote, anchor_id=None):
@@ -11870,6 +11884,7 @@ class StrongBlockerTracker:
         self.formal_valid = _formal_review_valid(verdict)
         self.material_binding = _material_binding_for(wd, topic, stage, control, self.archive_parts)
         self._seat_binding_cache = {}
+        self._seat_manuscript_cache = {}
         manuscript_binding = self.material_binding
         if self.control is not None and not isinstance(manuscript_binding, dict):
             # 可信派发轮次缺少私有绑定/写盘异常时不得回退读取可写工作区文件。
@@ -11884,6 +11899,33 @@ class StrongBlockerTracker:
             self._seat_binding_cache[sid] = _material_binding_for(
                 self.wd, self.topic, self.stage, self.control, self.archive_parts, seat_id=sid)
         return self._seat_binding_cache[sid]
+
+    def _seat_id_for(self, seat, seat_index):
+        for row in self.plan:
+            if row.get("seat") == seat and row.get("seatIndex") == seat_index:
+                return row.get("id") or seat
+        return seat if isinstance(seat, str) and seat else None
+
+    def _seat_id_for_observation(self, observation):
+        if isinstance(observation, dict):
+            sid = observation.get("seatId")
+            if isinstance(sid, str) and sid:
+                return sid
+            return self._seat_id_for(observation.get("seat"), observation.get("seatIndex"))
+        return None
+
+    def _manuscript_for_seat_id(self, seat_id):
+        if seat_id in self._seat_manuscript_cache:
+            return self._seat_manuscript_cache[seat_id]
+        binding = None
+        if isinstance(seat_id, str) and seat_id:
+            binding = _material_binding_for(
+                self.wd, self.topic, self.stage, self.control, self.archive_parts, seat_id=seat_id)
+        if self.control is not None and not isinstance(binding, dict):
+            binding = {}
+        snapshot = manuscript_snapshot(self.wd, self.stage, self.result, binding)
+        self._seat_manuscript_cache[seat_id] = snapshot
+        return snapshot
 
     def _trust_for(self, row):
         key = (row["seat"], row["seatIndex"])
@@ -11924,7 +11966,8 @@ class StrongBlockerTracker:
 
     def _manuscript_changed(self, parent):
         prev = (parent.get("history") or [{}])[-1].get("manuscript") or {}
-        return _manuscript_content_changed(prev, self.manuscript or {})
+        seat_id = self._seat_id_for(parent.get("seat"), parent.get("seatIndex"))
+        return _manuscript_content_changed(prev, self._manuscript_for_seat_id(seat_id) or {})
 
     def _revision_basis(self, parent=None):
         mode = self._revision_mode()
@@ -11953,7 +11996,8 @@ class StrongBlockerTracker:
             "sourceFile": observation.get("sourceFile"), "sourceSha256": observation.get("sourceSha256"),
             "verdictTrust": verdict_trust,
             **_history_anchor_fields(observation),
-            "manuscript": manuscript if manuscript is not None else self.manuscript,
+            "manuscript": manuscript if manuscript is not None else self._manuscript_for_seat_id(
+                self._seat_id_for_observation(observation)),
             "revisionBasis": revision_basis if revision_basis is not None else self._revision_basis(existing_last),
             "reviewConclusion": review_conclusion, "closureEvidence": closure_evidence,
             "statusBefore": status_before,
@@ -12069,8 +12113,10 @@ class StrongBlockerTracker:
         if self.revision_occurred_override is not None:
             return bool(self.revision_occurred_override)
         parent_stage = (parent.get("history") or [{}])[-1].get("stage")
+        current = self._manuscript_for_seat_id(
+            self._seat_id_for(parent.get("seat"), parent.get("seatIndex")))
         return _revision_stage_occurred(self.wd, parent_stage, self.stage,
-                                        context=self.revision_context, current_manuscript=self.manuscript)
+                                        context=self.revision_context, current_manuscript=current)
 
     def _parent_anchor_with_material(self, parent):
         last = (parent.get("history") or [{}])[-1]
@@ -12314,7 +12360,9 @@ class StrongBlockerTracker:
                     if not obs.get("reopenReason"):
                         conflict_item(obs, cid, "invalid_reopen_reason")
                         continue
-                    if not closure_manuscript or not _manuscript_content_changed(closure_manuscript, self.manuscript or {}):
+                    current_manuscript = self._manuscript_for_seat_id(self._seat_id_for_observation(obs))
+                    if not closure_manuscript or not _manuscript_content_changed(
+                            closure_manuscript, current_manuscript or {}):
                         conflict_item(obs, cid, "missing_new_evidence")
                         continue
                     base = self._entry_base(
