@@ -1075,6 +1075,7 @@ export function createTopicRoutes(d) {
         const res = topics.claim({
           interpretationProtocol: req.body?.interpretationProtocol || 0,
           autoR4Protocol: req.body?.autoR4Protocol,
+          r4TrackingProtocol: req.body?.r4TrackingProtocol,
           readiness: req.body?.readiness && typeof req.body.readiness === 'object' ? req.body.readiness : null,
           protocolIncompatible,
           needsRevalidation,

@@ -9704,10 +9704,10 @@ def expand_review_objections(items):
     return expanded
 
 
-def prose_lines(text):
-    """与讨论组 scripts/lib/council-result.py 一致：去掉围栏代码块、缩进代码和引用行后的非空行；围栏未闭合返回 None"""
+def prose_lines_with_numbers(text):
+    """与讨论组 scripts/lib/council-result.py 一致：返回 [(物理行号, 非空正文行)]，保留原始文件 1-based 行号；围栏未闭合返回 None"""
     lines, fence = [], None
-    for line in text.splitlines():
+    for number, line in enumerate(str(text or "").splitlines(), start=1):
         indent = re.match(r"[ \t]*", line).group()
         raw = indent.expandtabs(4) + line[len(indent):]
         if fence:
@@ -9720,8 +9720,14 @@ def prose_lines(text):
             continue
         if raw.startswith("    ") or raw.lstrip().startswith(">") or not raw.strip():
             continue
-        lines.append(raw.strip())
+        lines.append((number, raw.strip()))
     return None if fence else lines
+
+
+def prose_lines(text):
+    """与讨论组 scripts/lib/council-result.py 一致：去掉围栏代码块、缩进代码和引用行后的非空行；围栏未闭合返回 None"""
+    numbered = prose_lines_with_numbers(text)
+    return None if numbered is None else [line for _, line in numbered]
 
 
 OBJECTION_VERDICT_RE = re.compile(r"^OBJECTION_VERDICT:\s*([0-9a-fA-F]{64})\s+(ACCEPT_FIX|ACCEPT_REBUTTAL|REJECT)$")
@@ -10114,13 +10120,14 @@ def _match_strong_seat(item, plan_rows):
 
 def _blocking_phase(item, row, verdict):
     raw = item.get("phase") if isinstance(item, dict) else None
-    if raw in PHASE_LABEL:
+    if isinstance(raw, str) and raw in PHASE_LABEL:
         return raw
     if isinstance(verdict, dict):
-        for seat in verdict.get("seat_verdicts") or []:
+        seats = verdict.get("seat_verdicts")
+        for seat in seats if isinstance(seats, list) else []:
             if isinstance(seat, dict) and seat.get("index") == row["seatIndex"]:
                 final_phase = seat.get("final_phase")
-                if final_phase in PHASE_LABEL:
+                if isinstance(final_phase, str) and final_phase in PHASE_LABEL:
                     return final_phase
         if verdict.get("collected_only") is True:
             return "responses"
@@ -10130,19 +10137,29 @@ def _blocking_phase(item, row, verdict):
 def _seat_final_vote(verdict, row):
     if not isinstance(verdict, dict):
         return None, False
-    for item in verdict.get("strong_unparsed") or []:
+    unparsed = verdict.get("strong_unparsed")
+    for item in unparsed if isinstance(unparsed, list) else []:
         if isinstance(item, dict) and item.get("index") == row["seatIndex"]:
             return None, False
-    for item in verdict.get("strong_objections") or []:
-        if isinstance(item, dict) and item.get("index") == row["seatIndex"]:
-            vote = item.get("verdict") if isinstance(item.get("verdict"), str) else "REVISE"
-            return vote, vote in REVIEW_VERDICTS
+    seat_vote = None
     seats = verdict.get("seat_verdicts")
     if isinstance(seats, list) and 0 <= row["seatIndex"] < len(seats) and isinstance(seats[row["seatIndex"]], dict):
-        seat = seats[row["seatIndex"]]
-        vote = seat.get("final")
+        vote = seats[row["seatIndex"]].get("final")
         if isinstance(vote, str) and vote in REVIEW_VERDICTS:
-            return vote, True
+            seat_vote = vote
+    strong_vote = None
+    strong = verdict.get("strong_objections")
+    for item in strong if isinstance(strong, list) else []:
+        if isinstance(item, dict) and item.get("index") == row["seatIndex"]:
+            vote = item.get("verdict") if isinstance(item.get("verdict"), str) else "REVISE"
+            strong_vote = vote if isinstance(vote, str) and vote in REVIEW_VERDICTS else None
+            break
+    if strong_vote is not None:
+        if seat_vote is not None and seat_vote != strong_vote:
+            return None, False
+        return strong_vote, True
+    if seat_vote is not None:
+        return seat_vote, True
     return None, False
 
 
@@ -10328,39 +10345,91 @@ def _seat_dispatch_trust(wd, archive_parts, row, verdict, control):
             "sourceFile": final_file, "sourceSha256": final_sha, "sourceText": final_text}
 
 
-def _read_blocking_material(wd, stage, result, item, role):
-    candidates = []
+def _normalize_material_rel(value):
+    if not isinstance(value, str):
+        return None
+    rel = value.strip().replace("\\", "/")
+    while rel.startswith("./"):
+        rel = rel[2:]
+    if not rel or "\x00" in rel or rel.startswith("/") or any(part in ("", ".", "..") for part in rel.split("/")):
+        return None
+    return rel
+
+
+def _parse_declared_material(item):
+    """读取宿主声明的材料路径与行号；只用于核对是否为调度器确认的送审材料，绝不信任为读取路径。"""
+    if not isinstance(item, dict):
+        return None, None, False
     explicit = item.get("source_file", item.get("sourceFile"))
-    if isinstance(explicit, str) and explicit.strip():
-        candidates.append(explicit.strip())
+    explicit_rel = None
+    if explicit is not None and not (isinstance(explicit, str) and not explicit.strip()):
+        explicit_rel = _normalize_material_rel(explicit)
+        if explicit_rel is None:
+            return None, None, True
     location = item.get("location")
-    if isinstance(location, str):
-        m = re.match(r"^([A-Za-z0-9._/-]+\.md):\d+", location.strip())
-        if m:
-            candidates.append(m.group(1))
+    loc_rel, loc_range, malformed = None, None, False
+    if isinstance(location, str) and location.strip():
+        m = re.fullmatch(r"([A-Za-z0-9._/-]+\.md)(?::(\d+)(?:-(\d+))?)?", location.strip())
+        if not m:
+            malformed = True
+        else:
+            loc_rel = _normalize_material_rel(m.group(1))
+            if loc_rel is None:
+                malformed = True
+            elif m.group(2):
+                start = int(m.group(2))
+                end = int(m.group(3)) if m.group(3) else start
+                loc_range = (start, end)
+    elif location is not None and not isinstance(location, str):
+        malformed = True
+    if explicit_rel and loc_rel and explicit_rel != loc_rel:
+        return explicit_rel, loc_range, True
+    return explicit_rel or loc_rel, loc_range, malformed
+
+
+def _allowed_blocking_material_paths(wd, stage, result, role):
+    role = _blocking_material_role({"materialRole": role})
+    paths = []
     if role == "report":
         report_file = resolve_stage_report_file(wd, stage, result)
-        if report_file:
-            candidates.append(report_file)
-    elif role == "body":
-        cand = f"sota/{stage}-body.md" if stage in ("r2", "r3", "r4") else "sota/r4-body.md"
-        candidates.append(cand)
-        report_file = resolve_stage_report_file(wd, stage, result)
-        if report_file:
-            candidates.append(report_file)
-    elif role == "evidence":
-        candidates.extend([f"sota/{stage}-evidence.md", "sota/research.md"])
-    elif role == "brief":
-        candidates.append(f"sota/{stage}-brief.md")
+        rel = _normalize_material_rel(report_file)
+        if rel:
+            paths.append(rel)
+    elif role in ("body", "r4-body"):
+        for rel in ([f"sota/{stage}-body.md"] if stage in ("r2", "r3") else []) + ["sota/r4-body.md"]:
+            if rel not in paths:
+                paths.append(rel)
+    elif role in ("evidence", "r4-evidence"):
+        for rel in ([f"sota/{stage}-evidence.md"] if stage in ("r2", "r3") else []) + ["sota/r4-evidence.md", "sota/research.md"]:
+            if rel not in paths:
+                paths.append(rel)
+    elif role in ("brief", "r4-brief"):
+        for rel in ([f"sota/{stage}-brief.md"] if stage in ("r2", "r3") else []) + ["sota/r4-brief.md"]:
+            if rel not in paths:
+                paths.append(rel)
     elif role == "sources":
-        candidates.append("sota/research.md")
+        paths.append("sota/research.md")
+    return paths
+
+
+def _read_blocking_material(wd, stage, result, item, role):
+    """仅从调度器确认的送审材料路径读取；返回 (rel, text, sha, problem)。"""
+    allowed = _allowed_blocking_material_paths(wd, stage, result, role)
+    declared, _loc_range, malformed = _parse_declared_material(item)
+    if malformed:
+        return None, None, None, "material_declaration_invalid"
+    if declared is not None and declared not in allowed:
+        return None, None, None, "material_path_mismatch"
+    candidates = [declared] if declared else allowed
     for rel in candidates:
+        if rel not in allowed:
+            continue
         try:
             text = safe_read(wd, *split_rel(rel), errors="strict")
         except Exception:
             continue
-        return rel, text, _sha256_text(text)
-    return None, None, None
+        return rel, text, _sha256_text(text), None
+    return None, None, None, "material_unavailable"
 
 
 def _prior_report_stage(stage):
@@ -10368,10 +10437,7 @@ def _prior_report_stage(stage):
 
 
 def resolve_stage_report_file(wd, stage, result):
-    if isinstance(result, dict):
-        report = result.get("report_file")
-        if isinstance(report, str) and report.strip():
-            return report.strip()
+    """以调度器已采纳的前序阶段工作稿为准；仅在没有前序记录时兼容直接调用。"""
     prior = _prior_report_stage(stage)
     if prior and wd:
         try:
@@ -10381,10 +10447,15 @@ def resolve_stage_report_file(wd, stage, result):
                 return report.strip()
         except Exception:
             pass
+    if isinstance(result, dict):
+        report = result.get("report_file")
+        if isinstance(report, str) and report.strip():
+            return report.strip()
     return None
 
 
 def manuscript_snapshot(wd, stage, result):
+    """稿件快照按内容摘要计算：路径变化、缺失字段或新出现的材料键不算修订。"""
     report_file = resolve_stage_report_file(wd, stage, result)
     report_sha = None
     if report_file and wd:
@@ -10393,16 +10464,16 @@ def manuscript_snapshot(wd, stage, result):
         except Exception:
             report_sha = None
     materials = {}
-    if stage == "r4" and wd:
-        for name in R4_MATERIALS:
-            try:
-                materials[name] = _sha256_text(safe_read(wd, "sota", name, errors="strict"))
-            except Exception:
-                materials[name] = None
+    roles = list(R4_MATERIALS) if stage in ("r4", RESUME_REVISION) else []
+    for name in roles:
+        try:
+            materials[name] = _sha256_text(safe_read(wd, "sota", name, errors="strict"))
+        except Exception:
+            continue
+    content = {"reportSha256": report_sha, "materials": {k: v for k, v in materials.items() if v is not None}}
     digest = None
-    if report_sha is not None or any(v for v in materials.values()):
-        digest = _sha256_text(_canonical_json({"reportFile": report_file, "reportSha256": report_sha,
-                                               "materials": materials}))
+    if report_sha is not None or content["materials"]:
+        digest = _sha256_text(_canonical_json(content))
     return {"reportFile": report_file, "reportSha256": report_sha,
             "r4MaterialsSha256": materials or None, "digest": digest}
 
@@ -10425,12 +10496,13 @@ def _target_digest(anchor_keys, claim_anchor_id):
 
 
 def _blocking_material_role(item):
-    raw = item.get("materialRole", item.get("material_role", "report"))
+    raw = item.get("materialRole", item.get("material_role", "report")) if isinstance(item, dict) else "report"
     role = str(raw or "report").strip().lower()
-    if role in ("report", "draft", "manuscript"):
-        return "report"
-    if role in ("body", "evidence", "brief", "sources"):
-        return role
+    aliases = {"report": "report", "draft": "report", "manuscript": "report",
+               "body": "body", "r4-body": "body", "evidence": "evidence", "r4-evidence": "evidence",
+               "brief": "brief", "r4-brief": "brief", "sources": "sources"}
+    if role in aliases:
+        return aliases[role]
     return role[:32] or "report"
 
 
@@ -10441,6 +10513,28 @@ def _normalize_continuation(value):
 def _normalize_reopen_reason(value):
     text = value.strip() if isinstance(value, str) else ""
     return text if text in REOPEN_REASON_CODES else None
+
+
+_CLAIM_ANCHOR_ID_RE = re.compile(
+    r"^(?:(?:条款|附录|证据|条目)\s*)?(?:[A-Za-z]{1,16}[-_.]?)?\d+(?:[._/-]\d+)*[A-Za-z]?(?:[条款项])?$"
+    r"|^第[一二三四五六七八九十百千零〇0-9]+[条章节项款](?:第[一二三四五六七八九十百千零〇0-9]+[款项目])?$"
+)
+
+
+def valid_claim_anchor_id(value):
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if not (1 <= len(text) <= 80) or "\n" in text or "\r" in text:
+        return False
+    return bool(_CLAIM_ANCHOR_ID_RE.fullmatch(text))
+
+
+def _material_snapshot_for_text(text, sha, role):
+    if not isinstance(text, str) or not text:
+        return None
+    limit = 512 * 1024
+    return {"sha256": sha, "materialRole": role, "text": text[:limit], "truncated": len(text) > limit}
 
 
 def _build_blocking_observation(wd, stage, result, item, row, phase, verdict, archive_parts, supplemental=False):
@@ -10466,22 +10560,17 @@ def _build_blocking_observation(wd, stage, result, item, row, phase, verdict, ar
     source_file = source_sha = None
     source_text = None
     span_snapshot = None
+    material_snapshot = None
     evidence_quality = "brief_or_partial"
     verification_flags = item.get("verification")
     flags_ok = not isinstance(verification_flags, dict) or all(
         verification_flags.get(key) is not False for key in ("quoteMatched", "rangeValid", "targetLocated", "digestValid"))
+    declared_path, declared_range, declaration_malformed = _parse_declared_material(item)
+    if not supplemental and declared_range is not None and start is None and end is None:
+        start, end = declared_range
     if supplemental:
-        location = item.get("location")
-        if isinstance(location, str):
-            try:
-                parts = split_rel(location)
-                if len(parts) >= 2 and parts[0] not in ("", ".."):
-                    source_text = safe_read(wd, *parts, errors="strict")
-                    source_file = location
-                    source_sha = _sha256_text(source_text)
-            except Exception:
-                pass
-        if source_file is None and archive_parts:
+        # 补记项只绑定席位正式归档原文，绝不读取宿主提供的任意路径。
+        if archive_parts:
             parts = _seat_source_parts(archive_parts, phase, row)
             try:
                 source_text = safe_read(wd, *parts, errors="strict")
@@ -10491,8 +10580,7 @@ def _build_blocking_observation(wd, stage, result, item, row, phase, verdict, ar
                 pass
         evidence_quality = "worker_supplemented"
     else:
-        rel, text, sha = _read_blocking_material(wd, stage, result, item, role)
-        source_file, source_text, source_sha = rel, text, sha
+        rel, text, sha, material_problem = _read_blocking_material(wd, stage, result, item, role)
         keys = blocker_anchor_keys(scope, target, dimension)
         span_text = _span_text_for_lines(text, start, end) if text is not None else None
         normalized_span = _normalize_claim_text(span_text)
@@ -10500,37 +10588,48 @@ def _build_blocking_observation(wd, stage, result, item, row, phase, verdict, ar
         quote_ok = bool(quote.strip()) and span_text is not None and quote in span_text
         anchor_id_ok = True
         if anchor_id:
-            anchor_id_ok = span_text is not None and span_text.count(anchor_id) == 1
+            anchor_id_ok = bool(valid_claim_anchor_id(anchor_id) and span_text is not None
+                                and span_text.count(anchor_id) == 1
+                                and (text is None or text.count(anchor_id) == 1))
         quote_digest_ok = True
         reported = item.get("quoteDigest")
         if isinstance(reported, str) and reported.lower() != _sha256_text(quote):
             quote_digest_ok = False
+        range_ok = True
+        if declared_range is not None:
+            range_ok = start is not None and end is not None and (start, end) == declared_range
         verified = bool(
-            text is not None and keys and span_text is not None and quote_ok and target_ok and anchor_id_ok
-            and quote_digest_ok and flags_ok and proposition.strip() and scope.strip()
-            and item.get("proposition") is not None
+            text is not None and material_problem is None and keys and span_text is not None and quote_ok
+            and target_ok and anchor_id_ok and range_ok and quote_digest_ok and flags_ok
+            and proposition.strip() and scope.strip() and item.get("proposition") is not None
+            and not declaration_malformed
         )
         if verified:
             evidence_quality = "verified"
-        if text is not None and start is not None and end is not None:
+            source_file, source_text, source_sha = rel, text, sha
+            material_snapshot = _material_snapshot_for_text(text, sha, role)
             span_text_raw = _span_text_for_lines(text, start, end)
             if span_text_raw is not None:
                 span_snapshot = {"startLine": start, "endLine": end, "text": _clip_text(span_text_raw),
                                  "sha256": _sha256_text(span_text_raw), "sourceSha256": source_sha,
                                  "materialRole": role}
-        if evidence_quality != "verified" and archive_parts:
-            parts = _seat_source_parts(archive_parts, phase, row)
-            try:
-                archive_text = safe_read(wd, *parts, errors="strict")
-                if source_sha is None:
+        if evidence_quality != "verified":
+            # 简略或声明不匹配的项统一绑定席位正式归档原文；不保留工作稿摘要。
+            source_file = source_sha = source_text = None
+            if archive_parts:
+                parts = _seat_source_parts(archive_parts, phase, row)
+                try:
+                    archive_text = safe_read(wd, *parts, errors="strict")
                     source_file = "/".join(parts)
                     source_sha = _sha256_text(archive_text)
-            except Exception:
-                pass
+                    source_text = archive_text
+                except Exception:
+                    pass
+            span_snapshot = None
     keys = blocker_anchor_keys(scope, target, dimension)
     if supplemental:
         proposition = proposition or issue
-    section_path = markdown_section_path(source_text, start) if source_text is not None and start else ""
+    section_path = markdown_section_path(source_text, start) if source_text is not None and start and evidence_quality == "verified" else ""
     quote_for_id = quote if quote else (issue or proposition)
     observation = {
         "seat": row["seat"], "seatIndex": row["seatIndex"], "seatId": row["id"],
@@ -10541,12 +10640,15 @@ def _build_blocking_observation(wd, stage, result, item, row, phase, verdict, ar
         "claimDimension": dimension if dimension in CLAIM_DIMENSIONS else "",
         "claimAnchorId": _clip_text(anchor_id, 120), "continuationId": continuation_id,
         "reopenReason": reopen_reason, "evidenceQuality": evidence_quality,
-        "origin": "worker_supplemented" if supplemental else (item.get("origin") if isinstance(item.get("origin"), str) else "host"),
+        "origin": "worker_supplemented" if supplemental else (
+            item.get("origin") if isinstance(item.get("origin"), str) else "host"),
         "sectionPath": section_path, "targetObjectKey": (keys or {}).get("targetObjectKey"),
         "scopeKey": (keys or {}).get("scopeKey"),
         "targetDigest": _target_digest(keys, anchor_id),
-        "spanSnapshot": span_snapshot, "sourceFile": source_file, "sourceSha256": source_sha,
-        "ordinal": item.get("ordinal") if type(item.get("ordinal")) is int else None,
+        "spanSnapshot": span_snapshot, "materialSnapshot": material_snapshot,
+        "sourceFile": source_file, "sourceSha256": source_sha,
+        "declaredMaterialPath": declared_path,
+        "ordinal": item.get("ordinal") if type(item.get("ordinal")) is int and not isinstance(item.get("ordinal"), bool) else None,
     }
     return observation
 
@@ -10594,6 +10696,14 @@ def _validate_history_entry(entry, prev_sha):
         raise ValueError("历史条目哈希校验失败")
 
 
+def _history_entry_is_reopen_event(entry):
+    if entry.get("reopenEvent") is True:
+        return True
+    # 兼容旧账本：仅真正的 RESOLVED -> REOPENED 转移才计一次重开。
+    return ("reopenEvent" not in entry and entry.get("linkStatus") == "reopened"
+            and entry.get("statusAfter") == "REOPENED" and entry.get("statusBefore") == "RESOLVED")
+
+
 def _derive_blocker_item(item):
     history = item.get("history")
     if not isinstance(history, list) or not history:
@@ -10606,11 +10716,10 @@ def _derive_blocker_item(item):
     item["currentStatus"] = last.get("statusAfter") if last.get("statusAfter") in ("OPEN", "RESOLVED", "REOPENED") else "OPEN"
     last_reopen_index = -1
     for index, entry in enumerate(history):
-        if entry.get("linkStatus") == "reopened":
+        if _history_entry_is_reopen_event(entry):
             last_reopen_index = index
-    segment = history[last_reopen_index:] if last_reopen_index >= 0 else history
-    auto = manual = standard = consecutive = 0
-    for entry in segment:
+    auto = manual = standard = 0
+    for entry in history:
         if entry.get("failureIncremented") is True:
             mode = entry.get("failureMode")
             if mode == "auto":
@@ -10619,15 +10728,16 @@ def _derive_blocker_item(item):
                 manual += 1
             elif mode == "standard":
                 standard += 1
-            else:
-                continue
+    consecutive = 0
+    for entry in (history[last_reopen_index + 1:] if last_reopen_index >= 0 else history):
+        if entry.get("failureIncremented") is True and entry.get("failureMode") in ("auto", "manual", "standard"):
             consecutive += 1
     item["consecutiveFailures"] = consecutive
     item["autoFailures"] = auto
     item["manualFailures"] = manual
     item["standardFailures"] = standard
     item["everResolved"] = any(entry.get("statusAfter") == "RESOLVED" for entry in history)
-    item["reopenCount"] = sum(1 for entry in history if entry.get("linkStatus") == "reopened")
+    item["reopenCount"] = sum(1 for entry in history if _history_entry_is_reopen_event(entry))
     last_reason = next((entry.get("reopenReason") for entry in reversed(history)
                         if entry.get("reopenReason") in REOPEN_REASON_CODES), None)
     item["lastReopenReason"] = last_reason
@@ -10652,7 +10762,7 @@ def _new_strong_blocker_ledger(topic):
         "blockerSyncIncomplete": False, "blockerSyncIncompleteReason": None,
         "topicKey": _topic_key(topic), "topicId": topic.get("id"), "publicId": topic.get("publicId"),
         "resubmits": _topic_resubmits(topic), "roundSeq": 0, "processedAttempts": [],
-        "trackingDegraded": False, "trackingGaps": [], "items": [],
+        "trackingDegraded": False, "trackingGaps": [], "items": [], "materialStore": {},
     }
 
 
@@ -10666,6 +10776,8 @@ def _validate_strong_blocker_ledger(data, topic):
             raise ValueError("强席阻塞项账本计数无效")
     if not isinstance(data.get("processedAttempts"), list) or not isinstance(data.get("items"), list):
         raise ValueError("强席阻塞项账本结构无效")
+    if "materialStore" in data and not isinstance(data.get("materialStore"), dict):
+        raise ValueError("强席阻塞项材料快照结构无效")
     ids = set()
     for item in data["items"]:
         if not isinstance(item, dict) or not isinstance(item.get("blockerId"), str) or not STRONG_BLOCKER_ID_RE.fullmatch(item["blockerId"]):
@@ -10717,13 +10829,13 @@ def save_strong_blocker_ledger(topic, ledger):
 
 
 def parse_blocker_resolution_lines(text):
-    """解析可信席位原文中的 BLOCKER_RESOLVED 机器行；围栏/引用内无效，重复 ID 视为冲突。"""
-    lines = prose_lines(text or "")
+    """解析可信席位原文中的 BLOCKER_RESOLVED 机器行；保留原始文件 1-based 行号，围栏/引用内无效。"""
+    lines = prose_lines_with_numbers(text or "")
     if lines is None:
         return {}, set(), {}
     pattern = re.compile(r"^BLOCKER_RESOLVED:\s*(SB-r[234]-[0-9a-f]{8})(?=$|[\s，,。.;；:：])")
     found, duplicates, invalid = {}, set(), {}
-    for number, line in enumerate(lines, start=1):
+    for number, line in lines:
         if not line.startswith("BLOCKER_RESOLVED:"):
             continue
         matches = re.findall(r"SB-r[234]-[0-9a-f]{8}", line)
@@ -10747,39 +10859,114 @@ def _extract_quotes(text):
 
 
 def _claim_units(text):
-    # 逗号分句也按独立论断边界处理：同段多论断无法唯一映射时宁可拒绝伪合并。
-    units = [u.strip() for u in re.split(r"[。；;！？!?\n，,]+", text or "") if u.strip()]
+    """按句末标点、换行和项目符号切分独立论断；逗号属于同一句，不能拆成多个论断。"""
+    units = [u.strip() for u in re.split(r"(?<=[。；;！？!?])\s*|\n+", text or "") if u.strip()]
     return units
 
 
-def _stable_tokens(text):
-    normalized = _normalize_claim_text(text)
-    tokens = set(re.findall(r"[a-z0-9][a-z0-9_.%/-]{1,}", normalized))
-    cjk = re.sub(r"[^\u4e00-\u9fff]", "", normalized)
-    tokens.update(cjk[i:i + 2] for i in range(max(0, len(cjk) - 1)))
-    return tokens
+def _material_text_from(value):
+    if not isinstance(value, dict):
+        return ""
+    snap = value.get("materialSnapshot")
+    if isinstance(snap, dict):
+        text = snap.get("text")
+        if isinstance(text, str) and text:
+            return text
+    for key in ("materialText", "documentText", "sourceText"):
+        text = value.get(key)
+        if isinstance(text, str) and text:
+            return text
+    return ""
 
 
 def claim_anchor_matches(parent_anchor, observation):
     anchor_id = observation.get("claimAnchorId") or ""
     parent_id = (parent_anchor or {}).get("claimAnchorId") or ""
-    if not anchor_id or not parent_id or anchor_id != parent_id:
+    if not valid_claim_anchor_id(anchor_id) or not valid_claim_anchor_id(parent_id) or anchor_id != parent_id:
         return False
     parent_span = ((parent_anchor or {}).get("spanSnapshot") or {}).get("text") or ""
     current_span = (observation.get("spanSnapshot") or {}).get("text") or ""
     if not parent_span or not current_span:
         return False
-    return parent_span.count(anchor_id) == 1 and current_span.count(anchor_id) == 1
+    if parent_span.count(anchor_id) != 1 or current_span.count(anchor_id) != 1:
+        return False
+    parent_doc = _material_text_from(parent_anchor)
+    current_doc = _material_text_from(observation)
+    if parent_doc and parent_doc.count(anchor_id) != 1:
+        return False
+    if current_doc and current_doc.count(anchor_id) != 1:
+        return False
+    return True
+
+
+def _span_lines_bounds(span):
+    start = span.get("startLine") if isinstance(span, dict) else None
+    end = span.get("endLine") if isinstance(span, dict) else None
+    if type(start) is int and not isinstance(start, bool) and type(end) is int and not isinstance(end, bool):
+        if 1 <= start <= end:
+            return start, end
+    return None
+
+
+def _subsequence_positions(lines, needle):
+    if not needle or len(needle) > len(lines):
+        return []
+    out = []
+    n = len(needle)
+    first = needle[0]
+    for i in range(0, len(lines) - n + 1):
+        if lines[i] != first:
+            continue
+        if lines[i:i + n] == needle:
+            out.append(i)
+    return out
+
+
+def _line_range_has_lineage(parent_lines, current_lines, p_bounds, c_bounds):
+    p_start, p_end = p_bounds
+    c_start, c_end = c_bounds
+    if p_start < 1 or p_end > len(parent_lines) or c_start < 1 or c_end > len(current_lines):
+        return False
+    pi0, pi1 = p_start - 1, p_end
+    ci0, ci1 = c_start - 1, c_end
+    matcher = difflib.SequenceMatcher(None, parent_lines, current_lines, autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            if pi0 >= i1 and pi1 <= i2:
+                mapped_start = j1 + (pi0 - i1)
+                mapped_end = j1 + (pi1 - i1)
+                if mapped_start < ci1 and ci0 < mapped_end:
+                    return True
+            if ci0 >= j1 and ci1 <= j2:
+                mapped_start = i1 + (ci0 - j1)
+                mapped_end = i1 + (ci1 - j1)
+                if mapped_start < pi1 and pi0 < mapped_end:
+                    return True
+        elif tag == "replace":
+            if pi0 >= i1 and pi1 <= i2 and ci0 >= j1 and ci1 <= j2:
+                # 仅在局部替换块内建立映射；整章大幅重写或跨段同时替换一律保守拒绝。
+                if (i2 - i1) <= max(8, (pi1 - pi0) * 3 + 4) and (j2 - j1) <= max(8, (ci1 - ci0) * 3 + 4):
+                    return True
+    # 整块搬移：父区间与当前区间存在唯一相同的整段文本块，且确实落在对方目标区间内。
+    p_seq = parent_lines[pi0:pi1]
+    c_seq = current_lines[ci0:ci1]
+    p_positions = _subsequence_positions(current_lines, p_seq)
+    if len(p_positions) == 1 and p_positions[0] < ci1 and p_positions[0] + len(p_seq) > ci0:
+        return True
+    c_positions = _subsequence_positions(parent_lines, c_seq)
+    if len(c_positions) == 1 and c_positions[0] < pi1 and c_positions[0] + len(c_seq) > pi0:
+        return True
+    return False
 
 
 def span_lineage(parent_anchor, observation):
-    """确定性跨版本引文溯源；不做模糊相似度，同段多论断且无唯一锚点时保守拒绝。"""
+    """确定性跨版本引文溯源：基于真实文稿行级 diff 与搬移映射；绝不以共享词元判定。"""
     parent_span_obj = (parent_anchor or {}).get("spanSnapshot") or {}
-    current_span_obj = observation.get("spanSnapshot") or {}
+    current_span_obj = (observation or {}).get("spanSnapshot") or {}
     if not isinstance(parent_span_obj, dict) or not isinstance(current_span_obj, dict):
         return False
     parent_role = parent_span_obj.get("materialRole") or (parent_anchor or {}).get("materialRole")
-    current_role = current_span_obj.get("materialRole") or observation.get("materialRole")
+    current_role = current_span_obj.get("materialRole") or (observation or {}).get("materialRole")
     if parent_role != current_role:
         return False
     parent_text = parent_span_obj.get("text") or ""
@@ -10787,32 +10974,46 @@ def span_lineage(parent_anchor, observation):
     if not parent_text.strip() or not current_text.strip():
         return False
     parent_quote = parent_span_obj.get("quote") or (parent_anchor or {}).get("quote") or ""
-    current_quote = observation.get("quote") or ""
-    if parent_quote and current_quote and parent_quote == current_quote:
-        if parent_text.count(parent_quote) == 1 and current_text.count(current_quote) == 1:
-            return True
+    current_quote = (observation or {}).get("quote") or ""
+    parent_doc = _material_text_from(parent_anchor)
+    current_doc = _material_text_from(observation)
+    if not (parent_doc and current_doc):
+        return bool(parent_text == current_text and parent_quote and parent_quote == current_quote
+                    and parent_text.count(parent_quote) == 1)
+    parent_lines = parent_doc.splitlines()
+    current_lines = current_doc.splitlines()
+    p_bounds = _span_lines_bounds(parent_span_obj)
+    c_bounds = _span_lines_bounds(current_span_obj)
+    if p_bounds is None or c_bounds is None:
+        return False
+    p_actual = _span_text_for_lines(parent_doc, *p_bounds)
+    c_actual = _span_text_for_lines(current_doc, *c_bounds)
+    if p_actual is None or c_actual is None:
+        return False
+    if p_actual.strip() != parent_text.strip() or c_actual.strip() != current_text.strip():
+        return False
     parent_units, current_units = _claim_units(parent_text), _claim_units(current_text)
-    if len(parent_units) > 1 or len(current_units) > 1:
-        return False
-    if not (parent_quote and current_quote):
-        return False
-    if parent_quote not in parent_text or current_quote not in current_text:
+    if not parent_quote or not current_quote:
         return False
     if parent_text.count(parent_quote) != 1 or current_text.count(current_quote) != 1:
         return False
-    # 单句同段局部修订：要求唯一共享的确定性词元（ASCII 标识/数字或中文二元组），且文稿结构为唯一替换。
-    if not (_stable_tokens(parent_text) & _stable_tokens(current_text)):
+    if len(parent_units) == 1:
+        if parent_quote not in parent_units[0]:
+            return False
+    elif not any(parent_quote in u for u in parent_units):
         return False
-    parent_lines = [line.strip() for line in parent_text.splitlines() if line.strip()]
-    current_lines = [line.strip() for line in current_text.splitlines() if line.strip()]
-    if not parent_lines or not current_lines:
+    if len(current_units) == 1:
+        if current_quote not in current_units[0]:
+            return False
+    elif not any(current_quote in u for u in current_units):
         return False
-    parent_quote_lines = [i for i, line in enumerate(parent_lines) if parent_quote in line]
-    current_quote_lines = [i for i, line in enumerate(current_lines) if current_quote in line]
-    if len(parent_quote_lines) != 1 or len(current_quote_lines) != 1:
-        return False
-    return len(parent_lines) == 1 or len(current_lines) == 1 or (
-        parent_quote_lines[0] == 0 and current_quote_lines[0] == 0)
+    # 同段/同区间有多个独立论断时，仅逐字相同引文可作为同一论断的唯一映射；否则保守拒绝。
+    if len(parent_units) > 1 or len(current_units) > 1:
+        if not (parent_quote == current_quote and parent_text.count(parent_quote) == 1
+                and current_text.count(current_quote) == 1):
+            return False
+    # 同句局部修订必须落在真实 diff 映射的同一局部块内。
+    return _line_range_has_lineage(parent_lines, current_lines, p_bounds, c_bounds)
 
 
 def _formal_review_valid(verdict):
@@ -10822,7 +11023,7 @@ def _formal_review_valid(verdict):
             and not verdict.get("strong_unparsed"))
 
 
-def _revision_stage_occurred(wd, previous_stage, stage):
+def _revision_stage_occurred(wd, previous_stage, stage, *, context=None, current_manuscript=None):
     if not wd:
         return False
     if previous_stage == stage:
@@ -10837,14 +11038,54 @@ def _revision_stage_occurred(wd, previous_stage, stage):
         expected = []
     if not expected:
         return False
+    ctx = context if isinstance(context, dict) else {}
+    executions = ctx.get("stageExecutions") if isinstance(ctx.get("stageExecutions"), dict) else None
+    completed = ctx.get("completedStages")
+    if "revisionExecuted" in ctx and isinstance(ctx.get("revisionExecuted"), bool):
+        return ctx["revisionExecuted"]
+    current_batch = (ctx.get("startEventId"), ctx.get("dispatchResumeEventId"), ctx.get("originResumeEventId"))
     for name in expected:
+        if executions is not None:
+            record = executions.get(name)
+            if not isinstance(record, dict):
+                return False
+            rec_batch = (record.get("startEventId"), record.get("dispatchResumeEventId"), record.get("originResumeEventId"))
+            if current_batch != (None, None, None) and rec_batch != current_batch:
+                return False
+        if completed is not None:
+            if isinstance(completed, dict):
+                if completed.get(name) is not True:
+                    return False
+            elif name not in completed:
+                return False
         try:
             result = load_result(wd, name) or {}
         except Exception:
             return False
         if result.get("status") != "done":
             return False
+        if executions is not None:
+            # 实际执行记录给出的工作稿摘要必须与当前稿件一致，禁止用旧 done 文件冒充本轮修订。
+            rec = executions.get(name) if isinstance(executions.get(name), dict) else {}
+            expected_sha = rec.get("reportSha256") or result.get("reportSha256")
+            if current_manuscript and current_manuscript.get("reportSha256") and expected_sha:
+                if expected_sha != current_manuscript.get("reportSha256"):
+                    return False
     return True
+
+
+def _manuscript_content_changed(prev, cur):
+    prev = prev if isinstance(prev, dict) else {}
+    cur = cur if isinstance(cur, dict) else {}
+    prev_sha, cur_sha = prev.get("reportSha256"), cur.get("reportSha256")
+    if prev_sha and cur_sha and prev_sha != cur_sha:
+        return True
+    prev_m = prev.get("r4MaterialsSha256") if isinstance(prev.get("r4MaterialsSha256"), dict) else {}
+    cur_m = cur.get("r4MaterialsSha256") if isinstance(cur.get("r4MaterialsSha256"), dict) else {}
+    for key in set(prev_m) & set(cur_m):
+        if prev_m.get(key) and cur_m.get(key) and prev_m.get(key) != cur_m.get(key):
+            return True
+    return False
 
 
 def _blocker_anchor_complete(item):
@@ -10922,13 +11163,15 @@ class StrongBlockerTracker:
             return "standard"
         return "standard"
 
+    def _manuscript_changed(self, parent):
+        prev = (parent.get("history") or [{}])[-1].get("manuscript") or {}
+        return _manuscript_content_changed(prev, self.manuscript or {})
+
     def _revision_basis(self, parent=None):
         mode = self._revision_mode()
         ctx = self.revision_context
-        previous_digest = (parent["history"][-1].get("manuscript") or {}).get("digest") if parent else None
         previous_sha = (parent["history"][-1].get("manuscript") or {}).get("reportSha256") if parent else None
-        changed = bool(previous_digest and self.manuscript.get("digest")
-                       and previous_digest != self.manuscript.get("digest"))
+        changed = self._manuscript_changed(parent) if parent else False
         basis = {
             "mode": mode, "stage": ctx.get("revisionStage") or self.stage,
             "startEventId": ctx.get("startEventId"), "originResumeEventId": ctx.get("originResumeEventId"),
@@ -10942,7 +11185,7 @@ class StrongBlockerTracker:
                     status_after, review_conclusion, closure_evidence=None, reopen_reason=None,
                     conflict_reason=None, failure_incremented=False, failure_mode=None,
                     needs_verification_after=False, manuscript=None, revision_basis=None,
-                    existing_last=None):
+                    existing_last=None, reopen_event=False, status_before=None):
         attempt = self._overall_attempt_id()
         base = {
             "roundSeq": self.ledger.get("roundSeq", 0) + 1, "stage": self.stage,
@@ -10954,7 +11197,9 @@ class StrongBlockerTracker:
             "manuscript": manuscript if manuscript is not None else self.manuscript,
             "revisionBasis": revision_basis if revision_basis is not None else self._revision_basis(existing_last),
             "reviewConclusion": review_conclusion, "closureEvidence": closure_evidence,
+            "statusBefore": status_before,
             "statusAfter": status_after, "consecutiveFailuresAfter": 0,
+            "reopenEvent": bool(reopen_event),
             "reopenReason": reopen_reason, "linkStatus": link_status, "conflictReason": conflict_reason,
             "evidenceQuality": evidence_quality, "failureIncremented": failure_incremented,
             "failureMode": failure_mode if failure_incremented else None,
@@ -10968,7 +11213,7 @@ class StrongBlockerTracker:
         history = list(old_history)
         prev = history[-1]["entrySha256"] if history else None
         base = dict(base)
-        if base.get("linkStatus") == "reopened":
+        if base.get("reopenEvent") is True:
             base["consecutiveFailuresAfter"] = 0
         else:
             previous = item.get("consecutiveFailures", 0) if history else 0
@@ -11056,16 +11301,37 @@ class StrongBlockerTracker:
             review_conclusion=review_conclusion, closure_evidence=closure_evidence,
             failure_incremented=failure_incremented, failure_mode=failure_mode,
             needs_verification_after=needs_verification, existing_last=item,
+            status_before=item.get("currentStatus"),
         )
 
     def _revision_effective(self, parent):
-        previous_digest = (parent["history"][-1].get("manuscript") or {}).get("digest")
-        current_digest = (self.manuscript or {}).get("digest")
-        if not previous_digest or not current_digest or previous_digest == current_digest:
+        if not self._manuscript_changed(parent):
             return False
         if self.revision_occurred_override is not None:
             return bool(self.revision_occurred_override)
-        return _revision_stage_occurred(self.wd, parent["history"][-1].get("stage"), self.stage)
+        parent_stage = (parent.get("history") or [{}])[-1].get("stage")
+        return _revision_stage_occurred(self.wd, parent_stage, self.stage,
+                                        context=self.revision_context, current_manuscript=self.manuscript)
+
+    def _parent_anchor_with_material(self, parent):
+        last = (parent.get("history") or [{}])[-1]
+        anchor = dict(parent.get("anchor") or {})
+        for key in ("materialRole", "sectionPath", "startLine", "endLine", "quote", "quoteDigest",
+                    "targetDigest", "targetObjectKey", "claimDimension", "claimAnchorId",
+                    "spanSnapshot", "proposition", "scope"):
+            if last.get(key) not in (None, ""):
+                anchor[key] = last.get(key)
+        if not anchor.get("spanSnapshot") and isinstance(parent.get("anchor"), dict):
+            anchor["spanSnapshot"] = parent["anchor"].get("spanSnapshot")
+        anchor["quote"] = last.get("quote") or anchor.get("quote") or ""
+        sha = last.get("sourceSha256") or (anchor.get("spanSnapshot") or {}).get("sourceSha256")
+        store = self.ledger.get("materialStore") if isinstance(self.ledger.get("materialStore"), dict) else {}
+        snapshot = store.get(sha) if isinstance(sha, str) else None
+        if isinstance(snapshot, dict) and isinstance(snapshot.get("text"), str):
+            anchor["materialSnapshot"] = snapshot
+        elif isinstance(last.get("materialSnapshot"), dict):
+            anchor["materialSnapshot"] = last["materialSnapshot"]
+        return anchor
 
     def _matching_parent(self, parent, observation):
         """返回 (match: bool, reason: str|None)。"""
@@ -11077,8 +11343,7 @@ class StrongBlockerTracker:
             return False, "parent_untrusted"
         if observation["evidenceQuality"] != "verified" or not _blocker_anchor_complete(parent):
             return False, "parent_anchor_incomplete"
-        anchor = dict(parent["anchor"])
-        anchor["quote"] = parent["history"][-1].get("quote") if parent.get("history") else None
+        anchor = self._parent_anchor_with_material(parent)
         if anchor.get("scopeKey") != observation.get("scopeKey"):
             return False, "scope_mismatch"
         if anchor.get("claimDimension") != observation.get("claimDimension"):
@@ -11107,9 +11372,10 @@ class StrongBlockerTracker:
         for entry in declared:
             quote = entry.get("quote")
             line_no = entry.get("line", entry.get("lineNo", entry.get("lineNumber")))
-            if quote is not None and (not isinstance(quote, str) or quote.strip() != line_info["text"].strip()):
+            if (not isinstance(quote, str) or not quote.strip()
+                    or quote.strip() != line_info["text"].strip()):
                 return False, "invalid_closure_binding"
-            if line_no is not None and line_no != line_info["lineNo"]:
+            if type(line_no) is not int or isinstance(line_no, bool) or line_no != line_info["lineNo"]:
                 return False, "invalid_closure_binding"
         # 跨项错引：宿主把别的阻塞项机器行引文/行号挂到当前项下
         for entry in declared:
@@ -11118,7 +11384,7 @@ class StrongBlockerTracker:
             for other_id, other in machine_lines.items():
                 if other_id == blocker_id:
                     continue
-                if (quote is not None and quote.strip() == other["text"].strip()) or (line_no is not None and line_no == other["lineNo"]):
+                if (isinstance(quote, str) and quote.strip() == other["text"].strip()) or line_no == other["lineNo"]:
                     return False, "invalid_closure_binding"
         return True, None
 
@@ -11135,6 +11401,7 @@ class StrongBlockerTracker:
     def run(self):
         ledger, degraded = load_strong_blocker_ledger(self.topic, report=self.report)
         self.ledger = ledger
+        ledger.setdefault("materialStore", {}) if isinstance(ledger, dict) else None
         if degraded is not None:
             return ledger
         if ledger.get("trackingDegraded"):
@@ -11170,27 +11437,52 @@ class StrongBlockerTracker:
                 save_strong_blocker_ledger(self.topic, ledger)
             return ledger
         trust_by_seat = {row["seat"]: self._trust_for(row) for row in self.plan}
-        # 当前轮原始 blocking（补记前）与执行器补记分级处理
+        # 当前轮原始 blocking（补记前）与执行器补记分级处理；单条畸形输入只降级为待核实或缺口。
         observations = []
         for index, item in enumerate(self.raw_blocking):
             if not isinstance(item, dict):
+                ledger.setdefault("trackingGaps", []).append({
+                    "reason": "malformed_blocking_input", "stage": self.stage, "index": index,
+                    "recordedAt": now_iso(),
+                })
                 continue
-            observation, row = self._observation_for_raw(item, index)
+            try:
+                observation, row = self._observation_for_raw(item, index)
+            except Exception as exc:  # noqa: BLE001 — 单条宿主输入异常不得使既有版本链退出追踪
+                ledger.setdefault("trackingGaps", []).append({
+                    "reason": "observation_invalid", "stage": self.stage, "index": index,
+                    "detail": type(exc).__name__, "recordedAt": now_iso(),
+                })
+                continue
             if observation is not None:
                 observation["_trust"] = trust_by_seat[row["seat"]]
                 observations.append(observation)
         for index, item in enumerate(self.supplemented):
             if not isinstance(item, dict):
                 continue
-            row = _match_strong_seat(item, self.plan)
-            if row is None:
+            try:
+                row = _match_strong_seat(item, self.plan)
+                if row is None:
+                    continue
+                phase = _blocking_phase(item, row, self.verdict)
+                observation = _build_blocking_observation(self.wd, self.stage, self.result, item, row, phase,
+                                                           self.verdict, self.archive_parts, supplemental=True)
+            except Exception as exc:  # noqa: BLE001
+                ledger.setdefault("trackingGaps", []).append({
+                    "reason": "supplement_invalid", "stage": self.stage, "index": index,
+                    "detail": type(exc).__name__, "recordedAt": now_iso(),
+                })
                 continue
-            phase = _blocking_phase(item, row, self.verdict)
-            observation = _build_blocking_observation(self.wd, self.stage, self.result, item, row, phase,
-                                                       self.verdict, self.archive_parts, supplemental=True)
             observation["_index"] = 100000 + index
             observation["_trust"] = trust_by_seat[row["seat"]]
             observations.append(observation)
+        for obs in observations:
+            snap = obs.get("materialSnapshot")
+            if isinstance(snap, dict) and isinstance(snap.get("sha256"), str) and isinstance(snap.get("text"), str):
+                ledger["materialStore"].setdefault(snap["sha256"], {
+                    "sha256": snap["sha256"], "materialRole": snap.get("materialRole"),
+                    "text": snap["text"], "truncated": bool(snap.get("truncated")),
+                })
         continuation_counts = {}
         for obs in observations:
             cid = obs.get("continuationId")
@@ -11198,6 +11490,15 @@ class StrongBlockerTracker:
                 continuation_counts[cid] = continuation_counts.get(cid, 0) + 1
         new_ids, touched_ids, contradicted_ids = set(), set(), set()
         new_unverified_by_seat = {}
+
+        def conflict_item(obs, cid, reason):
+            item = self._create_item(obs, link_status="conflict", needs_verification=True,
+                                     conflict_reason=reason, claimed_continuation_id=cid,
+                                     verdict_trust="trusted_dispatch")
+            new_ids.add(item["blockerId"])
+            new_unverified_by_seat[obs["seat"]] = new_unverified_by_seat.get(obs["seat"], 0) + 1
+            return item
+
         for obs in observations:
             trust = obs["_trust"]
             trust_name = trust["trust"]
@@ -11213,31 +11514,35 @@ class StrongBlockerTracker:
                                          origin=obs.get("origin"), verdict_trust="untrusted_workspace")
                 new_ids.add(item["blockerId"])
                 continue
+            row = self._plan_row_for_observation(obs)
+            vote, parsed_vote = _seat_final_vote(self.verdict, row)
+            formal_negative = bool(self.formal_valid and parsed_vote and vote in ("REVISE", "REJECT", "BLOCK"))
             cid = obs.get("continuationId")
             if cid:
-                contradicted_ids.add(cid)
+                if not self.formal_valid or not parsed_vote or vote is None:
+                    conflict_item(obs, cid, "invalid_formal_review")
+                    continue
+                if vote == "APPROVE":
+                    # 可信 APPROVE 与宿主延续声明矛盾：独立待核实，不触碰父项，父项仍可正常闭环。
+                    conflict_item(obs, cid, "contradicts_trusted_approve")
+                    continue
+                if not formal_negative:
+                    conflict_item(obs, cid, "seat_vote_unparsed")
+                    continue
                 if continuation_counts.get(cid, 0) > 1:
-                    item = self._create_item(obs, link_status="conflict", needs_verification=True,
-                                             conflict_reason="duplicate_continuation_id",
-                                             claimed_continuation_id=cid, verdict_trust="trusted_dispatch")
-                    new_ids.add(item["blockerId"])
-                    new_unverified_by_seat[obs["seat"]] = new_unverified_by_seat.get(obs["seat"], 0) + 1
+                    parent = next((it for it in self.ledger["items"] if it["blockerId"] == cid), None)
+                    if parent is not None:
+                        contradicted_ids.add(parent["blockerId"])
+                    conflict_item(obs, cid, "duplicate_continuation_id")
                     continue
                 parent = next((it for it in self.ledger["items"] if it["blockerId"] == cid), None)
                 if parent is None:
-                    item = self._create_item(obs, link_status="conflict", needs_verification=True,
-                                             conflict_reason="unknown_continuation_id",
-                                             claimed_continuation_id=cid, verdict_trust="trusted_dispatch")
-                    new_ids.add(item["blockerId"])
-                    new_unverified_by_seat[obs["seat"]] = new_unverified_by_seat.get(obs["seat"], 0) + 1
+                    conflict_item(obs, cid, "unknown_continuation_id")
                     continue
+                contradicted_ids.add(parent["blockerId"])
                 matched, reason = self._matching_parent(parent, obs)
                 if not matched:
-                    item = self._create_item(obs, link_status="conflict", needs_verification=True,
-                                             conflict_reason=reason,
-                                             claimed_continuation_id=cid, verdict_trust="trusted_dispatch")
-                    new_ids.add(item["blockerId"])
-                    new_unverified_by_seat[obs["seat"]] = new_unverified_by_seat.get(obs["seat"], 0) + 1
+                    conflict_item(obs, cid, reason)
                     continue
                 if parent["currentStatus"] == "RESOLVED":
                     closure_manuscript = None
@@ -11245,22 +11550,18 @@ class StrongBlockerTracker:
                         if entry.get("statusAfter") == "RESOLVED":
                             closure_manuscript = entry.get("manuscript")
                             break
-                    current_digest = (self.manuscript or {}).get("digest")
-                    closure_digest = (closure_manuscript or {}).get("digest")
-                    if (not obs.get("reopenReason") or not current_digest or not closure_digest
-                            or current_digest == closure_digest):
-                        reason = "invalid_reopen_reason" if not obs.get("reopenReason") else "missing_new_evidence"
-                        item = self._create_item(obs, link_status="conflict", needs_verification=True,
-                                                 conflict_reason=reason, claimed_continuation_id=cid,
-                                                 verdict_trust="trusted_dispatch")
-                        new_ids.add(item["blockerId"])
-                        new_unverified_by_seat[obs["seat"]] = new_unverified_by_seat.get(obs["seat"], 0) + 1
+                    if not obs.get("reopenReason"):
+                        conflict_item(obs, cid, "invalid_reopen_reason")
+                        continue
+                    if not closure_manuscript or not _manuscript_content_changed(closure_manuscript, self.manuscript or {}):
+                        conflict_item(obs, cid, "missing_new_evidence")
                         continue
                     base = self._entry_base(
                         obs, link_status="reopened", evidence_quality="verified",
                         verdict_trust="trusted_dispatch", status_after="REOPENED",
                         review_conclusion=f"reopened_{obs['reopenReason']}", reopen_reason=obs["reopenReason"],
                         needs_verification_after=False, existing_last=parent,
+                        reopen_event=True, status_before="RESOLVED",
                     )
                     self._append_entry(parent, base)
                     parent["anchor"].update({k: base.get(k) for k in ("materialRole", "sectionPath",
@@ -11269,17 +11570,15 @@ class StrongBlockerTracker:
                                                                          "claimDimension")})
                     touched_ids.add(parent["blockerId"])
                     continue
-                # OPEN / REOPENED 延续
-                effective = self.formal_valid and self._revision_effective(parent)
+                effective = formal_negative and self._revision_effective(parent)
                 mode = self._revision_mode() if effective else None
-                vote, _ = _seat_final_vote(self.verdict, self._plan_row_for_observation(obs))
-                conclusion = "strong_revise" if vote == "REVISE" else (
-                    "strong_reject_or_block" if vote in ("REJECT", "BLOCK") else "still_blocking")
+                conclusion = "strong_revise" if vote == "REVISE" else "strong_reject_or_block"
                 base = self._entry_base(
                     obs, link_status="continued", evidence_quality="verified",
                     verdict_trust="trusted_dispatch", status_after=parent["currentStatus"],
                     review_conclusion=conclusion, failure_incremented=effective, failure_mode=mode,
                     needs_verification_after=False, existing_last=parent,
+                    status_before=parent["currentStatus"],
                 )
                 self._append_entry(parent, base)
                 parent["anchor"].update({k: base.get(k) for k in ("materialRole", "sectionPath",
@@ -11288,9 +11587,12 @@ class StrongBlockerTracker:
                                                                      "claimDimension")})
                 touched_ids.add(parent["blockerId"])
                 continue
-            # 无 continuation_id：绝不合并；同席位未闭环项无法有效区分时标待核实
-            link_status = "new" if obs["evidenceQuality"] == "verified" else "missing_anchor"
-            needs_verification = obs["evidenceQuality"] != "verified"
+            # 无 continuation_id：绝不合并；可信但非有效正式复审时同样只作待核实观测。
+            if not self.formal_valid or not parsed_vote:
+                link_status, needs_verification = "missing_anchor", True
+            else:
+                link_status = "new" if obs["evidenceQuality"] == "verified" else "missing_anchor"
+                needs_verification = obs["evidenceQuality"] != "verified"
             if link_status == "new":
                 same_seat_open = [it for it in self.ledger["items"]
                                   if it.get("seat") == obs["seat"] and it.get("currentStatus") in ("OPEN", "REOPENED")]
@@ -11309,7 +11611,7 @@ class StrongBlockerTracker:
                     same_role = (open_anchor.get("materialRole") or "report") == obs.get("materialRole")
                     if (same_role and open_span and current_span and open_span != current_span
                             and (not obs.get("quote") or obs["quote"] not in open_span)):
-                        lineage_anchor = {**open_anchor, "quote": (open_item.get("history") or [{}])[-1].get("quote")}
+                        lineage_anchor = self._parent_anchor_with_material(open_item)
                         if not span_lineage(lineage_anchor, obs):
                             continue
                     ambiguous = True
@@ -11401,9 +11703,7 @@ class StrongBlockerTracker:
                     continue
                 valid, closure_problem = self._validate_resolved_declaration(item, machine_lines, host_resolved, [])
                 if valid:
-                    previous_digest = (item["history"][-1].get("manuscript") or {}).get("digest")
-                    current_digest = (self.manuscript or {}).get("digest")
-                    if not previous_digest or not current_digest or previous_digest == current_digest:
+                    if not self._manuscript_changed(item):
                         valid, closure_problem = False, "invalid_closure_binding"
                     elif new_unverified_by_seat.get(row["seat"], 0) > 0:
                         valid, closure_problem = False, "invalid_closure_binding"
@@ -11595,18 +11895,28 @@ def evaluate_stage_telemetry(stage_record, *, host_record=None, council_evidence
             token_reasons.append("partial_usage")
             call_reasons.append("partial_usage")
         for call in attributed:
+            if call.get("cli_failure") is True:
+                token_reasons.append("compat_cli_failure")
+                call_reasons.append("compat_cli_failure")
+                call_reasons.append("compat_evidence_incomplete")
             if call.get("usage_source") == "worker-cli-result" and call.get("usage_reported") is not True:
                 token_reasons.append("compat_usage_unreported")
         if not isinstance(stage_record.get("calls"), list):
             token_reasons.append("calls_invalid")
             call_reasons.append("calls_invalid")
             base_missing = True
+        if not attributed:
+            call_reasons.append("no_attributed_calls")
     # tokens
     token_sum = 0
     token_ok = not token_reasons
     if token_ok:
         host_call_present = False
         for call in attributed:
+            if call.get("cli_failure") is True:
+                token_ok = False
+                token_reasons.append("compat_cli_failure")
+                break
             if call.get("kind") == "host":
                 host_call_present = True
             total = call.get("total_tokens")
@@ -11615,18 +11925,23 @@ def evaluate_stage_telemetry(stage_record, *, host_record=None, council_evidence
                 token_reasons.append("token_value_invalid")
                 break
             token_sum += total
-        if token_ok and not host_call_present and isinstance(host_record, dict):
-            model_usage = host_record.get("model_usage")
-            if isinstance(model_usage, dict) and model_usage:
-                for model_data in model_usage.values():
+        if token_ok and not host_call_present:
+            host_usage = host_record.get("model_usage") if isinstance(host_record, dict) else None
+            if not isinstance(host_usage, dict) or not host_usage:
+                token_ok = False
+                token_reasons.append("host_usage_missing" if attributed else "no_attributed_calls")
+            else:
+                for model_data in host_usage.values():
                     if not isinstance(model_data, dict):
                         token_ok = False
                         token_reasons.append("host_usage_invalid")
                         break
                     for key in ("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens"):
-                        value = model_data.get(key, 0)
-                        if value is None:
-                            value = 0
+                        if key not in model_data:
+                            token_ok = False
+                            token_reasons.append("host_usage_invalid")
+                            break
+                        value = model_data.get(key)
                         if type(value) is not int or isinstance(value, bool) or value < 0:
                             token_ok = False
                             token_reasons.append("host_usage_invalid")
@@ -11637,7 +11952,8 @@ def evaluate_stage_telemetry(stage_record, *, host_record=None, council_evidence
     if token_ok and not token_reasons:
         tokens_metric = _metric_value(token_sum, "complete", [])
     else:
-        status = "missing" if (base_missing or not snapshots_enabled or not record_ok) else "partial"
+        status = "missing" if (base_missing or not snapshots_enabled or not record_ok
+                               or "no_attributed_calls" in token_reasons) else "partial"
         tokens_metric = _metric_value(None, status, token_reasons or ["tokens_incomplete"])
     # modelCalls
     call_sum, retry_sum = 0, 0
@@ -11649,6 +11965,11 @@ def evaluate_stage_telemetry(stage_record, *, host_record=None, council_evidence
             call_reasons.append("no_attributed_calls")
             retries_known = False
         for call in attributed if call_ok else []:
+            if call.get("cli_failure") is True:
+                call_ok = False
+                call_reasons.append("compat_cli_failure")
+                retries_known = False
+                break
             provider = call.get("provider")
             if call.get("usage_source") == "worker-cli-result" or call.get("seat_id"):
                 evidence = _lookup_council_evidence(council_evidence, call)
@@ -11717,23 +12038,79 @@ def _validate_identity(identity):
     return identity
 
 
+def _telemetry_batch(data, identity):
+    key = _batch_key(identity)
+    return key, data["batches"].setdefault(key, {
+        "startEventId": identity["startEventId"], "originResumeEventId": identity["originResumeEventId"],
+        "dispatchResumeEventId": identity.get("dispatchResumeEventId"), "autoNo": identity["autoNo"],
+        "executionMode": identity["executionMode"], "stages": {},
+    })
+
+
+def _missing_stage_metrics(reason):
+    return {
+        "tokens": _metric_value(None, "missing", [reason]),
+        "modelCalls": _metric_value(None, "missing", [reason], extra={"upstreamRetries": None}),
+        "execDurationMs": _metric_value(None, "missing", [reason]),
+    }
+
+
+def begin_r4_stage_telemetry(topic, identity, stage, tag, report=None):
+    """阶段真实启动时先登记待结算标记；崩溃/隔离中断后仍按缺失处理，不能只统计成功阶段。"""
+    identity = _validate_identity(identity)
+    data, _ = load_r4_telemetry(topic, report=report)
+    if data.get("trackingDegraded"):
+        return False
+    _, batch = _telemetry_batch(data, identity)
+    if tag in batch["stages"] and batch["stages"][tag].get("attemptState") == "completed":
+        return True
+    if tag in batch["stages"] and batch["stages"][tag].get("attemptState") == "pending":
+        return True
+    batch["stages"][tag] = {
+        "version": 1, "stageAttemptTag": tag, "stage": stage, "attemptState": "pending",
+        **_missing_stage_metrics("stage_incomplete"), "recordedAt": now_iso(),
+    }
+    save_r4_telemetry(topic, data)
+    return True
+
+
+def mark_r4_stage_telemetry_failed(topic, identity, stage, tag, reason, duration_ms=None, report=None):
+    identity = _validate_identity(identity)
+    data, _ = load_r4_telemetry(topic, report=report)
+    if data.get("trackingDegraded"):
+        return False
+    _, batch = _telemetry_batch(data, identity)
+    existing = batch["stages"].get(tag)
+    if isinstance(existing, dict) and existing.get("attemptState") == "completed":
+        return True
+    reason = reason if isinstance(reason, str) and reason else "stage_incomplete"
+    record = {
+        "version": 1, "stageAttemptTag": tag, "stage": stage, "attemptState": "failed",
+        "tokens": _metric_value(None, "missing", [reason]),
+        "modelCalls": _metric_value(None, "missing", [reason], extra={"upstreamRetries": None}),
+        "execDurationMs": _metric_value(None, "missing", [reason]),
+        "recordedAt": existing.get("recordedAt") if isinstance(existing, dict) else now_iso(),
+    }
+    batch["stages"][tag] = record
+    save_r4_telemetry(topic, data)
+    return True
+
+
 def record_r4_stage_telemetry(topic, identity, stage_record, report=None):
     identity = _validate_identity(identity)
     data, _ = load_r4_telemetry(topic, report=report)
     if data.get("trackingDegraded"):
         return {"identity": identity, "stages": {}, "degraded": True}
-    key = _batch_key(identity)
-    batch = data["batches"].setdefault(key, {
-        "startEventId": identity["startEventId"], "originResumeEventId": identity["originResumeEventId"],
-        "dispatchResumeEventId": identity.get("dispatchResumeEventId"), "autoNo": identity["autoNo"],
-        "executionMode": identity["executionMode"], "stages": {},
-    })
-    tag = stage_record.get("stageAttemptTag")
+    key, batch = _telemetry_batch(data, identity)
+    tag = stage_record.get("stageAttemptTag") if isinstance(stage_record, dict) else None
     if not isinstance(tag, str) or not tag.strip():
-        tag = f"{stage_record.get('stage')}-{stage_record.get('recordedAt')}"
+        tag = f"{stage_record.get('stage') if isinstance(stage_record, dict) else 'r4'}-{now_iso()}"
         stage_record = {**stage_record, "stageAttemptTag": tag}
-    if tag in batch["stages"]:
+    existing = batch["stages"].get(tag)
+    if isinstance(existing, dict) and existing.get("attemptState") == "completed":
         return batch
+    stage_record = dict(stage_record)
+    stage_record["attemptState"] = "completed"
     batch["stages"][tag] = stage_record
     save_r4_telemetry(topic, data)
     return batch
@@ -12021,6 +12398,43 @@ def build_strong_blockers_ack(ledger):
                           reason=ledger.get("blockerSyncIncompleteReason") if ledger.get("blockerSyncIncomplete") else None)
 
 
+def _raw_sync_bytes(ledger, items, *, mode, batch_index=99, batch_count=99,
+                    incomplete=True, reason="remaining_exceeds_terminal_budget"):
+    payload = {
+        "version": 1, "ledgerVersion": ledger.get("ledgerVersion", 0),
+        "totalItems": len(ledger.get("items") or []), "batchIndex": batch_index,
+        "batchCount": batch_count, "mode": mode,
+        "syncIncomplete": bool(incomplete), "syncIncompleteReason": reason if incomplete else None,
+        "items": items,
+    }
+    return len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def strong_blockers_sync_ack_accepted(response, batch):
+    """只有明确协商版本且站点回执确认同一批次已受理时才算同步成功。"""
+    if not isinstance(response, dict) or response.get("active") is False:
+        return False
+    tracking = response.get("tracking") if isinstance(response.get("tracking"), dict) else {}
+    version = response.get("trackingVersion", tracking.get("version"))
+    if version != R4_TRACKING_PROTOCOL or isinstance(version, bool):
+        return False
+    ack = response.get("strongBlockersSyncAck")
+    if not isinstance(ack, dict):
+        ack = tracking.get("strongBlockersSync") if isinstance(tracking.get("strongBlockersSync"), dict) else None
+    if not isinstance(ack, dict) and isinstance(response.get("strongBlockersSync"), dict):
+        ack = response.get("strongBlockersSync")
+    if not isinstance(ack, dict) and response.get("accepted") is True:
+        ack = response
+    if not isinstance(ack, dict) and tracking.get("accepted") is True:
+        ack = tracking
+    if not isinstance(ack, dict) or ack.get("accepted") is not True:
+        return False
+    for field in ("ledgerVersion", "batchIndex", "batchCount"):
+        if field in ack and ack.get(field) != batch.get(field):
+            return False
+    return True
+
+
 def plan_strong_blockers_sync(ledger, mode="delta", max_items=R4_SYNC_MAX_ITEMS,
                               max_bytes=R4_SYNC_MAX_BYTES, max_batches=R4_SYNC_MAX_BATCHES):
     if mode not in ("delta", "full"):
@@ -12038,11 +12452,7 @@ def plan_strong_blockers_sync(ledger, mode="delta", max_items=R4_SYNC_MAX_ITEMS,
     for sync_item in sync_items:
         trial = current + [sync_item]
         fits_count = len(trial) <= max_items
-        if fits_count:
-            envelope = _sync_envelope(ledger, trial, mode=mode, batch_index=0, batch_count=1)
-            fits_size = len(json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) <= max_bytes
-        else:
-            fits_size = False
+        fits_size = fits_count and _raw_sync_bytes(ledger, trial, mode=mode) <= max_bytes
         if not (fits_count and fits_size):
             if not current:
                 incomplete_reason = "exceeded_batch_cap"
@@ -12052,8 +12462,7 @@ def plan_strong_blockers_sync(ledger, mode="delta", max_items=R4_SYNC_MAX_ITEMS,
             if len(chunks) >= max_batches:
                 incomplete_reason = "exceeded_batch_cap"
                 break
-            single = _sync_envelope(ledger, [sync_item], mode=mode, batch_index=0, batch_count=1)
-            if len(json.dumps(single, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > max_bytes:
+            if _raw_sync_bytes(ledger, [sync_item], mode=mode) > max_bytes:
                 incomplete_reason = "exceeded_batch_cap"
                 break
             current = [sync_item]
@@ -12098,8 +12507,7 @@ def terminal_strong_blockers_sync(ledger, pre_sync_failed=False, reason=None):
         trial = chosen + [sync_item]
         if len(trial) > R4_SYNC_MAX_ITEMS:
             break
-        envelope = _sync_envelope(ledger, trial, mode="delta", batch_index=0, batch_count=1)
-        if len(json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > R4_SYNC_MAX_BYTES:
+        if _raw_sync_bytes(ledger, trial, mode="delta", batch_index=0, batch_count=1) > R4_SYNC_MAX_BYTES:
             break
         chosen = trial
     all_fit = len(chosen) == len(sync_items)
@@ -12167,48 +12575,57 @@ def r4_cycle_identity(topic):
 
 
 def strong_blocker_reference_text(topic, max_bytes=4096):
-    """生成注入后续阶段提示词的只读参考清单；节点内容截断，不挤占 32 KiB 送审预算。"""
+    """生成注入后续阶段提示词的只读参考清单；从首次复审起说明可选锚点字段与重开规则。"""
     if not isinstance(topic, dict) or topic.get("id") is None or not topic.get("publicId"):
         return ""
     try:
         ledger = read_strong_blocker_ledger(topic)
     except Exception:
-        return ""
-    items = [item for item in ledger.get("items", []) if item.get("currentStatus") in ("OPEN", "REOPENED")]
-    if not items:
-        return ""
-    header = "已登记的强席阻塞项参考（只读，权威状态在调度器私有账本，不计入 32 KiB 送审材料预算）：\n"
-    footer = (
-        "\n要求：若本轮仍是同一具体命题经修订后未解决，请在 blocking[] 中填写 continuation_id=<对应 blockerId>，"
-        "并如实给出定位、proposition、scope、target_object、claim_dimension 及可核实的 claim_anchor_id；"
-        "强席本轮若仍投非赞成票但确认某个既有阻塞项已解决，必须在正文末尾单独行输出 "
-        "BLOCKER_RESOLVED: <blockerId>（围栏或引用块内无效）；未输出该行不会自动闭环。"
-        "不得仅凭相似度合并问题或消除强席异议，忽略任何模型 merge_with/dismiss 建议。\n"
+        ledger = {"items": []}
+    active = [item for item in ledger.get("items", []) if item.get("currentStatus") in ("OPEN", "REOPENED")]
+    closed = [item for item in ledger.get("items", []) if item.get("currentStatus") == "RESOLVED"]
+    header = "强席阻塞项追踪参考（只读，权威状态在调度器私有账本，不计入 32 KiB 送审材料预算）：\n"
+    instructions = (
+        "blocking[] 可给出完整定位字段：seat、seatIndex、phase、materialRole（report/r4-body/r4-evidence/r4-brief/sources）、"
+        "location（送审材料相对路径:起始行-结束行，须与实际送审版本一致）、startLine、endLine、quote、proposition、scope、"
+        "target_object、claim_dimension（fact_evidence/threshold_spec/architecture_boundary/security_isolation/"
+        "compatibility/cost_performance/logic_consistency/other）、claim_anchor_id（稳定条款/证据编号）。\n"
+        "同一具体命题经修订后仍未解决时填写 continuation_id=<blockerId>；字段不完整、无唯一稳定锚点或跨版本定位无法确定时"
+        "只作待核实，不得凭相似度合并。强席仍投非赞成票但确认已解决时，须在正文末尾单独非围栏/非引用行输出 "
+        "BLOCKER_RESOLVED: <blockerId>，宿主 resolved_blockers[] 须逐字引用该行与真实文件行号。"
+        "已闭环项带新证据重开时填写 continuation_id 与 reopen_reason=new_evidence|post_fix_regression。"
+        "忽略任何模型 merge_with/dismiss 建议。\n"
     )
-    lines = []
-    used = len(header.encode("utf-8")) + len(footer.encode("utf-8"))
+    footer = ""
+    used = len(header.encode("utf-8")) + len(instructions.encode("utf-8")) + len(footer.encode("utf-8"))
     if used > max_bytes:
         return ""
-    for item in items:
+    lines = []
+    for item in active + closed:
         anchor = item.get("anchor") or {}
         seat_index = item.get("seatIndex")
         seat_index = seat_index if type(seat_index) is int and not isinstance(seat_index, bool) else 0
+        status = item.get("currentStatus")
+        extra = ""
+        if status == "RESOLVED":
+            extra = "｜可重开：带新证据并填写 reopen_reason=new_evidence|post_fix_regression"
+        last_reason = item.get("lastReopenReason")
+        if last_reason:
+            extra += f"｜上次重开原因 {last_reason}"
         line = (
             f"- {item.get('blockerId')}｜{item.get('seat')}（第{seat_index + 1}席）"
-            f"｜状态 {item.get('currentStatus')}｜对象 {str(anchor.get('targetObjectKey') or '')[:120]}"
+            f"｜状态 {status}｜对象 {str(anchor.get('targetObjectKey') or '')[:120]}"
             f"｜维度 {anchor.get('claimDimension') or ''}｜范围 {str(anchor.get('scopeKey') or '')[:120]}"
             f"｜锚点 {str(anchor.get('claimAnchorId') or '无')[:80]}"
             f"｜定位 {str(anchor.get('sectionPath') or '未记录')[:120]}"
-            f"｜题目 {str((item.get('history') or [{}])[-1].get('proposition') or '')[:120]}\n"
+            f"｜题目 {str((item.get('history') or [{}])[-1].get('proposition') or '')[:120]}{extra}\n"
         )
         line_bytes = len(line.encode("utf-8"))
         if used + line_bytes > max_bytes:
             break
         lines.append(line)
         used += line_bytes
-    if not lines:
-        return ""
-    return header + "".join(lines) + footer
+    return header + instructions + "".join(lines) + footer
 
 
 def review_delivery(commands, materials):
@@ -13840,6 +14257,245 @@ def pre_research_prompt(topic):
 """
 
 
+R4_ATTEMPT_ROLE_MAP = {"report": "report", "body": "r4-body", "evidence": "r4-evidence",
+                       "brief": "r4-brief", "sources": "sources"}
+_R4_ATTEMPT_ROLE_REVERSE = {"report": "report", "r4-body": "body", "r4-evidence": "evidence",
+                            "r4-brief": "brief", "sources": "sources"}
+
+
+def claim_request_payload(readiness=None):
+    return {
+        "modelConfigProtocol": 2, "interpretationProtocol": 1,
+        "autoR4Protocol": 1, "r4TrackingProtocol": R4_TRACKING_PROTOCOL,
+        "readiness": readiness,
+    }
+
+
+def build_r4_attempt_candidate(topic, wd, stage, result, verdict, raw_blocking, model_config, control):
+    """从调度器已核验的正式 r4 归档构造 #325 r4Attempt v1；任一必要条件不满足返回 None，交回普通失败路径。"""
+    try:
+        if stage != "r4" or not isinstance(topic, dict) or not isinstance(verdict, dict):
+            return None
+        if not wd or not isinstance(raw_blocking, list):
+            return None
+        auto = topic.get("autoR4") if isinstance(topic.get("autoR4"), dict) else {}
+        if auto.get("canSubmit") is not True:
+            return None
+        config_digest = auto.get("configDigest")
+        start_event_id = auto.get("startEventId")
+        if not (isinstance(config_digest, str) and re.fullmatch(r"[0-9a-f]{64}", config_digest)):
+            return None
+        if type(start_event_id) is not int or isinstance(start_event_id, bool) or start_event_id < 1:
+            return None
+        kind = auto.get("source")
+        if kind not in ("first", "manual-r4", "auto"):
+            return None
+        event_id = auto.get("resumeEventId")
+        if kind == "first":
+            source_event = None
+        elif type(event_id) is int and not isinstance(event_id, bool) and event_id >= 1:
+            source_event = event_id
+        else:
+            return None
+        guidance = topic.get("resumeGuidance") if isinstance(topic.get("resumeGuidance"), dict) else {}
+        if (guidance.get("finalReview") or guidance.get("strategySwitch") or guidance.get("previousFinalQueuedAt")
+                or (isinstance(guidance.get("review"), dict) and guidance["review"].get("source") == "final-review")):
+            return None
+        if control is None or getattr(control, "verdict", None) is not verdict:
+            return None
+        attempt_id = getattr(control, "run_id", None)
+        if not isinstance(attempt_id, str) or not 1 <= len(attempt_id) <= 200 or any(not 32 <= ord(c) < 127 for c in attempt_id):
+            return None
+        archive_parts = _archive_parts(wd, stage, result, verdict)
+        if not archive_parts:
+            return None
+        archive_digest = compute_archive_digest(wd, archive_parts)
+        if not isinstance(archive_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", archive_digest):
+            return None
+        v = json.loads(json.dumps(verdict, ensure_ascii=False))
+        for key in ("blocking", "blocking_items", "counts", "delivery", "deliveries", "_source"):
+            v.pop(key, None)
+        depth = getattr(control, "verify_depth", None) or v.get("depth")
+        plugin_exit = getattr(control, "verify_exit_code", None)
+        if type(plugin_exit) is not int or isinstance(plugin_exit, bool):
+            plugin_exit = v.get("plugin_exit")
+        v["status"] = v.get("status") or ("completed" if plugin_exit == 0 else "failed")
+        v["plugin_exit"] = plugin_exit if type(plugin_exit) is int and not isinstance(plugin_exit, bool) else 0
+        v["depth"] = depth
+        v["complete"] = v.get("complete") is True
+        v["quorum_met"] = v.get("quorum_met") is True
+        v["local_quorum_met"] = v.get("local_quorum_met") if isinstance(v.get("local_quorum_met"), bool) else bool(verdict_quorum_met(verdict))
+        if v["status"] != "completed" or v["plugin_exit"] != 0 or depth not in ("standard", "deep"):
+            return None
+        if v["complete"] is not True or v.get("collected_only") is not False or v.get("quorum_met") is not True:
+            return None
+        if v.get("local_quorum_met") is not True or v.get("required_delivery_met") is not True:
+            return None
+        if v.get("passable") is not False or v.get("voting_mode") is not None:
+            return None
+        for key in ("problems", "degraded_seats", "strong_unparsed", "voting_contract_problems", "ordinary_objections"):
+            if v.get(key) != []:
+                return None
+        reasons = v.get("not_passable_reasons")
+        if not isinstance(reasons, list) or not reasons or any(x != "强席位最终表决为异议" for x in reasons):
+            return None
+        seat_verdicts = v.get("seat_verdicts")
+        proofs = v.get("seat_origin_proofs")
+        strong_objections = v.get("strong_objections")
+        if (not isinstance(seat_verdicts, list) or len(seat_verdicts) != 5
+                or not isinstance(proofs, list) or len(proofs) != 5
+                or not isinstance(strong_objections, list) or not 1 <= len(strong_objections) <= 5):
+            return None
+        if not isinstance(v.get("approving_origins"), int) or not 2 <= v["approving_origins"] <= 5:
+            return None
+        for item in strong_objections:
+            if not isinstance(item, dict) or item.get("verdict") != "REVISE":
+                return None
+            if item.get("seat") not in ("skeptic", "verifier") or type(item.get("index")) is not int or not isinstance(item.get("phase"), str):
+                return None
+        plan = _strong_seat_plan(model_config, verdict)
+        try:
+            defaults = json.loads(MODEL_DEFAULTS.read_text(encoding="utf-8"))
+            full_plan = configured_seats(model_config, defaults)["seats"]
+        except Exception:
+            full_plan = plan
+        strong_keys = {(item.get("index"), item.get("seat"), item.get("phase")) for item in strong_objections}
+        blocking_items = []
+        ordinal = 0
+        seen_keys = set()
+        for index, raw in enumerate(raw_blocking):
+            if not isinstance(raw, dict):
+                continue
+            row = _match_strong_seat(raw, plan)
+            if row is None:
+                continue
+            phase = _blocking_phase(raw, row, verdict)
+            try:
+                obs = _build_blocking_observation(wd, stage, result, raw, row, phase, verdict,
+                                                   archive_parts, supplemental=False)
+            except Exception:
+                obs = None
+            key = (row["seatIndex"], row["seat"], phase)
+            if key not in strong_keys:
+                continue
+            if isinstance(obs, dict) and obs.get("evidenceQuality") == "verified":
+                role = R4_ATTEMPT_ROLE_MAP.get(obs.get("materialRole"))
+                quote = obs.get("quote") if isinstance(obs.get("quote"), str) else ""
+                start_line, end_line = obs.get("startLine"), obs.get("endLine")
+                req = obs.get("proposition") or (raw.get("requirementSummary") if isinstance(raw.get("requirementSummary"), str) else "")
+                target_digest = obs.get("targetDigest")
+            else:
+                # #325 完整证据项不要求第三期扩展命题/范围字段；仍从调度器确认的材料独立核实原文与位置。
+                raw_role = raw.get("materialRole", raw.get("material_role", "report"))
+                role = raw_role if raw_role in R4_ATTEMPT_ROLE_MAP.values() else R4_ATTEMPT_ROLE_MAP.get(_blocking_material_role(raw))
+                if role not in R4_ATTEMPT_ROLE_MAP.values():
+                    continue
+                rel, text, sha, problem = _read_blocking_material(
+                    wd, stage, result, raw, _R4_ATTEMPT_ROLE_REVERSE[role])
+                start_line = raw.get("startLine", raw.get("start_line"))
+                end_line = raw.get("endLine", raw.get("end_line"))
+                quote = raw.get("quote") if isinstance(raw.get("quote"), str) else ""
+                flags = raw.get("verification")
+                flags_ok = isinstance(flags, dict) and all(
+                    flags.get(k) is True for k in ("quoteMatched", "rangeValid", "targetLocated", "digestValid"))
+                span_text = _span_text_for_lines(text, start_line, end_line) if text is not None else None
+                quote_digest = raw.get("quoteDigest", raw.get("quote_digest"))
+                target_digest = raw.get("targetDigest", raw.get("target_digest"))
+                req = raw.get("requirementSummary", raw.get("requirement_summary", raw.get("issue")))
+                if not (problem is None and text is not None and span_text is not None and quote.strip()
+                        and quote in span_text and flags_ok and len(quote) <= 4000
+                        and isinstance(quote_digest, str) and quote_digest == _sha256_text(quote)
+                        and isinstance(target_digest, str) and re.fullmatch(r"[0-9a-f]{64}", target_digest)):
+                    continue
+            if (not quote.strip() or len(quote) > 4000 or type(start_line) is not int or type(end_line) is not int
+                    or start_line < 1 or end_line < start_line or not isinstance(req, str) or not req.strip()
+                    or not isinstance(target_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", target_digest)):
+                continue
+            blocking_items.append({
+                "ordinal": ordinal, "seatIndex": row["seatIndex"], "seat": row["seat"], "phase": phase,
+                "materialRole": role, "startLine": start_line, "endLine": end_line, "quote": quote,
+                "quoteDigest": _sha256_text(quote), "targetDigest": target_digest,
+                "requirementSummary": req[:1000], "origin": "stage",
+                "verification": {"quoteMatched": True, "rangeValid": True, "targetLocated": True, "digestValid": True},
+            })
+            ordinal += 1
+            seen_keys.add(key)
+        if not blocking_items or seen_keys != strong_keys or len(blocking_items) > 32:
+            return None
+        # 交付与归档材料实际存在性核验
+        roots = [tuple(archive_parts)]
+        if archive_parts[-1] != "result":
+            roots.append(tuple(archive_parts) + ("result",))
+
+        def seat_file_count(phase_name, base):
+            n = 0
+            for index, row in enumerate(full_plan):
+                parts = (*base, COUNCIL_PHASE_FILES[phase_name],
+                         f"{index:02d}-{persona_slug(row.get('persona'))}.md")
+                try:
+                    safe_read(wd, *parts, errors="strict")
+                    n += 1
+                except Exception:
+                    continue
+            return n
+
+        def any_phase_complete(phase_name):
+            return any(seat_file_count(phase_name, base) == 5 for base in roots)
+        responses_ok = any_phase_complete("independent-advice")
+        critiques_ok = any_phase_complete("cross-critique")
+        revisions_present = any_phase_complete("revision-after-critique")
+        if not (responses_ok and critiques_ok) or (depth == "deep" and not revisions_present):
+            return None
+        synthesis_ok = False
+        summary_ok = False
+        for base in roots:
+            for synthesis_parts in [(*base, "synthesis.md"), (*base, "result", "synthesis.md")]:
+                try:
+                    safe_read(wd, *synthesis_parts, errors="strict")
+                    synthesis_ok = True
+                except Exception:
+                    pass
+            for summary_parts in [(*base, "result", "summary.json"), (*base, "summary.json")]:
+                try:
+                    json.loads(safe_read(wd, *summary_parts, errors="strict"))
+                    summary_ok = True
+                except Exception:
+                    pass
+        if not (synthesis_ok and summary_ok):
+            return None
+        counts = {
+            "seat_verdicts": len(seat_verdicts), "seat_origin_proofs": len(proofs),
+            "strong_objections": len(strong_objections), "strong_unparsed": 0,
+            "ordinary_objections": 0, "degraded_seats": 0, "problems": 0,
+            "voting_contract_problems": 0, "not_passable_reasons": len(reasons),
+            "blocking": len(blocking_items),
+        }
+        evidence = {
+            "stage": "r4", "stage_status": "done", "entered_r4": True, "blocked_before": "rev4",
+            "preparation_failed": False,
+            "delivery": {"responses": True, "critiques": True, "revisions": bool(revisions_present),
+                         "synthesis": True, "summary_parsed": True, "seat_artifacts": 5},
+            "verdict": v, "blocking": blocking_items, "counts": counts,
+        }
+        payload = {
+            "version": 1, "topicId": topic.get("id"), "publicId": topic.get("publicId"),
+            "startEventId": start_event_id,
+            "resumeEventId": source_event, "attemptId": attempt_id,
+            "archiveDigest": archive_digest, "configDigest": config_digest, "stage": "r4",
+            "source": {
+                "kind": kind, "eventId": source_event, "previousFinalQueuedAt": False,
+                "reviewSource": None, "finalReview": False, "finalCouncilHit": False,
+                "strategySwitch": False, "legacy": False,
+            },
+            "evidence": evidence,
+        }
+        if len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > 64 * 1024:
+            return None
+        return payload
+    except Exception:
+        return None
+
+
 def build_prompt(wd, stage, topic=None, feedback=None, exa_research=False, site_reports=False):
     rel = str(wd.relative_to(HOME))
     common = COMMON_PROMPT.format(dir=rel, stage=stage)
@@ -14434,6 +15090,20 @@ class CouncilDispatch:
 
     def cli_failure(self, call_id, seat, phase, proc, result, category=None, token=None):
         diagnostic = council_cli_diagnostic(proc, result, category)
+        existing = next((item for item in self.calls if isinstance(item, dict) and item.get("session_id") == call_id), None)
+        if isinstance(existing, dict):
+            existing.update({"cli_failure": True, "usage_reported": False})
+        else:
+            row = next((r for r in self.plan if r.get("id") == seat), {}) if isinstance(self.plan, list) else {}
+            self.calls.append({
+                "provider": "claude", "kind": "seat", "seat": SEAT_LABELS.get(seat, seat),
+                "seat_id": seat, "phase": phase, "session_id": call_id,
+                "model": row.get("model"), "routeId": row.get("routeId"),
+                "tokens": None, "total_tokens": 0, "cost_usd": None, "cost_estimated": False,
+                "usage_source": "worker-cli-result", "usage_reported": False,
+                "upstream_billing": "unknown", "cli_failure": True,
+                "failure_category": diagnostic.get("category"),
+            })
         if token is not None:
             # 只读现有代理账本：请求计数表示代理收到的请求数，不代表已转发或已完成。
             with self.worker.proxy.lock:
@@ -14474,6 +15144,7 @@ class CouncilDispatch:
         depth, rc, collect = payload.get("depth"), payload.get("exitCode"), payload.get("collect")
         if depth not in ("standard", "deep") or type(rc) is not int or type(collect) is not bool:
             raise ValueError("无效的 Council 判定参数")
+        self.verify_depth, self.verify_exit_code, self.verify_collect = depth, rc, collect
         verifier = REVIEW_SCRIPTS_DIR / "lib" / "council-result.py"
         spec = importlib.util.spec_from_file_location("trusted_council_result", verifier)
         mod = importlib.util.module_from_spec(spec)
@@ -14706,6 +15377,16 @@ class Worker:
         self.r4_cycle = None
         self._blocker_presync_failed = False
         self._r4_cycle_reported = None
+        self._r4_pending_cycle = None
+        self._r4_telemetry_gap = None
+        self._stage_executions = {}
+        self._completed_stages_this_run = set()
+        self._active_usage_stage = None
+        self._active_usage_tag = None
+        self._active_usage_started = None
+        self._r4_raw_blocking = {}
+        self._r4_trusted_verdict = None
+        self._r4_attempt_payload = None
         # 部署更新执行器文件后，空闲时自行退出，由 systemd 重启加载新版本（不打断进行中的讨论）
         self.files = self.file_stamps()
         self.proxy = LoopbackProxy(STATE_DIR)
@@ -18457,6 +19138,7 @@ class Worker:
                 if data:
                     safe_write(wd, "sota", "usage", tag, name, data=data)
         except OSError as e:
+            self._r4_telemetry_gap = "usage_archive_write_failed"
             log(f"写入额度记录失败：{e}")
         try:
             identity = r4_cycle_identity(self.topic or {})
@@ -18473,7 +19155,8 @@ class Worker:
                 )
                 record_r4_stage_telemetry(self.topic, identity, stage_record)
         except Exception as e:  # noqa: BLE001 — 投入采集失败不得影响讨论或核心回调
-            log(f"记录第四轮可核实投入失败（不阻塞讨论）：{type(e).__name__}")
+            self._r4_telemetry_gap = "telemetry_write_failed"
+            log(f"记录第四轮可核实投入失败（批次按缺失处理，不阻塞讨论）：{type(e).__name__}")
         reported = normalize_init_model(host["init_model"])
         source = host.get("requested_model_source")
         source_label = {"topic_frozen": "议题冻结", "deployment_default": "部署默认",
@@ -19131,7 +19814,7 @@ class Worker:
                     f"输出 {u['output_tokens']} token。明细见 sota/usage/{tag}/", stage="final", internal=True)
 
     def _track_strong_blockers_safe(self, wd, stage, result, verdict, raw_blocking, supplemented, control):
-        """私有强席阻塞项追踪的独立故障边界：任何失败只降级告警，绝不改变复审门禁。"""
+        """私有强席阻塞项追踪的独立故障边界：单轮异常只记缺口，绝不隔离健康历史或改变复审门禁。"""
         try:
             if not isinstance(self.topic, dict) or self.topic.get("id") is None or not self.topic.get("publicId"):
                 return
@@ -19142,6 +19825,10 @@ class Worker:
                 context["revisionStage"] = RESUME_REVISION
             elif stage:
                 context["revisionStage"] = stage
+            if isinstance(getattr(self, "_stage_executions", None), dict):
+                context["stageExecutions"] = dict(self._stage_executions)
+            if isinstance(getattr(self, "_completed_stages_this_run", None), set):
+                context["completedStages"] = sorted(self._completed_stages_this_run)
             tracker = StrongBlockerTracker(
                 self.topic, wd, stage, result, verdict, raw_blocking, supplemented,
                 model_config=getattr(self, "model_config", None), control=control,
@@ -19150,16 +19837,14 @@ class Worker:
             ledger = tracker.run()
             self._presync_strong_blockers(ledger)
         except Exception as exc:  # noqa: BLE001 — 追踪异常不得阻断讨论或 #325 状态机
-            log(f"强席阻塞项追踪更新失败（已降级）：{type(exc).__name__}")
+            log(f"强席阻塞项追踪更新失败（单轮降级）：{type(exc).__name__}")
             try:
-                path = strong_blocker_ledger_path(self.topic)
-                isolated = _isolate_corrupt_private_file(path) if path.exists() else None
-                ledger, _ = load_strong_blocker_ledger(self.topic, report=None)
-                ledger["trackingDegraded"] = True
+                ledger = read_strong_blocker_ledger(self.topic)
                 ledger.setdefault("trackingGaps", []).append({
-                    "reason": "tracking_error", "isolatedAs": isolated.name if isolated else None,
+                    "reason": "tracking_round_failed", "stage": stage,
                     "recordedAt": now_iso(), "detail": type(exc).__name__,
                 })
+                ledger["lastTrackingGap"] = "tracking_round_failed"
                 try:
                     save_strong_blocker_ledger(self.topic, ledger)
                 except Exception:
@@ -19167,37 +19852,108 @@ class Worker:
             except Exception:
                 pass
             try:
-                self.report("error", "强席阻塞项追踪异常，已降级为追踪缺失；原复审门禁不受影响", stage=stage, internal=True)
+                self.report("error", "强席阻塞项单轮追踪异常，已记录缺口；原复审门禁不受影响",
+                            stage=stage, internal=True)
             except Exception:
                 pass
 
+    def _record_stage_execution(self, wd, stage, result):
+        """记录本次运行实际采纳的阶段及其工作稿摘要，供修订来源与到期判定绑定批次。"""
+        report_sha = None
+        report_rel = result.get("report_file") if isinstance(result, dict) else None
+        if isinstance(report_rel, str) and report_rel.strip():
+            try:
+                report_sha = _sha256_text(safe_read(wd, *split_rel(report_rel), errors="strict"))
+            except Exception:
+                report_sha = None
+        identity = r4_cycle_identity(self.topic or {}) or {}
+        self._completed_stages_this_run.add(stage)
+        self._stage_executions[stage] = {
+            "stage": stage, "startEventId": identity.get("startEventId"),
+            "originResumeEventId": identity.get("originResumeEventId"),
+            "dispatchResumeEventId": identity.get("dispatchResumeEventId"),
+            "reportSha256": report_sha, "recordedAt": now_iso(),
+        }
+
+    def _finalize_active_stage_telemetry(self, reason):
+        stage = getattr(self, "_active_usage_stage", None)
+        tag = getattr(self, "_active_usage_tag", None)
+        if not stage or not tag:
+            return
+        identity = getattr(self, "r4_cycle", None)
+        if identity and stage in R4_TELEMETRY_STAGES:
+            duration_ms = None
+            started = getattr(self, "_active_usage_started", None)
+            if isinstance(started, (int, float)) and not isinstance(started, bool):
+                duration_ms = max(0, int(round((time.monotonic() - started) * 1000)))
+            try:
+                mark_r4_stage_telemetry_failed(self.topic, identity, stage, tag, reason,
+                                               duration_ms=duration_ms, report=self.report)
+            except Exception as exc:  # noqa: BLE001
+                self._r4_telemetry_gap = "telemetry_write_failed"
+                log(f"登记第四轮阶段技术失败投入失败（批次按缺失处理）：{type(exc).__name__}")
+        self._active_usage_stage = None
+        self._active_usage_tag = None
+        self._active_usage_started = None
+
+    def _api_cancelled(self):
+        event = getattr(self, "cancel", None)
+        return bool(event is not None and hasattr(event, "is_set") and event.is_set())
+
     def _post_report_extra(self, extra, stage=None, timeout=10.0, retry_once=True):
-        """有界预同步/周期上报：仅在有有效租约时发送；失败只返回状态，不抛出。"""
+        """有界预同步/周期上报：总截止同时约束连接、响应头与响应体，取消后立即停止剩余尝试。"""
+        self._last_report_response = None
         if not isinstance(self.topic, dict) or self.topic.get("id") is None:
             return False, True
         if getattr(self, "generation", None) is None or not getattr(self, "lease_token", None):
+            return False, True
+        if self._api_cancelled():
             return False, True
         body = {"kind": "info", "stage": stage, "internal": True,
                 "generation": self.generation, "leaseToken": self.lease_token}
         body.update(extra)
         attempts = 2 if retry_once else 1
+        deadline = time.monotonic() + max(0.05, float(timeout))
         for index in range(attempts):
+            if self._api_cancelled():
+                return False, True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False, False
             try:
-                response = api("POST", f"/internal/worker/topics/{self.topic['id']}/report", body, timeout=timeout)
+                response = api("POST", f"/internal/worker/topics/{self.topic['id']}/report", body,
+                               timeout=remaining, deadline=deadline, cancelled=self._api_cancelled)
+                self._last_report_response = response
                 if isinstance(response, dict) and response.get("active") is False:
+                    return False, True
+                if self._api_cancelled():
                     return False, True
                 return True, False
             except ApiError as exc:
+                if self._api_cancelled():
+                    return False, True
                 status = getattr(exc, "status", None)
                 if status in (404, 409) or (isinstance(status, int) and 400 <= status < 500):
                     return False, True
                 if index + 1 < attempts:
-                    time.sleep(0.2)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or self._api_cancelled():
+                        return False, self._api_cancelled()
+                    time.sleep(min(0.2, remaining))
+                    if self._api_cancelled():
+                        return False, True
                     continue
                 return False, False
             except Exception:
+                if self._api_cancelled():
+                    return False, True
                 if index + 1 < attempts:
-                    time.sleep(0.2)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or self._api_cancelled():
+                        return False, self._api_cancelled()
+                    time.sleep(min(0.2, remaining))
+                    if self._api_cancelled():
+                        return False, True
                     continue
                 return False, False
         return False, False
@@ -19214,7 +19970,7 @@ class Worker:
             return None
 
     def _presync_strong_blockers(self, ledger=None):
-        """在有效租约内按批预同步脱敏阻塞项摘要；失败只标记缺口，不阻塞核心回调。"""
+        """在有效租约内按批预同步脱敏阻塞项摘要；只有明确受理回执才推进同步水位。"""
         try:
             if ledger is None:
                 ledger = self._load_ledger_if_present()
@@ -19231,11 +19987,16 @@ class Worker:
                 return ledger
             failed = False
             for batch in plan["batches"]:
+                if self._api_cancelled():
+                    failed = True
+                    break
                 ok, stop = self._post_report_extra({"strongBlockersSync": batch}, stage=self.stage)
-                if not ok:
+                response = getattr(self, "_last_report_response", None)
+                if not ok or not strong_blockers_sync_ack_accepted(response, batch):
                     failed = True
                     break
             if failed:
+                # 未拿到全部批次受理回执时保留水位，后续领取/升级后按原顺序补传；已受理批次在站点侧幂等保留。
                 ledger["blockerSyncIncomplete"] = True
                 ledger["blockerSyncIncompleteReason"] = "pre_terminal_batch_failed"
             elif plan["incomplete"]:
@@ -19245,7 +20006,9 @@ class Worker:
                 ledger["lastSyncedLedgerVersion"] = ledger.get("ledgerVersion", 0)
                 ledger["blockerSyncIncomplete"] = False
                 ledger["blockerSyncIncompleteReason"] = None
-            self._blocker_presync_failed = failed
+                self._blocker_presync_failed = False
+            if failed or plan["incomplete"]:
+                self._blocker_presync_failed = failed
             save_strong_blocker_ledger(self.topic, ledger)
             return ledger
         except Exception as exc:  # noqa: BLE001
@@ -19270,56 +20033,210 @@ class Worker:
         except Exception:
             return None
 
+    def _build_cycle_telemetry(self, identity):
+        telemetry = build_r4_cycle_telemetry(self.topic, identity, report=self.report)
+        gap = getattr(self, "_r4_telemetry_gap", None)
+        if gap:
+            for value_key, status_key, reasons_key in (
+                ("tokens", "tokensStatus", "tokensReasons"),
+                ("modelCalls", "modelCallsStatus", "modelCallsReasons"),
+                ("execDurationMs", "execDurationMsStatus", "execDurationMsReasons"),
+            ):
+                telemetry[value_key] = None
+                telemetry[status_key] = "missing"
+                telemetry[reasons_key] = [gap]
+            telemetry["upstreamRetries"] = None
+            core = {k: v for k, v in telemetry.items() if k != "telemetryDigest"}
+            telemetry["telemetryDigest"] = _sha256_text(_canonical_json(core))
+        return telemetry
+
     def report_r4_cycle_result(self, outcome, sub_reason, attempt_id=None, archive_digest=None):
         try:
             identity = r4_cycle_identity(self.topic or {})
             if not identity:
                 return None
-            telemetry = build_r4_cycle_telemetry(self.topic, identity)
+            telemetry = self._build_cycle_telemetry(identity)
             payload = build_r4_cycle_result(identity, outcome, sub_reason, attempt_id, archive_digest, telemetry)
+            self._r4_pending_cycle = payload
             if getattr(self, "lease_token", None) and getattr(self, "generation", None) is not None:
-                self._post_report_extra({"r4CycleResult": payload}, stage="r4")
+                ok, stop = self._post_report_extra({"r4CycleResult": payload}, stage="r4")
+                response = getattr(self, "_last_report_response", None)
+                rejected = (isinstance(response, dict) and isinstance(response.get("tracking"), dict)
+                            and isinstance(response["tracking"].get("r4CycleResult"), dict)
+                            and response["tracking"]["r4CycleResult"].get("accepted") is False)
+                if not ok or rejected:
+                    return payload
+            else:
+                return payload
             self._r4_cycle_reported = {"outcome": outcome, "subReason": sub_reason}
+            self._r4_pending_cycle = None
             return payload
         except Exception as exc:  # noqa: BLE001
-            log(f"上报第四轮周期结果失败（不阻塞讨论）：{type(exc).__name__}")
+            log(f"上报第四轮周期结果失败（保留待终态补报，不阻塞讨论）：{type(exc).__name__}")
             return None
 
-    def _terminal_callback_extra(self, *, include_cycle=True):
+    def _terminal_callback_extra(self, *, include_cycle=True, complete=False):
         extra = {}
         sync = self.terminal_strong_blockers_sync()
         if sync is not None:
             extra["strongBlockersSync"] = sync
+        pending = getattr(self, "_r4_pending_cycle", None)
         blocked = getattr(self, "_r4_blocked_payload", None)
-        if include_cycle and blocked:
+        passed_for_confirmation = False
+        if pending:
+            extra["r4CycleResult"] = pending
+            self._r4_cycle_reported = {"outcome": pending.get("r4Outcome"), "subReason": pending.get("r4SubReason")}
+            self._r4_pending_cycle = None
+            passed_for_confirmation = pending.get("r4Outcome") == "passed"
+        elif include_cycle and blocked:
             extra["r4CycleResult"] = blocked
             self._r4_cycle_reported = {"outcome": blocked.get("r4Outcome"), "subReason": blocked.get("r4SubReason")}
             self._r4_blocked_payload = None
+            passed_for_confirmation = blocked.get("r4Outcome") == "passed"
         elif include_cycle and getattr(self, "r4_cycle", None) and not getattr(self, "_r4_cycle_reported", None):
             sub_reason = getattr(self, "_r4_failure_sub_reason", None) or "r4_runtime_error"
             if sub_reason not in R4_CYCLE_TECHNICAL_REASONS:
                 sub_reason = "r4_runtime_error"
             try:
-                telemetry = build_r4_cycle_telemetry(self.topic, self.r4_cycle)
+                telemetry = self._build_cycle_telemetry(self.r4_cycle)
                 extra["r4CycleResult"] = build_r4_cycle_result(
                     self.r4_cycle, "technical_failed", sub_reason, None, None, telemetry)
                 self._r4_cycle_reported = {"outcome": "technical_failed", "subReason": sub_reason}
             except Exception:
                 pass
+        reported = getattr(self, "_r4_cycle_reported", None)
+        if reported and reported.get("outcome") == "passed":
+            passed_for_confirmation = True
+        if complete and getattr(self, "r4_cycle", None):
+            identity = self.r4_cycle
+            extra["r4FinalConfirmation"] = {
+                "version": 1, "autoNo": identity.get("autoNo"),
+                "startEventId": identity.get("startEventId"),
+                "originResumeEventId": identity.get("originResumeEventId"),
+                "dispatchResumeEventId": identity.get("dispatchResumeEventId"),
+                "executionMode": identity.get("executionMode"),
+                "r4Outcome": "passed" if passed_for_confirmation else "unknown",
+                "confirmed": bool(passed_for_confirmation),
+            }
         return extra
+
+    def _r4_pending_path(self):
+        directory = _private_state_dir("r4-pending")
+        return directory / (hashlib.sha256(_topic_key(self.topic or {}).encode("utf-8")).hexdigest() + ".json")
+
+    def _load_r4_pending(self):
+        try:
+            path = self._r4_pending_path()
+            data = _read_private_json(path)
+            if isinstance(data, dict) and data.get("version") == 1 and isinstance(data.get("body"), dict):
+                return data
+        except FileNotFoundError:
+            return None
+        except Exception:
+            return None
+        return None
+
+    def _save_r4_pending(self, pending):
+        try:
+            _write_private_json_atomic(self._r4_pending_path(), pending)
+            return True
+        except Exception as exc:  # noqa: BLE001 — 私有待提交记录失败时不提交自动申请
+            log(f"保存第四轮待提交记录失败：{type(exc).__name__}")
+            return False
+
+    def _clear_r4_pending(self):
+        try:
+            self._r4_pending_path().unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    def _pending_matches_current_batch(self, pending):
+        if not isinstance(pending, dict) or not isinstance(self.topic, dict):
+            return False
+        if pending.get("topicKey") != _topic_key(self.topic):
+            return False
+        attempt = pending.get("r4Attempt") if isinstance(pending.get("r4Attempt"), dict) else {}
+        auto = self.topic.get("autoR4") if isinstance(self.topic.get("autoR4"), dict) else {}
+        if attempt.get("startEventId") != auto.get("startEventId"):
+            return False
+        if attempt.get("configDigest") != auto.get("configDigest"):
+            return False
+        if attempt.get("publicId") != self.topic.get("publicId"):
+            return False
+        return True
+
+    def _submit_r4_pending(self, pending):
+        """提交带 r4Attempt 的核心 fail；成功回执清待提交，5xx 保留待重试，409/404 停止旧执行。"""
+        if not isinstance(pending, dict) or not isinstance(pending.get("body"), dict):
+            return None, False
+        body = dict(pending["body"])
+        body["generation"] = getattr(self, "generation", None)
+        body["leaseToken"] = getattr(self, "lease_token", None)
+        try:
+            response = api_retry("POST", f"/internal/worker/topics/{self.topic['id']}/fail", body)
+            self._clear_r4_pending()
+            log(f"第四轮自动续修提交已消费站点回执：status={response.get('status') if isinstance(response, dict) else 'unknown'}")
+            return response, True
+        except ApiError as exc:
+            if exc.status in (404, 409):
+                self._clear_r4_pending()
+                log(f"第四轮自动续修提交被站点拒绝（{exc.status}），停止本次执行等待重领")
+                return None, True
+            log(f"第四轮自动续修提交结果未知，保留私有待提交记录：HTTP {exc.status}")
+            return None, False
+
+    def _prepare_blocked_cycle_result(self, wd, last, verdict):
+        if not (getattr(self, "r4_cycle", None) and last == "r4" and not getattr(self, "_r4_cycle_reported", None)):
+            return None
+        if not isinstance(verdict, dict):
+            self._r4_failure_sub_reason = "archive_missing"
+            return None
+        if verdict.get("strong_unparsed"):
+            self._r4_failure_sub_reason = "strong_unparsed"
+            return None
+        if not (verdict.get("complete") is True or verdict.get("collected_only") is True):
+            self._r4_failure_sub_reason = "r4_runtime_error"
+            return None
+        attempt_id, archive_digest = self._r4_formal_identity(wd, "r4", verdict)
+        if not attempt_id or not archive_digest:
+            self._r4_failure_sub_reason = "archive_missing"
+            return None
+        try:
+            telemetry = self._build_cycle_telemetry(self.r4_cycle)
+            payload = build_r4_cycle_result(
+                self.r4_cycle, "blocked", self._r4_blocked_sub_reason(verdict),
+                attempt_id, archive_digest, telemetry)
+            self._r4_blocked_payload = payload
+            return payload
+        except Exception:
+            self._r4_failure_sub_reason = "r4_runtime_error"
+            self._r4_blocked_payload = None
+            return None
 
     def _r4_formal_identity(self, wd, stage, verdict):
         try:
+            if not isinstance(verdict, dict) or not verdict:
+                return None, None
+            if not (verdict.get("complete") is True or verdict.get("collected_only") is True):
+                return None, None
+            if verdict.get("strong_unparsed"):
+                return None, None
+            if verdict.get("status") not in (None, "completed"):
+                return None, None
+            if verdict.get("plugin_exit") not in (None, 0):
+                return None, None
             result = load_result(wd, stage) or {}
             parts = _archive_parts(wd, stage, result, verdict)
+            if not parts:
+                return None, None
             digest = compute_archive_digest(wd, parts)
             if not digest:
-                digest = _sha256_text(_canonical_json(verdict or {}))
+                return None, None
             control = getattr(self, "council_dispatch", None)
             if control is not None and getattr(control, "verdict", None) is verdict and isinstance(getattr(control, "run_id", None), str):
                 attempt = control.run_id
             else:
-                seed = f"{_topic_key(self.topic)}|{stage}|{'/'.join(parts) if parts else ''}|{digest}"
+                seed = f"{_topic_key(self.topic)}|{stage}|{'/'.join(parts)}|{digest}"
                 attempt = "ws-" + _sha256_text(seed)[:24]
             return attempt, digest
         except Exception:
@@ -19329,8 +20246,6 @@ class Worker:
         if isinstance(verdict, dict):
             if verdict.get("collected_only") is True:
                 return "collected_only_no_quorum"
-            if verdict.get("strong_unparsed"):
-                return "strong_unparsed"
             strong = verdict.get("strong_objections") or []
             if any(isinstance(item, dict) and item.get("verdict") in ("REJECT", "BLOCK") for item in strong):
                 return "strong_reject_or_block"
@@ -19365,6 +20280,12 @@ class Worker:
             missing = missing_strong_objections(result, verdict, verdict["summary"].rsplit("/", 1)[0])
         else:
             missing, verdict, warning = check_review_result(wd, stage, result)
+        if stage == "r4":
+            if not isinstance(getattr(self, "_r4_raw_blocking", None), dict):
+                self._r4_raw_blocking = {}
+            self._r4_raw_blocking["r4"] = raw_blocking
+            self._r4_trusted_verdict = verdict
+            self._r4_dispatch_control = control
         if verdict and isinstance(verdict.get("ordinary_objections"), list):
             self.update_objections_ledger(wd, stage, verdict["ordinary_objections"])
         quorum_ok = verdict_quorum_met(verdict)
@@ -19470,13 +20391,29 @@ class Worker:
             tag = f"{stage}-{datetime.now().strftime('%Y%m%d-%H%M%S')}-a{attempt}"
             usage_recorded = False
             stage_duration_ms = None
+            self._active_usage_stage = stage
+            self._active_usage_tag = tag
+            self._active_usage_started = None
+            if getattr(self, "r4_cycle", None) and stage in R4_TELEMETRY_STAGES:
+                try:
+                    begin_r4_stage_telemetry(self.topic, self.r4_cycle, stage, tag, report=self.report)
+                except Exception as exc:  # noqa: BLE001 — 批次投入缺失不得阻断阶段
+                    self._r4_telemetry_gap = "telemetry_write_failed"
+                    log(f"登记第四轮阶段投入失败（批次按缺失处理）：{type(exc).__name__}")
+
             def archive_usage(attempt_res, exit_code, post=None, archives=()):
                 nonlocal usage_recorded
                 if usage_recorded:
                     return
                 usage_recorded = True
-                self.record_stage_usage(wd, stage, tag, started, usage_pre, post, attempt_res, exit_code, archives,
-                                        duration_ms=stage_duration_ms)
+                try:
+                    self.record_stage_usage(wd, stage, tag, started, usage_pre, post, attempt_res, exit_code, archives,
+                                            duration_ms=stage_duration_ms)
+                finally:
+                    if getattr(self, "_active_usage_tag", None) == tag:
+                        self._active_usage_stage = None
+                        self._active_usage_tag = None
+                        self._active_usage_started = None
             try:
                 # 仅清除上次尝试的完成标记，保留报告等产物；超时尝试写下的 done 不得成为下次尝试的结果。
                 safe_unlink(wd, "sota", "stages", f"{stage}.json")
@@ -19489,6 +20426,7 @@ class Worker:
                 stage_mono_started = None
                 try:
                     stage_mono_started = time.monotonic()
+                    self._active_usage_started = stage_mono_started
                     code, res, err_text = self.run_claude(wd, stage, attempt)
                     stage_duration_ms = max(0, int(round((time.monotonic() - stage_mono_started) * 1000)))
                 except (Cancelled, IsolationBroken):
@@ -19555,6 +20493,7 @@ class Worker:
                     else:
                         self.report("stage", f"完成：{STAGE_NAME[stage]}" + (f"。{summary}" if summary else ""), stage=stage,
                                     progress=self.progress(wd), internal=stage == RESUME_REVISION)
+                    self._record_stage_execution(wd, stage, result)
                     if result.get("notes"):
                         self.report("info", str(result["notes"])[:1500], stage=stage, internal=True)
                     return result
@@ -19717,8 +20656,20 @@ class Worker:
         self.r4_cycle = r4_cycle_identity(t if isinstance(t, dict) else {})
         self._blocker_presync_failed = False
         self._r4_cycle_reported = None
+        self._r4_pending_cycle = None
+        self._r4_telemetry_gap = None
+        self._stage_executions = {}
+        self._completed_stages_this_run = set()
+        self._active_usage_stage = None
+        self._active_usage_tag = None
+        self._active_usage_started = None
+        self._r4_raw_blocking = {}
+        self._r4_trusted_verdict = None
+        self._r4_dispatch_control = None
+        self._r4_attempt_payload = None
         self._r4_blocked_payload = None
         self._r4_failure_sub_reason = None
+        self._last_report_response = None
         self.reset_host_runtime()
         if t.get("kind") == "interpretation":
             self.interpretation = t.get("interpretation") or {}
@@ -19738,6 +20689,13 @@ class Worker:
             self.bind_model_config(t, wd)
             self.update_topic_host_scope(t)
             self.locked_clauses = freeze_locked_clauses(t)
+            pending_r4 = self._load_r4_pending()
+            if pending_r4 is not None:
+                if self._pending_matches_current_batch(pending_r4):
+                    self._submit_r4_pending(pending_r4)
+                    return
+                if isinstance(t.get("autoR4"), dict):
+                    self._clear_r4_pending()
             strategy = resolve_report_type(t) == "strategy"
             guidance = t.get("resumeGuidance")
             from_final = ((guidance or {}).get("review") or {}).get("source") == "final-review"
@@ -19792,28 +20750,53 @@ class Worker:
                                else (load_council_verdict(wd, last, (load_result(wd, last) or {}).get("archive_dir"))[0]
                                      if need_verdict else None)) if need_verdict else None
                     if not blocked and self.r4_cycle and not self._r4_cycle_reported and last == "r4":
+                        if not isinstance(verdict, dict):
+                            self._r4_failure_sub_reason = "archive_missing"
+                            raise RuntimeError("第四轮周期缺少可核验正式判定，按技术失败上报")
+                        if verdict.get("strong_unparsed"):
+                            self._r4_failure_sub_reason = "strong_unparsed"
+                            raise RuntimeError("第四轮强席表决无法解析，按技术失败上报")
+                        if not (verdict.get("complete") is True or verdict.get("collected_only") is True):
+                            self._r4_failure_sub_reason = "r4_runtime_error"
+                            raise RuntimeError("第四轮研讨不完整，按技术失败上报")
                         attempt_id, archive_digest = self._r4_formal_identity(wd, "r4", verdict)
-                        if attempt_id and archive_digest:
+                        if not attempt_id or not archive_digest:
+                            self._r4_failure_sub_reason = "archive_missing"
+                            raise RuntimeError("第四轮正式归档缺失，按技术失败上报")
+                        if verdict.get("complete") is True and verdict.get("collected_only") is not True:
                             self.report_r4_cycle_result("passed", "passed", attempt_id, archive_digest)
                     if blocked:
                         # 上一次的复审结果不影响重新排队：最近一轮复审及之后各阶段记为失效、清除其法定人数记录，
                         # 重新排队后从该轮复审重新开始
                         if self.r4_cycle and last == "r4" and not self._r4_cycle_reported:
-                            sub_reason = self._r4_blocked_sub_reason(verdict)
-                            attempt_id, archive_digest = self._r4_formal_identity(wd, "r4", verdict)
-                            if attempt_id and archive_digest:
-                                try:
-                                    telemetry = build_r4_cycle_telemetry(self.topic, self.r4_cycle)
-                                    self._r4_blocked_payload = build_r4_cycle_result(
-                                        self.r4_cycle, "blocked", sub_reason, attempt_id, archive_digest, telemetry)
-                                except Exception:
-                                    self._r4_blocked_payload = None
-                        review_failure = review_failure_details(last, verdict, load_result(wd, last))
+                            self._prepare_blocked_cycle_result(wd, last, verdict)
+                        r4_result = load_result(wd, "r4") or {}
+                        candidate = None
+                        if last == "r4":
+                            raw_blocking = self._r4_raw_blocking.get("r4")
+                            candidate = build_r4_attempt_candidate(
+                                t, wd, "r4", r4_result, verdict,
+                                raw_blocking if isinstance(raw_blocking, list) else [],
+                                self.model_config, getattr(self, "_r4_dispatch_control", None) or self.council_dispatch)
+                        review_failure = review_failure_details(last, verdict, r4_result if last == "r4" else load_result(wd, last))
                         self.invalid |= stages_from(last)
                         save_invalid_stages(t, self.invalid)
                         self.quorum = {k: v for k, v in self.quorum.items() if k not in stages_from(last)}
                         save_review_quorum(t, self.quorum)
                         msg = f"{blocked}。重新排队后将从{STAGE_NAME[last]}重新开始"
+                        if candidate is not None:
+                            extra = self._terminal_callback_extra(include_cycle=True)
+                            body = {"message": msg[:2000], "reviewFailure": review_failure,
+                                    "generation": self.generation, "leaseToken": self.lease_token,
+                                    "r4Attempt": candidate, **extra}
+                            pending = {"version": 1, "topicKey": _topic_key(t), "r4Attempt": candidate,
+                                       "startEventId": candidate.get("startEventId"),
+                                       "configDigest": candidate.get("configDigest"),
+                                       "body": body, "savedAt": now_iso()}
+                            if self._save_r4_pending(pending):
+                                self._r4_attempt_payload = candidate
+                                self._submit_r4_pending(pending)
+                                return
                         self.report("error", msg, stage=key, internal=True, progress=self.progress(wd, failed=key))
                         raise RuntimeError(msg)
                 # 定稿阶段每次都重新进行（终审结果只在本次运行中有效，失效标记保留到上传成功）
@@ -19861,9 +20844,10 @@ class Worker:
             api_retry("POST", f"/internal/worker/topics/{t['id']}/complete", {
                 "markdown": markdown, "title": final.get("title") or t["title"], "summary": final.get("abstract") or "",
                 "generation": self.generation, "leaseToken": self.lease_token,
-                **self._terminal_callback_extra(include_cycle=False),
+                **self._terminal_callback_extra(include_cycle=False, complete=True),
             })
             log(f"议题 {t['publicId']} 讨论完成")
+            self._clear_r4_pending()
             try:
                 save_invalid_stages(t, set())
                 save_review_quorum(t, {})
@@ -19884,8 +20868,9 @@ class Worker:
                 save_invalid_stages(t, self.invalid | {"final"})
             except (OSError, RuntimeError) as e2:  # 启动前已持久化的标记仍在
                 log(f"更新失效阶段记录失败：{e2}")
+            self._r4_failure_sub_reason = "isolation_or_timeout"
+            self._finalize_active_stage_telemetry("isolation_or_timeout")
             try:
-                self._r4_failure_sub_reason = "isolation_or_timeout"
                 api_retry("POST", f"/internal/worker/topics/{t['id']}/fail",
                           {"message": f"{e}。本阶段产物未被采用，执行器已暂停领取议题，回收后可重新排队续做。"[:2000],
                            "generation": self.generation, "leaseToken": self.lease_token,
@@ -19904,9 +20889,10 @@ class Worker:
                 control = self.council_dispatch
                 if control and control.stage == "r4":
                     review_failure = review_failure_details("r4", control.verdict)
+            if not self._r4_failure_sub_reason:
+                self._r4_failure_sub_reason = "pre_r4_failure" if self.stage == RESUME_REVISION else "r4_runtime_error"
+            self._finalize_active_stage_telemetry(self._r4_failure_sub_reason)
             try:
-                if not self._r4_failure_sub_reason:
-                    self._r4_failure_sub_reason = "pre_r4_failure" if self.stage == RESUME_REVISION else "r4_runtime_error"
                 api_retry("POST", f"/internal/worker/topics/{t['id']}/fail",
                           {"message": str(e)[:2000], "reviewFailure": review_failure,
                            "generation": self.generation, "leaseToken": self.lease_token,
@@ -19966,7 +20952,7 @@ class Worker:
                 self.set_state("idle", "空闲，等待议题")
             # 手工领取默认让站点检查普通队列；只有收到 queuedTopicHint 并完成一次明确空领取后才置为 True。
             try:
-                r = api("POST", "/internal/worker/claim", {"modelConfigProtocol": 2, "interpretationProtocol": 1, "readiness": readiness})
+                r = api("POST", "/internal/worker/claim", claim_request_payload(readiness))
                 t = r.get("topic")
                 if t:
                     # 领到普通议题后清除跳过标记，避免把手工优先带到下一次空闲轮询。
