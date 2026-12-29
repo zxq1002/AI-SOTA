@@ -151,24 +151,38 @@ async function routeApp(t) {
   const app = Fastify({ trustProxy: true, logger: { stream: { write: () => {} } }, logController: new LogController({ disableRequestLogging: true }) });
   app.register(formbody);
   registerBriefingOAuth(app, { oauth: setup.briefingOauth, reportOauth: setup.reportOauth });
+  // 模拟生产 checkTotp 的验证码核销语义：仅签发的验证码可用，且同一验证码只能成功一次。
+  const issuedTotp = new Set();
+  const consumedTotp = new Set();
+  let totpSeq = 0;
+  const nextTotp = () => {
+    const code = String(100000 + ++totpSeq);
+    issuedTotp.add(code);
+    return code;
+  };
+  const checkTotp = (code) => {
+    if (!issuedTotp.has(code) || consumedTotp.has(code)) return false;
+    consumedTotp.add(code);
+    return true;
+  };
   app.register(async (admin) => {
     admin.addHook('preHandler', async (req, reply) => {
       if (!req.headers['x-admin-session']) return reply.code(401).send('Admin login required');
       req.admin = { sid: req.headers['x-admin-session'], user: 'admin', csrf: 'csrf-test' };
       if (req.method === 'POST' && req.body?._csrf !== req.admin.csrf) return reply.code(403).send('CSRF invalid');
     });
-    registerBriefingOAuthAdmin(admin, { oauth: setup.briefingOauth, reportOauth: setup.reportOauth, totpSecret: () => 'configured-secret', checkTotp: (code) => code === '123456' });
-    registerMcpAdmin(admin, { oauth: setup.briefingOauth, reportOauth: setup.reportOauth, totpSecret: () => 'configured-secret', checkTotp: (code) => code === '123456' });
+    registerBriefingOAuthAdmin(admin, { oauth: setup.briefingOauth, reportOauth: setup.reportOauth, totpSecret: () => 'configured-secret', checkTotp });
+    registerMcpAdmin(admin, { oauth: setup.briefingOauth, reportOauth: setup.reportOauth, totpSecret: () => 'configured-secret', checkTotp });
   });
   await app.ready();
   t.after(() => app.close());
-  return { ...setup, app };
+  return { ...setup, app, nextTotp };
 }
 const httpsHeaders = { host: 'reports.test', 'x-forwarded-proto': 'https' };
 const adminHeaders = { ...httpsHeaders, 'x-admin-session': 'admin-session', 'content-type': 'application/x-www-form-urlencoded' };
 
 test('路由层：/mcp/reports 元数据端点、authorize/token 按 resource 分发、管理页与吊销', async (t) => {
-  const { reportOauth, briefingOauth, app } = await routeApp(t);
+  const { reportOauth, briefingOauth, app, nextTotp } = await routeApp(t);
   // 元数据端点
   const meta = await app.inject({ url: '/.well-known/oauth-protected-resource/mcp/reports', headers: httpsHeaders });
   assert.equal(meta.statusCode, 200);
@@ -188,7 +202,7 @@ test('路由层：/mcp/reports 元数据端点、authorize/token 按 resource �
   assert.equal(page.statusCode, 200);
   assert.ok(page.body.includes('MCP 报告发布授权确认'));
   assert.ok(page.body.includes('reports:publish') || page.body.includes('发布报告解读'));
-  const approveForm = new URLSearchParams({ _csrf: 'csrf-test', decision: 'approve', offline_access: '1', code: '123456' });
+  const approveForm = new URLSearchParams({ _csrf: 'csrf-test', decision: 'approve', offline_access: '1', code: nextTotp() });
   approveForm.append('scopes', 'reports:publish');
   approveForm.append('scopes', 'reports:read');
   const approve = await app.inject({ method: 'POST', url: `/admin/report-oauth/consent/${consentId}`, headers: adminHeaders, payload: approveForm.toString() });
@@ -501,8 +515,8 @@ test('私有读 scope：旧授权不扩权、刷新组合校验、合法缩权/�
   assert.deepEqual(reportOauth.authenticateAccess(confRestored.access_token).scopes, ['reports:read', 'reports:private:read']);
 });
 
-test('路由层：报告同意页默认不勾选私有读、风险说明、孤立组合 400 提示与错误重绘', async (t) => {
-  const { reportOauth, db, app, audit } = await routeApp(t);
+test('路由层：报告同意页默认不勾选私有读、风险说明、TOTP 无效/重放拒绝、孤立组合 400 提示与错误重绘', async (t) => {
+  const { reportOauth, db, app, audit, nextTotp } = await routeApp(t);
   reportOauth.openRegistration();
   const client = reportOauth.register({ redirect_uris: [redirectUri], client_name: '同意页客户端', token_endpoint_auth_method: 'none' }, { ip: '127.0.0.1' });
   const authUrl = (scope) => {
@@ -539,22 +553,40 @@ test('路由层：报告同意页默认不勾选私有读、风险说明、孤�
   const grantsBefore = db.get('SELECT COUNT(*) AS n FROM report_oauth_grants').n;
   const codesBefore = db.get('SELECT COUNT(*) AS n FROM report_oauth_codes').n;
   const auditBefore = audit.filter((row) => row[1] === 'report.oauth.grant.create').length;
-  const badForm = new URLSearchParams({ _csrf: 'csrf-test', decision: 'approve', offline_access: '1', code: '123456' });
-  badForm.append('scopes', 'reports:private:read');
-  const bad = await app.inject({ method: 'POST', url: `/admin/report-oauth/consent/${consentId}`, headers: adminHeaders, payload: badForm.toString() });
+  const successAuditCount = () => audit.filter((row) => row[1] === 'report.oauth.grant.create').length;
+  const assertNoAuthorizationWrites = () => {
+    assert.equal(db.get('SELECT COUNT(*) AS n FROM report_oauth_grants').n, grantsBefore);
+    assert.equal(db.get('SELECT COUNT(*) AS n FROM report_oauth_codes').n, codesBefore);
+    assert.equal(successAuditCount(), auditBefore);
+  };
+  const postConsent = (id, scopes, code) => {
+    const form = new URLSearchParams({ _csrf: 'csrf-test', decision: 'approve', offline_access: '1', code });
+    for (const scope of scopes) form.append('scopes', scope);
+    return app.inject({ method: 'POST', url: `/admin/report-oauth/consent/${id}`, headers: adminHeaders, payload: form.toString() });
+  };
+  // 无效验证码：即使 scopes 合法也 403，无任何授权写入
+  const invalidTotp = await postConsent(consentId, ['reports:read', 'reports:private:read'], '999999');
+  assert.equal(invalidTotp.statusCode, 403);
+  assert.ok(invalidTotp.body.includes('验证码无效或已使用'));
+  assertNoAuthorizationWrites();
+  assert.ok(reportOauth.requestForSession(consentId, 'admin-session'));
+  // 组合错误：合法验证码在路由层被核销，再进入 consent 返回 400，且不写入；pending 保留、重绘仍不勾选
+  const consumedCode = nextTotp();
+  const bad = await postConsent(consentId, ['reports:private:read'], consumedCode);
   assert.equal(bad.statusCode, 400);
   assert.ok(bad.body.includes('读取私密报告须同时勾选基础读取权限'));
   const retryPrivateInput = bad.body.match(/<input[^>]*value="reports:private:read"[^>]*>/)?.[0] || '';
   assert.ok(retryPrivateInput && !/\schecked(?:\s|>|=)/.test(retryPrivateInput), '错误重绘仍不勾选私有读');
-  assert.equal(db.get('SELECT COUNT(*) AS n FROM report_oauth_grants').n, grantsBefore);
-  assert.equal(db.get('SELECT COUNT(*) AS n FROM report_oauth_codes').n, codesBefore);
-  assert.equal(audit.filter((row) => row[1] === 'report.oauth.grant.create').length, auditBefore);
+  assertNoAuthorizationWrites();
   assert.ok(reportOauth.requestForSession(consentId, 'admin-session'));
-  // 错误后同一 pending 可重新提交，但必须显式勾选私有读并同时勾选基础读
-  const retryForm = new URLSearchParams({ _csrf: 'csrf-test', decision: 'approve', offline_access: '1', code: '123456' });
-  retryForm.append('scopes', 'reports:read');
-  retryForm.append('scopes', 'reports:private:read');
-  const approved = await app.inject({ method: 'POST', url: `/admin/report-oauth/consent/${consentId}`, headers: adminHeaders, payload: retryForm.toString() });
+  // 重放已核销验证码：即使 scopes 合法也必须 403，无任何授权写入
+  const replay = await postConsent(consentId, ['reports:read', 'reports:private:read'], consumedCode);
+  assert.equal(replay.statusCode, 403);
+  assert.ok(replay.body.includes('验证码无效或已使用'));
+  assertNoAuthorizationWrites();
+  assert.ok(reportOauth.requestForSession(consentId, 'admin-session'));
+  // 新验证码 + 显式勾选私有读与基础读 → 批准成功
+  const approved = await postConsent(consentId, ['reports:read', 'reports:private:read'], nextTotp());
   assert.equal(approved.statusCode, 303);
   const grant = db.get("SELECT scope FROM report_oauth_grants WHERE scope LIKE '%reports:private:read%'");
   assert.equal(grant.scope, 'reports:read reports:private:read');
@@ -593,7 +625,7 @@ test('路由层：报告同意页默认不勾选私有读、风险说明、孤�
   // 未勾选私有读批准：grant 仅基础读
   const unselected = await app.inject({ url: authUrl('reports:read reports:private:read offline_access'), headers: httpsHeaders });
   const unselectedId = unselected.headers.location.split('/').pop();
-  const unselectedForm = new URLSearchParams({ _csrf: 'csrf-test', decision: 'approve', offline_access: '1', code: '123456' });
+  const unselectedForm = new URLSearchParams({ _csrf: 'csrf-test', decision: 'approve', offline_access: '1', code: nextTotp() });
   unselectedForm.append('scopes', 'reports:read');
   const unselectedApproved = await app.inject({ method: 'POST', url: `/admin/report-oauth/consent/${unselectedId}`, headers: adminHeaders, payload: unselectedForm.toString() });
   assert.equal(unselectedApproved.statusCode, 303);
