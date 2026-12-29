@@ -33,3 +33,33 @@ test('deploy/discuss-setup.sh 兼容路由识别：无文件、仅原生、含�
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+for (const script of ['deploy.sh', 'discuss-setup.sh']) {
+  test(`${script} 合并智谱兼容路由，保留自定义端点并报告漂移`, (t) => {
+    const source = readFileSync(new URL(`../deploy/${script}`, import.meta.url), 'utf8');
+    const fragment = source.match(/python3 -c '\n(import json, sys, os\ndefault_path, target_path[\s\S]*?)\n' /);
+    assert.ok(fragment);
+    const python = script === 'deploy.sh' ? fragment[1].replaceAll('\\"', '"').replaceAll('\\\\', '\\') : fragment[1];
+    const dir = mkdtempSync(join(tmpdir(), 'zhipu-merge-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const defaults = join(dir, 'default.json');
+    const target = join(dir, 'target.json');
+    const route = { id: 'route-zhipu-compat', version: '1', endpoint: 'https://open.bigmodel.cn/api/anthropic',
+      models: { 'glm-test': { originVendor: 'zhipu', modelFamily: 'glm' } } };
+    const custom = { id: 'private-route', endpoint: 'https://custom.invalid', models: {} };
+    writeFileSync(defaults, JSON.stringify({ routes: [route] }));
+    function merge(routes) {
+      writeFileSync(target, JSON.stringify({ routes }));
+      const result = spawnSync('python3', ['-c', python, defaults, target], { encoding: 'utf8' });
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stderr, '');
+      return { routes: JSON.parse(readFileSync(target, 'utf8')).routes, log: result.stdout };
+    }
+    assert.deepEqual(merge([custom]).routes, [custom, route]);
+    const endpoint = 'https://gateway.invalid/anthropic';
+    const drift = merge([custom, { ...route, version: '0', endpoint, models: {} }]);
+    assert.deepEqual(drift.routes, [custom, { ...route, endpoint }]);
+    assert.match(drift.log, /保留现有值.*route-zhipu-compat/);
+    assert.deepEqual(merge(drift.routes).routes, drift.routes);
+  });
+}

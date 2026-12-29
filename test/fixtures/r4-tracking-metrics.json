@@ -1,6 +1,6 @@
 {
   "description": "第三期双端共用合成样例：确定性锚点/闭环、锁定提交与讨论组契约、可核实投入（Claude 消息计数与兼容席位逐请求 evidence）、脱敏同步。所有数据均为合成。",
-  "commit": "5b228194e990cb848513e4eb55d771062977d825",
+  "commit": "bd6b750968d0b039b3293e9d877d5ef14a8c5639",
   "protocol1Config": {
     "id": "fixture-p1",
     "protocol": 1,

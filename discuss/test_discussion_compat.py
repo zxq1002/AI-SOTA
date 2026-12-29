@@ -130,7 +130,13 @@ SCENARIOS = {
 
 
 # 按阶段确定检查范围（--providers）：场景 → (替身参数, 插件配置变化, 请求的提供方, 执行器应采取的处理)
+ZHIPU_SCENARIOS = {
+    "scoped-zhipu": ("ok", 32.5, ("claude",), "proceed"),
+    "scoped-zhipu-mixed": ("quota_blocked", 95, ("claude", "codex"), "quota"),
+}
 SCOPED_SCENARIOS = {
+    **{key: ({"QUOTA_STAGE_ONLY_COMPAT_CLAUDE": "1"}, None, providers, outcome)
+       for key, (_, _, providers, outcome) in ZHIPU_SCENARIOS.items()},
     # 方案 4.2：Codex 已用 96%，执笔阶段只查 Claude，判可以开始
     "scoped-claude-only": ({"FAKE_CODEX": "96"}, None, ("claude",), "proceed"),
     # 定稿阶段查 Claude 与 Codex：Codex 超阈值仍等待额度
@@ -326,6 +332,14 @@ class Sandbox:
         result = self.base / f"{scenario}.json"
         result.unlink(missing_ok=True)
         extra = {"FAKE_CALL_LOG": str(call_log)} if call_log else {}
+        if scenario in ZHIPU_SCENARIOS:
+            status, used, _, _ = ZHIPU_SCENARIOS[scenario]
+            balance = self.base / f"{scenario}-balance.json"
+            balance.write_text(json.dumps({"provider": "zhipu", "status": status, "windows": [
+                {"id": "rolling_5h", "used_percent": used, "remaining_percent": 100 - used},
+                {"id": "weekly", "used_percent": 18, "remaining_percent": 82},
+            ]}), encoding="utf-8")
+            extra["ZHIPU_BALANCE_FILE"] = str(balance)
         r = subprocess.run(["/bin/bash", str(self.root / "scripts/quota-preflight.sh"), "--no-probe", *(args or [])],
                            env={**self.env, **env_extra, **extra, "QUOTA_RESULT_FILE": str(result)},
                            capture_output=True, text=True, timeout=180)
@@ -1477,6 +1491,12 @@ class LiveDiscussionGroup(unittest.TestCase):
                 self.assertEqual(outcome, expected, stdout[-800:])
                 self.assertEqual(json.loads(raw)["providers"], list(providers))
                 logged = calls.read_text() if calls.exists() else ""
+                if name in ZHIPU_SCENARIOS:
+                    self.assertNotIn("claude ", logged)
+                    self.assertIn("数据来源：智谱官方用量 API（实时，不消耗额度）", stdout)
+                    self.assertIn("周窗口：已用 18%（剩余 82%）", stdout)
+                    self.assertEqual(json.loads(raw)["details"]["Claude"]["lines"],
+                                     json.loads((FIXTURES / f"{name}.json").read_text())["result"]["details"]["Claude"]["lines"])
                 if "codex" not in providers:
                     self.assertNotIn("codex app-server", logged, "范围外的 Codex 不应查询额度")
                 self.assertNotIn("agy ", logged, "范围外的 Antigravity 不应查询额度")

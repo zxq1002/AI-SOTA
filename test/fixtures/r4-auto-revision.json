@@ -1,6 +1,6 @@
 {
   "description": "第四轮有限自动续修双端共用合成正例：正常 standard r4、protocol 2 混合兼容五席快照（主主持/质疑/核验经已登记兼容路由，顾问/第二主持为原生席位）、五席双阶段齐全、质疑席唯一明确内容类 REVISE 且其兼容映射请求名与上游模型不同、另有来自两家不同规范厂商族的有效计票赞成。archiveDigest 为合成清单摘要；configDigest 由冻结配置计算。",
-  "commit": "5b228194e990cb848513e4eb55d771062977d825",
+  "commit": "bd6b750968d0b039b3293e9d877d5ef14a8c5639",
   "frozenConfig": {
     "protocol": 2,
     "configId": "r4-mixed-fixture",
@@ -117,7 +117,7 @@
       "safetyRevision": "qualified-policy-v2"
     },
     "engine": {
-      "discussionCommit": "5b228194e990cb848513e4eb55d771062977d825",
+      "discussionCommit": "bd6b750968d0b039b3293e9d877d5ef14a8c5639",
       "pluginCommit": "08ea53eef884cc62551ad47f81bcf634badd2895"
     },
     "routes": [

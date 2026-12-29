@@ -3298,7 +3298,7 @@ class ContractPinTests(unittest.TestCase):
         fixture = load_fixture()
         commit = [line for line in LOCK.read_text(encoding="utf-8").splitlines()
                   if line.startswith("DISCUSSION_COMMIT=")][0].split("=", 1)[1]
-        self.assertEqual(commit, "5b228194e990cb848513e4eb55d771062977d825")
+        self.assertEqual(commit, "bd6b750968d0b039b3293e9d877d5ef14a8c5639")
         self.assertEqual(fixture["commit"], commit)
         fixtures = Path(__file__).parent / "fixtures" / "discussion-group"
         for name in ("verdict-critique-revise.json", "verdict-unparsed.json", "verdict-opinions-only.json"):
