@@ -2651,6 +2651,23 @@ class ReviewBlockingRegressionTests(TrackingBase):
                 run_case(f"default-shrink-{kind}-{suffix}", ext_text, default_parent,
                          default_ext_quotes[kind], "条款 C-03 默认阈值为 80%。",
                          anchor, target_object="阈值")
+        nonnumeric_exts = {
+            "comma": "# 合成报告\n## 条款\n条款 C-03 默认阈值为 80%，最大允许阈值由管理员配置。\n",
+            "bing": "# 合成报告\n## 条款\n条款 C-03 默认阈值为 80% 并设定最大允许阈值规则。\n",
+        }
+        nonnumeric_quotes = {
+            "comma": "条款 C-03 默认阈值为 80%，最大允许阈值由管理员配置。",
+            "bing": "条款 C-03 默认阈值为 80% 并设定最大允许阈值规则。",
+        }
+        for kind, ext_text in nonnumeric_exts.items():
+            for anchor in ("C-03", None):
+                suffix = "anchor" if anchor else "no-anchor"
+                run_case(f"nonnumeric-ext-{kind}-{suffix}", default_parent, ext_text,
+                         "条款 C-03 默认阈值为 80%。", nonnumeric_quotes[kind],
+                         anchor, target_object="阈值")
+                run_case(f"nonnumeric-shrink-{kind}-{suffix}", ext_text, default_parent,
+                         nonnumeric_quotes[kind], "条款 C-03 默认阈值为 80%。",
+                         anchor, target_object="阈值")
         cn_parent = "# 合成报告\n## 条款\n条款 C-03 请求延迟第95百分位阈值为 80 ms。\n"
         cn_new = "# 合成报告\n## 条款\n条款 C-03 请求延迟第99百分位阈值为 95 ms。\n"
         run_case("cn-percentile-anchor", cn_parent, cn_new,

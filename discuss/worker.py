@@ -11594,15 +11594,52 @@ def _quote_local_edit_compatible(parent_quote, current_quote, anchor_id=None):
     if len(occurrences) != 1:
         return False
     offset = occurrences[0]
-    extra_tokens = longer_tokens[:offset] + longer_tokens[offset + len(shorter_tokens):]
+    extra_before = longer_tokens[:offset]
+    extra_after = longer_tokens[offset + len(shorter_tokens):]
+    extra_tokens = extra_before + extra_after
     if any(re.fullmatch(r"[a-z][a-z0-9]*[0-9][a-z0-9]*", token) for token in extra_tokens):
         return False
+    if len(shorter_tokens) >= 2 and len(extra_tokens) >= 2:
+        shorter_pairs = {tuple(shorter_tokens[i:i + 2]) for i in range(len(shorter_tokens) - 1)}
+        extra_pairs = {tuple(extra_tokens[i:i + 2]) for i in range(len(extra_tokens) - 1)}
+        if shorter_pairs & extra_pairs:
+            # 新增/删减部分重复使用原论断主体二元组，视为并列或独立的另一论断。
+            return False
     shorter_raw = _normalize_claim_text(_strip_quote_locator(shorter_raw_obj, anchor_id))
     longer_raw = _normalize_claim_text(_strip_quote_locator(longer_raw_obj, anchor_id))
     for marker in ("且", "另", "同时", "另外", "此外", "；", ";"):
         if longer_raw.count(marker) > shorter_raw.count(marker):
             return False
     if longer_raw.count("。") > shorter_raw.count("。"):
+        return False
+    qualifier_starts = (
+        ("适", "用", "于"), ("适", "用"), ("仅", "适", "用"), ("限", "于"),
+        ("用", "于"), ("以", "便"), ("其", "中"),
+    )
+    qualifier_verbs = (
+        ("标", "注"), ("注", "明"), ("说", "明"), ("记", "录"), ("补", "充"),
+        ("附", "加"), ("附", "上"), ("保", "留"), ("列", "出"), ("明", "确"),
+        ("采", "集"), ("核", "实"),
+    )
+
+    def starts_qualifier(tokens):
+        return any(tuple(tokens[:len(prefix)]) == prefix for prefix in qualifier_starts)
+
+    def suffix_clause_allowed(tokens):
+        if not tokens:
+            return True
+        if starts_qualifier(tokens):
+            return True
+        if tokens[0] == "并" and len(tokens) > 1:
+            return any(tuple(tokens[1:1 + len(verb)]) == verb for verb in qualifier_verbs)
+        return False
+
+    comma_added = ((longer_raw.count("，") + longer_raw.count(","))
+                   > (shorter_raw.count("，") + shorter_raw.count(",")))
+    if comma_added and extra_after and not suffix_clause_allowed(extra_after):
+        # 新增逗号并列从句只能是句首/句尾适用范围等限定；独立断言保守拒绝。
+        return False
+    if extra_after and extra_after[0] == "并" and not suffix_clause_allowed(extra_after):
         return False
     return True
 
