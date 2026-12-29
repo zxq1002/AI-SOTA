@@ -184,22 +184,50 @@ function workerPanel(w, opts = {}) {
 
 const FILTERS = ['', 'pending', 'queued', 'discussing', 'completed', 'failed', 'rejected', 'cancelled'];
 
-export function reportReviewPage({ report: r, review, worker, csrf, maintenanceMode = 'normal', originalBodyWords, reportType, draftCount = 0, ...rest }) {
+export function reportReviewPage({
+  report: r, review, worker, csrf, maintenanceMode = 'normal', originalBodyWords, reportType,
+  draftCount = 0, targetVersion = null, versionId = null, versionState = null,
+  preResearchError = '', versionExpired = false, formValues = null, ...rest
+}) {
   const waiting = review && (['queued', 'discussing'].includes(review.status) || (review.status === 'completed' && !review.report_id));
-  // 有暂存版本时以暂存版本为输入（上线前再审议），否则为当前版本
-  const staged = r.staged_version_id ? { id: r.staged_version_id, seq: r.staged_seq } : null;
-  const body = html`${reportTabs('list', draftCount)}<div class="page-head"><div><h1>再次提交审议</h1><p>以${staged ? '暂存版本' : '当前版本'}重新核实、修订并复审；审议通过后，审核终稿并暂存或更新原报告版本。</p></div>
+  // 以 GET 同一次 readVersionState() 的目标版本为准（暂存优先，否则当前版本）；未传时沿用报告字段。
+  const target = targetVersion || (r.staged_version_id
+    ? { id: r.staged_version_id, seq: r.staged_seq, staged: true }
+    : { id: r.current_version_id, seq: r.cur_seq, label: r.cur_label, staged: false });
+  const targetId = versionId !== null && versionId !== undefined ? versionId : (target?.id ?? r.current_version_id ?? '');
+  const targetStaged = Boolean(target?.staged);
+  const targetSeq = target?.seq ?? r.cur_seq ?? 0;
+  const targetLabel = target?.label || (targetStaged ? '' : (r.cur_label || ''));
+  const fv = formValues || {};
+  const bodyValue = fv.body !== undefined ? fv.body : '';
+  const typeValue = fv.reportType !== undefined ? fv.reportType : reportType;
+  const lengthValue = fv.reportBodyMaxWords !== undefined
+    ? fv.reportBodyMaxWords
+    : (validReportBodyMaxWords(originalBodyWords) ? originalBodyWords : '');
+  const preMode = fv.preResearchMode === 'manual' ? 'manual' : 'none';
+  const preContent = typeof fv.preResearchContent === 'string' ? fv.preResearchContent : '';
+  const versionStateField = typeof versionState === 'string' && versionState.length > 0 ? versionState : null;
+  const targetDesc = targetStaged
+    ? html`本次审议基于暂存版本 r${targetSeq}（未上线）。讨论期间读者仍看到当前版本 r${r.cur_seq || 0}；审议结果可再次暂存或直接上线。`
+    : html`本次审议基于 ${targetLabel || '未标注文档版本'} · 站内版本 r${targetSeq}。讨论期间当前报告继续保留；审议结果可先暂存，上线后旧版本自动归档。`;
+  const body = html`${reportTabs('list', draftCount)}<div class="page-head"><div><h1>再次提交审议</h1><p>以${targetStaged ? '暂存版本' : '当前版本'}重新核实、修订并复审；审议通过后，审核终稿并暂存或更新原报告版本。</p></div>
     <a class="btn" href="/admin/reports/${r.id}">返回报告</a></div>
-    <section class="panel"><h2>${r.title}</h2><p class="desc">${staged
-      ? html`本次审议基于暂存版本 r${staged.seq}（未上线）。讨论期间读者仍看到当前版本 r${r.cur_seq || 0}；审议结果可再次暂存或直接上线。`
-      : html`本次审议基于 ${r.cur_label || '未标注文档版本'} · 站内版本 r${r.cur_seq || 0}。讨论期间当前报告继续保留；审议结果可先暂存，上线后旧版本自动归档。`}</p>
-      ${waiting ? html`<div class="flash warn">已有审议待处理：<a href="/admin/topics/${review.id}">${badge(review)}，查看进度或更新版本</a>。</div>` : html`
+    <section class="panel"><h2>${r.title}</h2><p class="desc">${versionExpired
+      ? '原提交表单针对的报告版本已变更，本次表单已过期，未创建审议任务。'
+      : targetDesc}</p>
+      ${preResearchError ? html`<div class="flash error" role="alert">${preResearchError}</div>` : ''}
+      ${waiting ? html`<div class="flash warn">已有审议待处理：<a href="/admin/topics/${review.id}">${badge(review)}，查看进度或更新版本</a>。</div>` : versionExpired ? html`
+      <div class="flash warn" role="alert">报告版本已变更，请刷新页面确认目标版本后重新提交审议。</div>
+      <div class="form-actions"><a class="btn primary" href="/admin/reports/${r.id}/review">刷新并重新确认版本</a></div>` : html`
       <form method="post" action="/admin/reports/${r.id}/review">${csrfField(csrf)}
-        <input type="hidden" name="version" value="${staged ? staged.id : r.current_version_id || ''}">
-        <div class="field"><label for="review-body">审议要求（可选）</label><textarea id="review-body" name="body" maxlength="1000" placeholder="例如：核实最新技术进展、补充来源，重点复核成本与落地条件。"></textarea>
+        <input type="hidden" name="version" value="${targetId}">
+        ${versionStateField ? html`<input type="hidden" name="versionState" value="${versionStateField}">` : ''}
+        <div class="field"><label for="review-body">审议要求（可选）</label><textarea id="review-body" name="body" maxlength="1000" placeholder="例如：核实最新技术进展、补充来源，重点复核成本与落地条件。">${bodyValue}</textarea>
           <span class="hint">最多 1000 个字符；留空时全面核实事实、来源与结论。原报告全文会作为本次审议的输入。</span></div>
-        ${reportTypeField({ value: reportType })}
-        ${reportLengthField({ value: validReportBodyMaxWords(originalBodyWords) ? originalBodyWords : '', max: REPORT_BODY_ADMIN_MAX, originalWords: originalBodyWords })}
+        ${reportTypeField({ value: typeValue })}
+        ${reportLengthField({ value: lengthValue, max: REPORT_BODY_ADMIN_MAX, originalWords: originalBodyWords })}
+        ${preResearchFields({ mode: preMode, content: preContent })}
+        ${fv.preResearchContentOmitted ? html`<p class="hint">原提交的预研正文超过回显上限或格式无效，未在此回显；请重新输入或选择本地文件。</p>` : ''}
         <div class="form-actions"><button class="btn primary" type="submit">提交讨论组审议</button></div>
       </form>`}
     </section>${workerPanel(worker, { csrf, maintenanceMode, returnTo: `/admin/reports/${r.id}/review` })}`;
@@ -356,7 +384,7 @@ export function preResearchSummaryPanel(topic, preResearch) {
   if (mode !== 'manual') {
     return html`<section class="panel pre-research-summary">
       <h2>预研材料</h2>
-      <p class="desc">模式：不启用（none）；本次审批未启用人工预研材料。</p>
+      <p class="desc">模式：不启用（none）；本次${topic?.kind === 'report_review' ? '再审议' : '审批'}未启用人工预研材料。</p>
     </section>`;
   }
   if (!preResearch) {
@@ -472,7 +500,7 @@ export function topicAdminPage({ topic: t, events, revisions = [], deadline = ''
 
   ${isReview ? html`<div class="flash">审议输入：${t.source_report_id ? html`<a href="/admin/reports/${t.source_report_id}">${source.title}</a>` : `${source.title || '原报告'}（已删除）`}，${source.label || '未标注文档版本'} · r${source.seq || 0}。通过后更新原报告，旧版本自动归档。</div>` : ''}
   ${[t.kind === 'discussion' ? autoR4Panel(t, events, autoR4Attempts, position) : '']}
-  ${t.kind === 'discussion' && t.status !== 'pending' ? preResearchSummaryPanel(t, preResearch) : ''}
+  ${['discussion', 'report_review'].includes(t.kind) && t.status !== 'pending' ? preResearchSummaryPanel(t, preResearch) : ''}
   ${isInterpretation ? html`<div class="flash">来源：${interpSource.briefingSlug ? html`<a href="/briefings/${encodeURIComponent(interpSource.briefingSlug)}#${interpSource.itemId || ''}" target="_blank" rel="noopener">${interpSource.briefingSeries || interpSource.briefingTitle || '科技资讯'}</a>` : '科技资讯'} · 原文：<a href="${interpSource.sourceUrl || t.source_url_norm || '#'}" target="_blank" rel="noopener noreferrer nofollow ugc">${interpSource.sourceUrl || t.source_url_norm || '—'}</a>
     ${t.body ? html`<div class="desc">读者关注点：${t.body}</div>` : ''}
     ${t.runner_type ? html`<div class="desc">已冻结执行器：<strong>${t.runner_type}</strong>${(() => { try { const snap = JSON.parse(t.runner_snapshot || 'null'); return snap?.modelId ? ` · ${snap.modelId}${snap.routeId && snap.routeId !== 'native' ? `（路由 ${snap.routeId}）` : ''}` : ''; } catch { return ''; } })()}</div>` : ''}</div>` : ''}
@@ -519,7 +547,7 @@ export function topicAdminPage({ topic: t, events, revisions = [], deadline = ''
       <div class="topic-body">${t.body}</div>
       <p class="desc">${isInterpretation ? '翻译解读不套用 Council 报告正文上限，成稿以报告解读格式规约为准。'
         : html`${t.report_body_max_words != null ? `报告正文最多 ${t.report_body_max_words} 字（附录不计）。` : '旧任务未设置篇幅限制，不追溯套用新上限。'}${t.result_md ? `终稿正文实际 ${countReportBodyWords(t.result_md)} 字。` : ''}`}</p>
-      ${t.status === 'pending' && approveError ? html`<div class="flash error" role="alert">${approveError}</div>` : ''}
+      ${approveError ? html`<div class="flash error" role="alert">${approveError}</div>` : ''}
       ${t.status === 'pending' ? (isInterpretation ? html`<form method="post" action="/admin/topics/${t.id}/approve">
         ${csrfField(csrf)}
         <dl class="worker-check">${preflightBlock(worker?.preflight)}</dl>

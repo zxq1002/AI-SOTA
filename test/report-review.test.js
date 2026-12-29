@@ -1,8 +1,11 @@
 // 报告再审议：后台任务、输入快照、审批终稿与原报告版本更新的边界。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { openDb } from '../src/db.js';
 import { buildApp } from '../src/app.js';
+import { UserError } from '../src/services/store.js';
+import { PRE_RESEARCH_MAX_BYTES } from '../src/lib/pre-research.js';
 
 const worker = { authorization: 'Bearer review-worker' };
 const form = { 'content-type': 'application/x-www-form-urlencoded' };
@@ -583,4 +586,345 @@ test('审议关联版本溯源：丢弃暂存、删除归档版本与删除整�
   const topic3AfterDel = s.app.topics.get(topic3.id);
   assert.equal(topic3AfterDel.report_id, null, '删除报告后 report_id 为 null');
   assert.equal(topic3AfterDel.report_version_id, null, '删除报告后 report_version_id 为 null');
+});
+
+function hiddenFieldValue(body, name) {
+  const m = body.match(new RegExp(`<input type="hidden" name="${name}" value="([^"]*)"`));
+  if (!m) return null;
+  return m[1].replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+}
+
+test('再审议预研错误 400/413 直渲染：安全回显、阈值边界、版本状态比对与不重绑', async (t) => {
+  const s = await setup(t);
+  const r = s.seed('回显范围报告');
+  const url = `/admin/reports/${r.id}/review`;
+  const page = await s.app.inject({ url, cookies: s.cookies });
+  assert.equal(page.statusCode, 200);
+  const state = hiddenFieldValue(page.body, 'versionState');
+  assert.ok(state, 'GET 表单携带 versionState');
+  assert.equal(hiddenFieldValue(page.body, 'version'), String(r.current_version_id));
+  const counts = () => ({
+    topics: s.db.get('SELECT COUNT(*) AS n FROM topics').n,
+    pre: s.db.get('SELECT COUNT(*) AS n FROM topic_pre_research').n,
+    events: s.db.get('SELECT COUNT(*) AS n FROM topic_events').n,
+    audits: s.db.get("SELECT COUNT(*) AS n FROM audit WHERE action = 'report.review'").n,
+  });
+  const zero = counts();
+
+  const reason = '保留审议要求PRERESEARCH_ECHO_BODY';
+  const script = '<script>alert(1)</script>PRERESEARCH_ECHO_361';
+  let res = await s.post(url, {
+    version: r.current_version_id, versionState: state, body: reason, reportType: 'implementation',
+    reportBodyMaxWords: '1500', preResearchMode: 'foo', preResearchContent: script,
+  });
+  assert.equal(res.statusCode, 400);
+  assert.ok(!res.cookies.some((c) => c.name === 'rs_flash'));
+  assert.ok(res.body.includes('&lt;script&gt;alert(1)&lt;/script&gt;PRERESEARCH_ECHO_361'));
+  assert.ok(!res.body.includes(script));
+  assert.ok(res.body.includes(reason));
+  assert.match(res.body, /<option value="implementation" selected>/);
+  assert.match(res.body, /name="reportBodyMaxWords"[^>]*value="1500"/);
+  assert.match(res.body, /name="preResearchMode" value="manual" checked/);
+  assert.equal(hiddenFieldValue(res.body, 'versionState'), state);
+  assert.equal(hiddenFieldValue(res.body, 'version'), String(r.current_version_id));
+  assert.deepEqual(counts(), zero);
+
+  // 回显阈值按原始字符串 UTF-8 字节计算：恰为 131,072 回显，多 1 字节不回显。
+  const atLimit = `ECHO361${'中'.repeat(43688)}x`;
+  assert.equal(Buffer.byteLength(atLimit, 'utf8'), PRE_RESEARCH_MAX_BYTES);
+  res = await s.post(url, {
+    version: r.current_version_id, versionState: state, body: '阈值核对', reportType: 'research',
+    reportBodyMaxWords: '1000', preResearchMode: 'foo', preResearchContent: atLimit,
+  });
+  assert.equal(res.statusCode, 400);
+  assert.ok(res.body.includes(atLimit));
+  res = await s.post(url, {
+    version: r.current_version_id, versionState: state, body: '阈值核对', reportType: 'research',
+    reportBodyMaxWords: '1000', preResearchMode: 'foo', preResearchContent: `${atLimit}y`,
+  });
+  assert.equal(res.statusCode, 400);
+  assert.ok(!res.body.includes('ECHO361'));
+  assert.ok(res.body.length < 100000);
+  assert.deepEqual(counts(), zero);
+
+  // 超限规范化正文 413 不回显、不写 Flash；非法控制字符 400 保留 manual 选择。
+  const huge = '中'.repeat(43691);
+  res = await s.post(url, {
+    version: r.current_version_id, versionState: state, body: '超限核对', reportBodyMaxWords: '1000',
+    reportType: 'research', preResearchMode: 'manual', preResearchContent: huge,
+  });
+  assert.equal(res.statusCode, 413);
+  assert.ok(!res.cookies.some((c) => c.name === 'rs_flash'));
+  assert.ok(!res.body.includes('中中中中中中'));
+  res = await s.post(url, {
+    version: r.current_version_id, versionState: state, body: '非法字符', reportBodyMaxWords: '1000',
+    reportType: 'research', preResearchMode: 'manual', preResearchContent: 'a\0b',
+  });
+  assert.equal(res.statusCode, 400);
+  assert.match(res.body, /name="preResearchMode" value="manual" checked/);
+  assert.deepEqual(counts(), zero);
+
+  // 错误页后报告版本变化：旧 version/versionState 再次提交仍走原 409 处理，不创建任务或私有记录。
+  const bump = s.app.store.createDraft({ sourceName: '回显范围报告-v2.4.md', raw: '# 回显范围报告\n\n> 版本：v2.4\n\n新版正文。', actor: 'test', overrides: { target: r.id } });
+  s.app.store.commitDraft(bump.id, {}, 'test');
+  await s.denied(s.post(url, {
+    version: r.current_version_id, versionState: state, body: '旧表单', reportBodyMaxWords: '1000',
+    reportType: 'research', preResearchMode: 'manual', preResearchContent: 'x',
+  }), /报告版本已变更/);
+  assert.deepEqual(counts(), zero);
+  const updated = s.app.store.getReport(r.id);
+  const updatedPage = await s.app.inject({ url, cookies: s.cookies });
+  const updatedStateString = hiddenFieldValue(updatedPage.body, 'versionState');
+  const updatedStateObject = JSON.parse(updatedStateString);
+  const beforeBadState = counts();
+  for (const badState of [state, '', null, [], {}, '{}', '{bad-json', updatedStateObject, [updatedStateObject], 1]) {
+    assert.throws(() => s.app.topics.createReportReview({
+      reportId: r.id, versionId: updated.current_version_id, versionState: badState,
+      reportBodyMaxWords: 1000, preResearchMode: 'manual', preResearchContent: 'x',
+    }, 'test'), (e) => e instanceof UserError && e.status === 409, `badState=${String(badState)}`);
+  }
+  assert.deepEqual(counts(), beforeBadState);
+  // 匹配当前状态的 JSON 对象也必须按版本冲突 409 拒绝，不能经预研错误重渲染丢失 versionState 后回退旧分支。
+  await s.denied(s.app.inject({
+    method: 'POST', url, cookies: s.cookies, headers: { 'content-type': 'application/json' },
+    payload: JSON.stringify({
+      _csrf: s.csrf, version: updated.current_version_id, versionState: updatedStateObject,
+      body: '对象状态不可回退', reportBodyMaxWords: '1000', reportType: 'research',
+      preResearchMode: 'foo', preResearchContent: 'x',
+    }),
+  }), /报告版本已变更/);
+  assert.deepEqual(counts(), beforeBadState);
+  const legacy = s.app.topics.createReportReview({
+    reportId: r.id, versionId: updated.current_version_id, reportBodyMaxWords: 1000,
+  }, 'test');
+  assert.equal(legacy.status, 'queued', '未带 versionState 的旧调用仅按 versionId 校验');
+  assert.equal(legacy.pre_research_mode, 'none');
+});
+
+test('再审议纠错页后暂存版本同 ID 被替换且 token 变化：旧表单提交 409 且零写入', async (t) => {
+  const s = await setup(t);
+  const r = s.seed('暂存 ID 复用报告');
+  const stage = async (label, raw) => {
+    const draft = s.app.store.createDraft({ sourceName: `暂存复用-${label}.md`, raw, actor: 'test', overrides: { target: r.id } });
+    const res = await s.post(`/admin/drafts/${draft.id}/commit`, {
+      target: r.id, title: r.title, summary: `暂存摘要 ${label}`, category: 'external', tags: '原标签', mode: 'stage',
+    });
+    assert.equal(res.statusCode, 303, res.body);
+  };
+  await stage('v2', '# 暂存 ID 复用报告\n\n> 版本：v2.4\n\n旧暂存正文 STAGED_REUSE_OLD_361。');
+  const staged1 = s.app.store.getReport(r.id);
+  const stagedId = staged1.staged_version_id;
+  assert.ok(stagedId, '存在暂存版本');
+  const url = `/admin/reports/${r.id}/review`;
+  const page1 = await s.app.inject({ url, cookies: s.cookies });
+  assert.equal(page1.statusCode, 200);
+  assert.equal(hiddenFieldValue(page1.body, 'version'), String(stagedId));
+  const oldState = hiddenFieldValue(page1.body, 'versionState');
+  const oldParsed = JSON.parse(oldState);
+  assert.equal(oldParsed.staged, stagedId);
+  assert.ok(oldParsed.token);
+
+  const counts = () => ({
+    topics: s.db.get('SELECT COUNT(*) AS n FROM topics').n,
+    pre: s.db.get('SELECT COUNT(*) AS n FROM topic_pre_research').n,
+    events: s.db.get('SELECT COUNT(*) AS n FROM topic_events').n,
+    audits: s.db.get("SELECT COUNT(*) AS n FROM audit WHERE action = 'report.review'").n,
+  });
+  const zero = counts();
+
+  // 先触发一次预研校验错误，纠错页必须保留原 version 与 versionState 隐藏字段。
+  let res = await s.post(url, {
+    version: stagedId, versionState: oldState, body: '保留纠错表单', reportBodyMaxWords: '1000',
+    reportType: 'research', preResearchMode: 'manual', preResearchContent: 'a\0b',
+  });
+  assert.equal(res.statusCode, 400);
+  assert.equal(hiddenFieldValue(res.body, 'version'), String(stagedId));
+  assert.equal(hiddenFieldValue(res.body, 'versionState'), oldState);
+  assert.deepEqual(counts(), zero);
+
+  // 丢弃暂存版本后新建的暂存版本复用同一整数 ID，但 stage_token 改变。
+  res = await s.post(`/admin/versions/${stagedId}/delete`);
+  assert.equal(res.statusCode, 303, res.body);
+  await stage('v2-new', '# 暂存 ID 复用报告\n\n> 版本：v2.4\n\n新暂存正文 STAGED_REUSE_NEW_361。');
+  const staged2 = s.app.store.getReport(r.id);
+  assert.equal(staged2.staged_version_id, stagedId, '暂存版本 ID 被 SQLite 复用');
+  const page2 = await s.app.inject({ url, cookies: s.cookies });
+  const newState = hiddenFieldValue(page2.body, 'versionState');
+  const newParsed = JSON.parse(newState);
+  assert.equal(newParsed.staged, stagedId);
+  assert.notEqual(newParsed.token, oldParsed.token, 'stage_token 必须随新暂存版本变化');
+
+  // 用旧纠错表单（旧 versionState）提交：服务层按状态冲突拒绝，不静默绑定新暂存版本。
+  const beforeReject = counts();
+  assert.deepEqual(beforeReject, zero);
+  await s.denied(s.post(url, {
+    version: stagedId, versionState: oldState, body: '纠错提交', reportBodyMaxWords: '1000',
+    reportType: 'research', preResearchMode: 'manual', preResearchContent: '合法纠错底稿',
+  }), /报告版本已变更/);
+  assert.deepEqual(counts(), beforeReject);
+  assert.equal(s.app.store.getReport(r.id).staged_version_id, stagedId);
+  assert.ok(s.db.get('SELECT content FROM versions WHERE id = :id', { id: stagedId }).content.includes('STAGED_REUSE_NEW_361'));
+});
+
+test('再审议预研生命周期：暂存版优先、冻结重排、取消新建默认 none 与删除清理', async (t) => {
+  const s = await setup(t);
+  const r = s.seed('暂存优先报告');
+  const stagedDraft = s.app.store.createDraft({
+    sourceName: '暂存优先报告-v2.4.md', raw: '# 暂存优先报告\n\n> 版本：v2.4\n\n暂存版本正文STAGED361。',
+    actor: 'test', overrides: { target: r.id },
+  });
+  const stagedRes = await s.post(`/admin/drafts/${stagedDraft.id}/commit`, {
+    target: r.id, title: '暂存优先报告', summary: '暂存摘要', category: 'external', tags: '原标签', mode: 'stage',
+  });
+  assert.equal(stagedRes.statusCode, 303);
+  const stagedReport = s.app.store.getReport(r.id);
+  assert.ok(stagedReport.staged_version_id);
+  const page = await s.app.inject({ url: `/admin/reports/${r.id}/review`, cookies: s.cookies });
+  assert.match(page.body, /本次审议基于暂存版本/);
+  assert.equal(hiddenFieldValue(page.body, 'version'), String(stagedReport.staged_version_id));
+  const state = hiddenFieldValue(page.body, 'versionState');
+  const content = '# 再审议人工底稿 RR_LIFE_361\n\n候选方案、一手来源线索与反例。\n';
+  const normalized = content;
+  const sha = createHash('sha256').update(normalized, 'utf8').digest('hex');
+  let res = await s.post(`/admin/reports/${r.id}/review`, {
+    version: stagedReport.staged_version_id, versionState: state, body: '核对暂存版', reportBodyMaxWords: '1000',
+    reportType: 'research', preResearchMode: 'manual', preResearchContent: content,
+  });
+  assert.equal(res.statusCode, 303, res.body);
+  const topic = s.db.get("SELECT * FROM topics WHERE kind = 'report_review' ORDER BY id DESC LIMIT 1");
+  assert.equal(topic.status, 'queued');
+  assert.equal(topic.source_version_id, stagedReport.staged_version_id);
+  assert.match(JSON.parse(topic.source_snapshot).markdown, /暂存版本正文STAGED361/);
+  assert.equal(topic.pre_research_mode, 'manual');
+  const privateRow = s.db.get('SELECT * FROM topic_pre_research WHERE topic_id = :id', { id: topic.id });
+  assert.equal(privateRow.content, normalized);
+  assert.equal(privateRow.bytes, Buffer.byteLength(normalized, 'utf8'));
+  assert.equal(privateRow.sha256, sha);
+  const audit = JSON.parse(s.db.get("SELECT detail FROM audit WHERE action = 'report.review' ORDER BY id DESC LIMIT 1").detail);
+  assert.equal(audit.topic, topic.public_id);
+  assert.equal(audit.preResearchMode, 'manual');
+  assert.equal(audit.preResearchBytes, Buffer.byteLength(normalized, 'utf8'));
+  assert.equal(audit.preResearchSha256, sha);
+  assert.equal(audit.version, stagedReport.staged_seq);
+
+  const firstClaim = s.app.topics.claim();
+  assert.equal(firstClaim.topic.id, topic.id);
+  assert.equal(firstClaim.topic.pre_research_mode, 'manual');
+  assert.equal(firstClaim.topic.preResearch.sha256, sha);
+  assert.equal(firstClaim.topic.resubmits, 0);
+  res = await s.app.inject({ method: 'POST', url: `/internal/worker/topics/${topic.id}/fail`, headers: worker,
+    payload: { message: '测试中断', generation: firstClaim.maintenanceGeneration, leaseToken: firstClaim.leaseToken } });
+  assert.equal(res.statusCode, 200);
+  assert.equal(s.app.topics.get(topic.id).status, 'failed');
+
+  // 重新排队显式携带任何预研字段都拒绝；未携参保持原快照与摘要。
+  for (const extra of [{ preResearchMode: 'none' }, { preResearchMode: 'manual', preResearchContent: '换稿' },
+    { preResearchContent: '换稿' }, { preResearchContent: '' }]) {
+    res = await s.post(`/admin/topics/${topic.id}/requeue`, extra);
+    assert.equal(res.statusCode, 400, JSON.stringify(extra));
+    assert.equal(s.app.topics.get(topic.id).status, 'failed');
+  }
+  assert.throws(() => s.app.topics.requeue(topic.id, 'test', '', { preResearchMode: 'none' }),
+    (e) => e instanceof UserError && e.status === 400 && e.code === 'PRE_RESEARCH_IMMUTABLE');
+  res = await s.post(`/admin/topics/${topic.id}/requeue`);
+  assert.equal(res.statusCode, 303);
+  const secondClaim = s.app.topics.claim();
+  assert.equal(secondClaim.topic.id, topic.id);
+  assert.equal(secondClaim.topic.pre_research_mode, 'manual');
+  assert.equal(secondClaim.topic.preResearch.sha256, sha);
+  assert.equal(secondClaim.topic.preResearch.content, normalized);
+  assert.equal(secondClaim.topic.resubmits, 0);
+
+  // 取消后旧材料保留至删除；再次提交新任务默认 none，不继承旧材料。
+  res = await s.post(`/admin/topics/${topic.id}/cancel`);
+  assert.equal(res.statusCode, 303);
+  assert.equal(s.app.topics.get(topic.id).status, 'cancelled');
+  assert.equal(s.db.get('SELECT COUNT(*) AS n FROM topic_pre_research WHERE topic_id = :id', { id: topic.id }).n, 1);
+  const page2 = await s.app.inject({ url: `/admin/reports/${r.id}/review`, cookies: s.cookies });
+  res = await s.post(`/admin/reports/${r.id}/review`, {
+    version: hiddenFieldValue(page2.body, 'version'), versionState: hiddenFieldValue(page2.body, 'versionState'),
+    body: '新任务', reportBodyMaxWords: '1000', reportType: 'research',
+  });
+  assert.equal(res.statusCode, 303, res.body);
+  const next = s.db.get("SELECT * FROM topics WHERE kind = 'report_review' ORDER BY id DESC LIMIT 1");
+  assert.notEqual(next.id, topic.id);
+  assert.equal(next.pre_research_mode, 'none');
+  assert.equal(next.resubmits, 0);
+  assert.equal(s.db.get('SELECT COUNT(*) AS n FROM topic_pre_research WHERE topic_id = :id', { id: next.id }).n, 0);
+  assert.equal(s.db.get('SELECT COUNT(*) AS n FROM topic_pre_research WHERE topic_id = :id', { id: topic.id }).n, 1);
+  res = await s.post(`/admin/topics/${topic.id}/delete`);
+  assert.equal(res.statusCode, 303);
+  assert.equal(s.db.get('SELECT COUNT(*) AS n FROM topic_pre_research WHERE topic_id = :id', { id: topic.id }).n, 0);
+  assert.equal(s.db.get("SELECT detail FROM audit WHERE action = 'report.review' ORDER BY id DESC LIMIT 1").detail.includes('RR_LIFE_361'), false);
+  assert.equal(s.db.all('SELECT message FROM topic_events').some((e) => String(e.message || '').includes('RR_LIFE_361')), false);
+});
+
+test('再审议预研隐私：管理员脱敏转义、claim 独占正文、轮询与发布链路零泄露', async (t) => {
+  const s = await setup(t);
+  const r = s.seed('隐私再审议报告');
+  const marker = 'PRERESEARCH_RR_SECRET_MARKER_361';
+  const secret = 'AKIAABCDEFGHIJKLMNOP';
+  const content = `# ${marker}\n\n疑似凭据：${secret}\n<script>alert(1)</script>\n`;
+  const page = await s.app.inject({ url: `/admin/reports/${r.id}/review`, cookies: s.cookies });
+  let res = await s.post(`/admin/reports/${r.id}/review`, {
+    version: r.current_version_id, versionState: hiddenFieldValue(page.body, 'versionState'),
+    body: '隐私核对', reportBodyMaxWords: '1000', reportType: 'research',
+    preResearchMode: 'manual', preResearchContent: content,
+  });
+  assert.equal(res.statusCode, 303, res.body);
+  const topic = s.db.get("SELECT * FROM topics WHERE kind = 'report_review' ORDER BY id DESC LIMIT 1");
+  const auditRow = s.db.get("SELECT detail FROM audit WHERE action = 'report.review' ORDER BY id DESC LIMIT 1");
+  assert.ok(!auditRow.detail.includes(marker) && !auditRow.detail.includes(secret));
+  assert.deepEqual(Object.keys(JSON.parse(auditRow.detail)).sort(),
+    ['originalBodyWords', 'preResearchBytes', 'preResearchMode', 'preResearchSha256', 'reportBodyMaxWords', 'reportType', 'topic', 'version'].sort());
+
+  const detail = await s.app.inject({ url: `/admin/topics/${topic.id}`, cookies: s.cookies });
+  assert.equal(detail.statusCode, 200);
+  assert.ok(detail.body.includes('AKIA[已脱敏]'));
+  assert.ok(detail.body.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+  assert.ok(!detail.body.includes('<script>alert(1)</script>'));
+  assert.match(detail.body, /<details class="fold pre-research-raw"><summary>展开查看原文/);
+  assert.ok(!/<details class="fold pre-research-raw" open/.test(detail.body));
+
+  const claimRes = await s.app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker });
+  assert.equal(claimRes.statusCode, 200);
+  const claim = claimRes.json();
+  assert.equal(claim.topic.id, topic.id);
+  assert.equal(claim.topic.preResearchMode, 'manual');
+  assert.equal(claim.topic.preResearch.content, content);
+  assert.equal(claim.topic.preResearch.sha256, createHash('sha256').update(content, 'utf8').digest('hex'));
+  const poll = await s.app.inject({ url: `/internal/worker/topics/${topic.id}`, headers: worker });
+  assert.equal(poll.statusCode, 200);
+  assert.equal(poll.json().topic.preResearchMode, 'manual');
+  assert.ok(!('preResearch' in poll.json().topic));
+  for (const payload of [poll.body, (await s.app.inject({ url: '/topics' })).body,
+    (await s.app.inject({ url: `/topics/${topic.public_id}`, cookies: s.cookies })).body]) {
+    assert.ok(!payload.includes(marker) && !payload.includes(secret));
+  }
+
+  // 完成任务并更新原报告审核链路：终稿、草稿、版本、事件与公开页均不出现底稿内容。
+  res = await s.app.inject({ method: 'POST', url: `/internal/worker/topics/${topic.id}/complete`, headers: worker,
+    payload: { markdown: '# 隐私再审议报告\n\n> 版本：v2.4\n\n经审议修订的正文。', title: '隐私再审议报告',
+      summary: '新版摘要', generation: claim.maintenanceGeneration, leaseToken: claim.leaseToken } });
+  assert.equal(res.statusCode, 200, res.body);
+  const published = await s.post(`/admin/topics/${topic.id}/publish`);
+  assert.match(published.headers.location, /^\/admin\/drafts\//);
+  const draftId = published.headers.location.split('/').pop();
+  const draft = s.db.get('SELECT raw, meta FROM drafts WHERE id = :id', { id: draftId });
+  assert.ok(!draft.raw.includes(marker) && !draft.raw.includes(secret));
+  assert.ok(!draft.meta.includes(marker) && !draft.meta.includes(secret));
+  res = await s.post(`/admin/drafts/${draftId}/commit`, {
+    _csrf: s.csrf, target: r.id, title: '隐私再审议报告', summary: '新版摘要', category: 'external', tags: '原标签',
+  });
+  assert.equal(res.statusCode, 303);
+  const version = s.db.get('SELECT content FROM versions WHERE report_id = :id ORDER BY seq DESC LIMIT 1', { id: r.id });
+  assert.ok(!version.content.includes(marker) && !version.content.includes(secret));
+  const publicPage = await s.app.inject({ url: `/r/${r.slug}` });
+  assert.ok(!publicPage.body.includes(marker) && !publicPage.body.includes(secret));
+  for (const row of s.db.all('SELECT message FROM topic_events')) {
+    assert.ok(!String(row.message || '').includes(marker) && !String(row.message || '').includes(secret));
+  }
+  for (const row of s.db.all('SELECT action, detail FROM audit')) {
+    assert.ok(!JSON.stringify(row).includes(marker) && !String(row.detail || '').includes(secret));
+  }
 });

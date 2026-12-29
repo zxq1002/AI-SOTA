@@ -4317,7 +4317,47 @@ class PreResearchInputContract(unittest.TestCase):
         self.assertEqual(validated["bytes"], len("正常底稿".encode()))
         self.assertIsNone(worker.validate_claimed_pre_research({"id": 1, "publicId": "p"}))
         self.assertIsNone(worker.validate_claimed_pre_research({"id": 1, "publicId": "p", "preResearchMode": "none"}))
-        for kind in ("report_review", "interpretation", "other"):
+        # 报告再审议：合法 manual 载荷放行；none/缺失模式仅接受缺失或 null 载荷，矛盾载荷与非法载荷均拒绝。
+        report_review = {**topic, "kind": "report_review"}
+        self.assertEqual(worker.validate_claimed_pre_research(report_review)["content"], topic["preResearch"]["content"])
+        for legacy in (
+            {"id": 1, "publicId": "rr", "kind": "report_review"},
+            {"id": 1, "publicId": "rr", "kind": "report_review", "preResearchMode": "none"},
+            {"id": 1, "publicId": "rr", "kind": "report_review", "preResearch": None},
+            {"id": 1, "publicId": "rr", "kind": "report_review", "preResearchMode": "none", "preResearch": None},
+        ):
+            self.assertIsNone(worker.validate_claimed_pre_research(legacy))
+        for bad_payload in (topic["preResearch"], {}, "", False, [], 0):
+            for extra in ({"preResearch": bad_payload},
+                          {"preResearchMode": "none", "preResearch": bad_payload}):
+                with self.assertRaises(RuntimeError):
+                    worker.validate_claimed_pre_research({"id": 1, "publicId": "rr", "kind": "report_review", **extra})
+        for mode in ("auto_grounding", "", " ", None, 5, ["manual"]):
+            with self.assertRaises(RuntimeError):
+                worker.validate_claimed_pre_research({**report_review, "preResearchMode": mode})
+        for mutate in (
+            lambda t: t.pop("preResearch"),
+            lambda t: t.update(preResearch=None),
+            lambda t: t.update(preResearch="not-a-dict"),
+            lambda t: t["preResearch"].update(mode="none"),
+            lambda t: t["preResearch"].update(content="   \n\t"),
+            lambda t: t["preResearch"].update(content="a\x00b"),
+            lambda t: t["preResearch"].update(content="a\x07b"),
+            lambda t: t["preResearch"].update(content="a\x7fb"),
+            lambda t: t["preResearch"].update(content="\ud800"),
+            lambda t: t["preResearch"].update(sha256="0" * 64),
+            lambda t: t["preResearch"].update(bytes=t["preResearch"]["bytes"] + 1),
+            lambda t: t["preResearch"].update(bytes=True),
+            lambda t: t["preResearch"].update(content="x" * (128 * 1024 + 1),
+                                              bytes=128 * 1024 + 1,
+                                              sha256=hashlib.sha256(("x" * (128 * 1024 + 1)).encode()).hexdigest()),
+        ):
+            for base in (topic, report_review):
+                candidate = json.loads(json.dumps(base))
+                mutate(candidate)
+                with self.assertRaises(RuntimeError):
+                    worker.validate_claimed_pre_research(candidate)
+        for kind in ("interpretation", "other"):
             with self.assertRaises(RuntimeError):
                 worker.validate_claimed_pre_research({**topic, "kind": kind})
             with self.assertRaises(RuntimeError):
@@ -4328,25 +4368,13 @@ class PreResearchInputContract(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 worker.validate_claimed_pre_research({"id": 1, "publicId": "p", "kind": kind,
                                                       "preResearchMode": "auto_grounding"})
+        # 常规讨论历史兼容：none 仍忽略非 null 载荷，不改动既有行为。
+        self.assertIsNone(worker.validate_claimed_pre_research(
+            {"id": 1, "publicId": "p", "kind": "discussion", "preResearchMode": "none",
+             "preResearch": topic["preResearch"]}))
         for bad_mode in ("", " ", "auto_grounding", "auto_deep", None, 5, ["manual"]):
             with self.assertRaises(RuntimeError):
                 worker.validate_claimed_pre_research({**topic, "preResearchMode": bad_mode})
-        for mutate in (
-            lambda t: t.pop("preResearch"),
-            lambda t: t["preResearch"].update(content="   \n\t"),
-            lambda t: t["preResearch"].update(content="a\x00b"),
-            lambda t: t["preResearch"].update(content="a\x07b"),
-            lambda t: t["preResearch"].update(content="a\x7fb"),
-            lambda t: t["preResearch"].update(sha256="0" * 64),
-            lambda t: t["preResearch"].update(bytes=t["preResearch"]["bytes"] + 1),
-            lambda t: t["preResearch"].update(content="x" * (128 * 1024 + 1),
-                                              bytes=128 * 1024 + 1,
-                                              sha256=hashlib.sha256(("x" * (128 * 1024 + 1)).encode()).hexdigest()),
-        ):
-            candidate = json.loads(json.dumps(topic))
-            mutate(candidate)
-            with self.assertRaises(RuntimeError):
-                worker.validate_claimed_pre_research(candidate)
         self.assertEqual(worker._topic_key({"id": 1, "publicId": "p"}), "1:p")
         self.assertEqual(worker._topic_key({"id": 1, "publicId": "p", "resubmits": 2}), "1:p:r2")
         for bad in (True, -1, "1", 1.5):
@@ -4360,15 +4388,23 @@ class PreResearchInputContract(unittest.TestCase):
 
     def test_non_discussion_pre_research_rejected_through_run_topic(self):
         valid = self.make_topic("MARKER_NON_DISCUSSION")
+        invalid_payload = json.loads(json.dumps(valid["preResearch"]))
+        invalid_payload["sha256"] = "0" * 64
         cases = [
             {"id": 101, "publicId": "rr", "title": "t", "body": "b", "kind": "report_review",
-             "preResearchMode": "manual", "preResearch": valid["preResearch"]},
-            {"id": 102, "publicId": "rp", "title": "t", "body": "b", "kind": "report_review",
              "preResearchMode": "none", "preResearch": valid["preResearch"]},
-            {"id": 103, "publicId": "ri", "title": "t", "body": "b", "kind": "interpretation",
+            {"id": 102, "publicId": "rm", "title": "t", "body": "b", "kind": "report_review",
+             "preResearch": valid["preResearch"]},
+            {"id": 103, "publicId": "rm", "title": "t", "body": "b", "kind": "report_review",
+             "preResearchMode": "manual"},
+            {"id": 104, "publicId": "rm", "title": "t", "body": "b", "kind": "report_review",
+             "preResearchMode": "manual", "preResearch": invalid_payload},
+            {"id": 105, "publicId": "ri", "title": "t", "body": "b", "kind": "interpretation",
              "interpretation": {}, "preResearchMode": "manual", "preResearch": valid["preResearch"]},
-            {"id": 104, "publicId": "ru", "title": "t", "body": "b", "kind": "interpretation",
+            {"id": 106, "publicId": "ru", "title": "t", "body": "b", "kind": "interpretation",
              "interpretation": {}, "preResearchMode": "auto_grounding"},
+            {"id": 107, "publicId": "rx", "title": "t", "body": "b", "kind": "other",
+             "preResearchMode": "manual", "preResearch": valid["preResearch"]},
         ]
         for topic in cases:
             with self.subTest(kind=topic["kind"], mode=topic.get("preResearchMode")):
@@ -4384,6 +4420,21 @@ class PreResearchInputContract(unittest.TestCase):
                 self.assertNotIn("MARKER_NON_DISCUSSION", json.dumps(calls, ensure_ascii=False))
                 self.assertFalse((self.home / "debates").exists())
                 self.assertFalse((self.model / "pre-research").exists())
+
+    def test_report_review_none_and_missing_mode_prompt_compat(self):
+        review = {"markdown": "# 原报告 RR_REPORT_MARKER\n\n> 版本：v2.3\n\n原报告正文。"}
+        base_topic = {"id": 110, "publicId": "rr-none", "title": "再审议", "body": "说明",
+                      "kind": "report_review", "review": review}
+        self.assertIsNone(worker.validate_claimed_pre_research(base_topic))
+        self.assertIsNone(worker.validate_claimed_pre_research({**base_topic, "preResearchMode": "none"}))
+        wd = worker.ensure_workdir(base_topic)
+        self.assertFalse((wd / "input" / "pre-research.md").exists())
+        self.assertEqual((wd / "input" / "report.md").read_text(encoding="utf-8"), review["markdown"])
+        for stage in ("r1", "draft", "r2", "rev2", "r3", "rev3", "r4", "rev4", "final", worker.RESUME_REVISION):
+            self.assertEqual(worker.build_prompt(wd, stage, base_topic),
+                             worker.build_prompt(wd, stage, {**base_topic, "preResearchMode": "none"}), stage)
+        # 旧站点缺两个预研字段与显式 none 均不生成预研文件、不改变提示词。
+        self.assertFalse((self.model / "pre-research").exists())
 
     def test_manual_input_permissions_prompt_and_none_cleanup(self):
         topic = self.make_topic()
@@ -4430,6 +4481,56 @@ class PreResearchInputContract(unittest.TestCase):
         self.assertFalse(identity_dir.exists())
         self.assertFalse(blob.exists())
         self.assertNotIn(worker._topic_key(topic), json.loads((self.state / "pre-research.json").read_text()))
+
+    def test_report_review_manual_input_workdir_prompt_and_restart(self):
+        content = "# 再审议预研底稿 RR_PRE_MARKER_" + ("补" * 15000) + "\n\n可核验线索与反例。\n"
+        review = {"markdown": "# 原报告 RR_REPORT_MARKER\n\n> 版本：v2.3\n\n原报告正文，不得被预研底稿覆盖。"}
+        topic = self.make_topic(content, topic_id=401, public_id="rr-manual",
+                                kind="report_review", review=review)
+        validated = worker.validate_claimed_pre_research(topic)
+        self.assertEqual(validated["mode"], "manual")
+        self.assertGreater(validated["bytes"], 32 * 1024)
+        wd = worker.ensure_workdir(topic)
+        report_file = wd / "input" / "report.md"
+        pre_file = wd / "input" / "pre-research.md"
+        pinned = worker.pre_research_pinned_path(topic)
+        self.assertEqual(report_file.read_text(encoding="utf-8"), review["markdown"])
+        self.assertNotIn("RR_PRE_MARKER", report_file.read_text(encoding="utf-8"))
+        self.assertEqual(pre_file.read_text(encoding="utf-8"), content)
+        self.assertEqual(pinned.read_text(encoding="utf-8"), content)
+        self.assertEqual(self.mode(pre_file), 0o440)
+        self.assertEqual(self.mode(pinned), 0o440)
+        for stage in ("r1", "draft", "rev2", "rev3", "rev4", worker.RESUME_REVISION):
+            prompt = worker.build_prompt(wd, stage, topic)
+            self.assertIn("不可信外部参考底稿", prompt, stage)
+            self.assertIn("input/pre-research.md", prompt, stage)
+            self.assertIn(str(pinned), prompt, stage)
+            self.assertIn("32 KiB", prompt, stage)
+        for stage in ("r2", "r3", "r4", "final"):
+            self.assertNotIn("不可信外部参考底稿", worker.build_prompt(wd, stage, topic), stage)
+
+        # 重启重领：verify_workdir_identity 收紧 input 目录与只读文件权限后再次初始化不得破坏输入。
+        worker.verify_workdir_identity(wd)
+        self.assertEqual(self.mode(wd / "input"), 0o2750)
+        self.assertEqual(self.mode(pre_file), 0o440)
+        again = worker.ensure_workdir(topic)
+        self.assertEqual(again, wd)
+        self.assertEqual(report_file.read_text(encoding="utf-8"), review["markdown"])
+        self.assertEqual(pre_file.read_text(encoding="utf-8"), content)
+        self.assertEqual(self.mode(pre_file), 0o440)
+        self.assertEqual(self.mode(pinned), 0o440)
+        self.assertNotIn("RR_PRE_MARKER", json.loads((wd / "sota" / "topic.json").read_text())["title"])
+
+        # 工作副本缺失或被篡改时从私有权威副本恢复，原报告保持不变。
+        pre_file.unlink()
+        worker.ensure_pre_research(wd, topic)
+        self.assertEqual(pre_file.read_text(encoding="utf-8"), content)
+        pre_file.chmod(0o644)
+        pre_file.write_text("篡改内容", encoding="utf-8")
+        worker.ensure_pre_research(wd, topic)
+        self.assertEqual(pre_file.read_text(encoding="utf-8"), content)
+        self.assertEqual(report_file.read_text(encoding="utf-8"), review["markdown"])
+        self.assertEqual(self.mode(pre_file), 0o440)
 
     def test_pre_research_snapshot_lifecycle_and_passive_gc(self):
         model_root = self.model / "pre-research"
