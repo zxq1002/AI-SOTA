@@ -11546,22 +11546,27 @@ def _strip_quote_locator(quote, anchor_id=None):
     return text
 
 
-def _claim_edit_tokens(quote, anchor_id=None):
+def _claim_scan_tokens(quote, anchor_id=None):
     raw = _normalize_claim_text(_strip_quote_locator(quote, anchor_id))
     # 中文百分位/英文序数指标中的数字属于指标身份，转为字母前缀标识后参与核心文本。
     raw = re.sub(r"(\d+)(\s*)(?=(?:百分位数|百分位|分位))",
                  lambda m: "pct" + m.group(1) + m.group(2), raw)
     raw = re.sub(r"(\d+)(st|nd|rd|th)\b", r"pct\1\2", raw)
-    tokens = []
+    tokens, numbers = [], []
     for match in re.finditer(r"[a-z][a-z0-9]*|\d+(?:\.\d+)?|[\u4e00-\u9fff]", raw):
         token = match.group(0)
         if re.fullmatch(r"\d+(?:\.\d+)?", token):
-            # 独立数值（阈值、百分比、时长等）允许修订变化。
+            # 独立数值（阈值、百分比、时长等）允许同数量修订变化，但不得扩展/删减数值个数。
+            numbers.append(token)
             continue
         if token in ("和", "与", "及", "或"):
             continue
         tokens.append(token)
-    return tokens
+    return tokens, numbers
+
+
+def _claim_edit_tokens(quote, anchor_id=None):
+    return _claim_scan_tokens(quote, anchor_id)[0]
 
 
 def _claim_edit_core(quote, anchor_id=None):
@@ -11570,10 +11575,12 @@ def _claim_edit_core(quote, anchor_id=None):
 
 def _quote_local_edit_compatible(parent_quote, current_quote, anchor_id=None):
     """仅当去定位并保留指标标识数字、忽略独立数值与连接词后的论断主体完整保留于另一引文时视为同一论断；
-    不以公共前缀/相似度比例放行，扩展引文若新增独立指标/断言标记或整句替换也保守拒绝。"""
-    p_tokens = _claim_edit_tokens(parent_quote, anchor_id)
-    c_tokens = _claim_edit_tokens(current_quote, anchor_id)
+    不以公共前缀/相似度比例放行，扩展引文若新增独立指标/断言标记或独立数值个数也保守拒绝。"""
+    p_tokens, p_numbers = _claim_scan_tokens(parent_quote, anchor_id)
+    c_tokens, c_numbers = _claim_scan_tokens(current_quote, anchor_id)
     if not p_tokens or not c_tokens:
+        return False
+    if len(p_numbers) != len(c_numbers):
         return False
     if p_tokens == c_tokens:
         return True

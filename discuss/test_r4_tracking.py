@@ -2630,6 +2630,27 @@ class ReviewBlockingRegressionTests(TrackingBase):
         # 反向删减：父稿含 P95/P99、父引文为 P99，修订稿删除 P99 后新引文为宽泛短语
         run_case("reverse-deletion-anchor", extended, p95_parent,
                  "请求延迟 P99", "请求延迟", "C-03", target_object="请求延迟")
+        # 方案示例：默认阈值全文扩展为“默认阈值 + 最大允许阈值”（逗号/并/和 连接）及反向删减
+        default_parent = "# 合成报告\n## 条款\n条款 C-03 默认阈值为 80%。\n"
+        default_exts = {
+            "comma": "# 合成报告\n## 条款\n条款 C-03 默认阈值为 80%，最大允许阈值为 95%。\n",
+            "bing": "# 合成报告\n## 条款\n条款 C-03 默认阈值为 80% 并设定最大允许阈值为 95%。\n",
+            "he": "# 合成报告\n## 条款\n条款 C-03 默认阈值为 80% 和最大允许阈值为 95%。\n",
+        }
+        default_ext_quotes = {
+            "comma": "条款 C-03 默认阈值为 80%，最大允许阈值为 95%。",
+            "bing": "条款 C-03 默认阈值为 80% 并设定最大允许阈值为 95%。",
+            "he": "条款 C-03 默认阈值为 80% 和最大允许阈值为 95%。",
+        }
+        for kind, ext_text in default_exts.items():
+            for anchor in ("C-03", None):
+                suffix = "anchor" if anchor else "no-anchor"
+                run_case(f"default-ext-{kind}-{suffix}", default_parent, ext_text,
+                         "条款 C-03 默认阈值为 80%。", default_ext_quotes[kind],
+                         anchor, target_object="阈值")
+                run_case(f"default-shrink-{kind}-{suffix}", ext_text, default_parent,
+                         default_ext_quotes[kind], "条款 C-03 默认阈值为 80%。",
+                         anchor, target_object="阈值")
         cn_parent = "# 合成报告\n## 条款\n条款 C-03 请求延迟第95百分位阈值为 80 ms。\n"
         cn_new = "# 合成报告\n## 条款\n条款 C-03 请求延迟第99百分位阈值为 95 ms。\n"
         run_case("cn-percentile-anchor", cn_parent, cn_new,
