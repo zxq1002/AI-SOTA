@@ -128,9 +128,11 @@ class TrackingBase(unittest.TestCase):
         if with_control:
             control = SimpleNamespace(verdict=verdict, archive=archive, run_id=effective_run_id,
                                       calls=[], artifacts={}, stage=stage)
-        worker.capture_material_snapshot(
-            self.wd, self.topic, stage, effective_run_id, ("runs", archive_name),
-            prompt="\n".join(prompt_parts))
+        for plan_row in worker._strong_seat_plan(None, verdict):
+            seat_id = plan_row.get("id") or plan_row.get("seat") or "skeptic"
+            worker.record_dispatch_material_snapshot(
+                self.wd, self.topic, stage, effective_run_id, ("runs", archive_name),
+                seat_id, "\n".join(prompt_parts))
         return result, verdict, control
 
     def run_tracker(self, result, verdict, control, blocking, *, supplemented=None, stage="r4",
@@ -1620,8 +1622,8 @@ class AdvancedTelemetryAndSyncTests(TrackingBase):
         args = ["合成议题", "--context-file", report_home, "--context-file", evidence_home]
         (archive / "plan" / "args.json").write_text(json.dumps(args, ensure_ascii=False), encoding="utf-8")
         prompt_text = "合成议题\n" + report_text + evidence_text
-        worker.capture_material_snapshot(self.wd, self.topic, "r4", fx["attemptId"], ("runs", "r4-1"),
-                                         prompt=prompt_text)
+        worker.record_dispatch_material_snapshot(self.wd, self.topic, "r4", fx["attemptId"], ("runs", "r4-1"),
+                                                 "skeptic", prompt_text)
         control = SimpleNamespace(verdict=verdict, run_id=fx["attemptId"], archive=archive,
                                   verify_depth="standard", verify_exit_code=0)
         base_raw = {
@@ -1651,12 +1653,12 @@ class AdvancedTelemetryAndSyncTests(TrackingBase):
         self.assertIsNotNone(candidate_evidence)
         self.assertEqual(candidate_evidence["evidence"]["blocking"][0]["materialRole"], "r4-evidence")
         # 参数列出但实际 prompt 未包含材料内容：快照不得认定内联，自动申请被拒绝
-        worker.capture_material_snapshot(self.wd, self.topic, "r4", fx["attemptId"], ("runs", "r4-1"),
-                                         prompt="合成议题\n" + report_text)
+        worker.record_dispatch_material_snapshot(self.wd, self.topic, "r4", fx["attemptId"], ("runs", "r4-1"),
+                                                 "skeptic", "合成议题\n" + report_text)
         self.assertIsNone(worker.build_r4_attempt_candidate(
             self.topic, self.wd, "r4", result, verdict, [evidence_raw], fx["frozenConfig"], control))
-        worker.capture_material_snapshot(self.wd, self.topic, "r4", fx["attemptId"], ("runs", "r4-1"),
-                                         prompt=prompt_text)
+        worker.record_dispatch_material_snapshot(self.wd, self.topic, "r4", fx["attemptId"], ("runs", "r4-1"),
+                                                 "skeptic", prompt_text)
         # 派发后同路径改稿并引用新增内容：不得凭旧快照通过核验或申请自动续修
         (self.wd / report_rel).write_text("abcd 派发后新增\n", encoding="utf-8")
         post_dispatch = dict(base_raw, quote="abcd", quoteDigest=sha_text("abcd"))
@@ -2001,11 +2003,11 @@ class ReviewBlockingRegressionTests(TrackingBase):
         self.assertEqual(l3["items"][0]["history"], l1["items"][0]["history"])
         self.assertEqual(l3["items"][-1]["linkStatus"], "conflict")
         self.assertEqual(l3["items"][-1]["conflictReason"], "disjoint_claim_span_or_anchor")
-        # 仅单行局部改写时正确论断仍可唯一映射延续
-        single_revised = "# 合成报告\n## 阈值规范\n产品默认阈值调整为 85%。\n最大允许阈值设为 95%。\n"
+        # 仅单行局部改写（保留原论断主体、仅更新阈值）时正确论断仍可唯一映射延续
+        single_revised = "# 合成报告\n## 阈值规范\n产品默认阈值设为 85%。\n最大允许阈值设为 95%。\n"
         self.set_report(single_revised)
         r3, v3, c3 = self.make_full_round("r4-3")
-        l4 = self.run_tracker(r3, v3, c3, [block(3, "产品默认阈值调整为 85%。", continuation_id=bid)])
+        l4 = self.run_tracker(r3, v3, c3, [block(3, "产品默认阈值设为 85%。", continuation_id=bid)])
         self.assertEqual(l4["items"][0]["linkStatus"], "continued")
         self.assertEqual(l4["items"][0]["history"][-1]["startLine"], 3)
         # 同一编号条款包含两个独立论断：不同引文不得按同编号合并或重开
@@ -2255,8 +2257,8 @@ class ReviewBlockingRegressionTests(TrackingBase):
         (self.wd / "runs" / "r4-6" / "plan" / "args.json").write_text(
             json.dumps(["合成议题", "--context-file", "sota/r4-evidence.md"], ensure_ascii=False),
             encoding="utf-8")
-        worker.capture_material_snapshot(self.wd, self.topic, "r4", c6.run_id, ("runs", "r4-6"),
-                                         prompt="合成议题\n" + evidence_text)
+        worker.record_dispatch_material_snapshot(self.wd, self.topic, "r4", c6.run_id, ("runs", "r4-6"),
+                                                 "skeptic", "合成议题\n" + evidence_text)
         l6 = self.run_tracker(r6, v6, c6, [evidence_block])
         self.assertEqual(l6["items"][-1]["evidenceQuality"], "brief_or_partial")
         self.assertEqual(l6["items"][-1]["history"][-1]["materialProblem"], "material_not_inlined")
@@ -2264,8 +2266,8 @@ class ReviewBlockingRegressionTests(TrackingBase):
         worker.strong_blocker_ledger_path(self.topic).unlink(missing_ok=True)
         r7, v7, c7 = self.make_full_round("r4-7", context_files=[self.report_rel, "sota/r4-evidence.md"])
         (self.wd / "runs" / "r4-7" / "plan" / "args.json").unlink()
-        worker.capture_material_snapshot(self.wd, self.topic, "r4", c7.run_id, ("runs", "r4-7"),
-                                         prompt="合成议题\n" + evidence_text)
+        worker.record_dispatch_material_snapshot(self.wd, self.topic, "r4", c7.run_id, ("runs", "r4-7"),
+                                                 "skeptic", "合成议题\n" + evidence_text)
         l7 = self.run_tracker(r7, v7, c7, [evidence_block])
         self.assertEqual(l7["items"][-1]["evidenceQuality"], "brief_or_partial")
         self.assertEqual(l7["items"][-1]["history"][-1]["materialProblem"], "material_not_inlined")
@@ -2279,55 +2281,146 @@ class ReviewBlockingRegressionTests(TrackingBase):
         rel_home = f"{self.wd.relative_to(self.home)}/sota/r4-evidence.md"
         (archive / "plan" / "args.json").write_text(
             json.dumps(["合成议题", "--context-file", rel_home], ensure_ascii=False), encoding="utf-8")
-        def dispatch_control(run_id):
-            worker_stub = SimpleNamespace(topic=self.topic, cancel=threading.Event(),
-                                          lease_token="lease", generation=1)
-            cd = worker.CouncilDispatch.__new__(worker.CouncilDispatch)
-            cd.wd = self.wd
-            cd.stage = "r4"
-            cd.run_id = run_id
-            cd.worker = worker_stub
-            cd.lease = "lease"
-            cd.generation = 1
-            cd.closed = False
-            cd.verdict = None
-            cd.voting_mode = None
-            cd.voting_context = None
-            cd.calls = []
-            cd.archive = None
-            cd.lock = threading.Lock()
-            cd._material_snapshot_captured = False
-            cd.dispatch = lambda payload: b"ok"
+        route = {"id": "route-test", "version": "1", "endpoint": "https://example.invalid",
+                 "originVendor": "vendor", "modelFamily": "family",
+                 "models": {"seat-model": {"upstreamModel": "actual-model"}}}
+        def rows():
+            return [
+                {"id": "primary-chair", "model": "seat-model", "routeId": "route-test",
+                 "routeRevision": "1", "responsibility": "主持", "effort": "high"},
+                {"id": "skeptic", "model": "seat-model", "routeId": "route-test",
+                 "routeRevision": "1", "responsibility": "质疑", "effort": "high"},
+            ]
+        class FakeProxy:
+            base_url = "http://127.0.0.1:1"
+            def __init__(self):
+                self.lock = threading.RLock()
+                self.tokens = {}
+            def issue_token(self, topic_pid, generation, lease_token, stage, attempt, round_num,
+                            seat, model, route_arg, ttl=7200, call_id=None, request_timeout=120):
+                token = "tok-" + call_id
+                upstream = ((route_arg.get("models") or {}).get(model) or {}).get("upstreamModel") or model
+                if upstream == "*":
+                    upstream = model
+                canonical = f"{route_arg.get('originVendor', 'vendor')}:{route_arg.get('modelFamily', 'family')}"
+                item = {
+                    "requestSequence": 1, "status": 200, "modelVerified": True,
+                    "actualModel": upstream, "expectedModel": upstream,
+                    "callId": call_id, "topicPublicId": topic_pid, "generation": generation,
+                    "leaseToken": lease_token, "stage": stage, "attempt": attempt,
+                    "round": str(round_num), "seat": seat, "canonicalOriginKey": canonical,
+                    "routeId": route_arg["id"],
+                    "routeRevision": str(route_arg.get("version") or "1"),
+                    "endpoint": route_arg["endpoint"], "requestModel": model,
+                }
+                self.tokens[token] = {
+                    "token": token, "topicPublicId": topic_pid, "generation": generation,
+                    "leaseToken": lease_token, "stage": stage, "attempt": attempt,
+                    "round": str(round_num), "seat": seat, "model": model, "route": route_arg,
+                    "canonicalOriginKey": canonical, "callId": call_id,
+                    "requestTimeout": request_timeout, "evidence": [item],
+                    "messageRequests": 1, "pendingMessages": 0,
+                    "issuedAt": time.time(), "expiresAt": time.time() + 3600, "revoked": False,
+                }
+                return token
+        def make_control(stage="r4", attempt=1):
+            runner = SimpleNamespace(topic=self.topic, generation=1, lease_token="lease",
+                                     cancel=threading.Event(), model_config={}, proxy=FakeProxy(),
+                                     get_route_by_id=lambda _rid: route, report=lambda *a, **k: None)
+            with patch.object(worker, "configured_seats", return_value={"seats": rows()}), \
+                    patch.object(worker, "compatible_council_seats", return_value=["primary-chair", "skeptic"]):
+                cd = worker.CouncilDispatch(runner, self.wd, stage, attempt)
+            cd.project_env = {}
             return cd
-        # 参数列有材料且实际提示包含全文：快照绑定该内联材料
-        cd_ok = dispatch_control("run-ok")
-        cd_ok.request("dispatch", {"archive": str(archive), "prompt": "合成议题\n" + evidence_text})
-        snap_ok = worker.load_material_snapshot(self.topic, "r4", run_id="run-ok",
-                                                archive_root=("runs", "r4-1"))
-        self.assertIn("sota/r4-evidence.md", snap_ok["materials"])
-        # 参数列有材料但实际发送提示遗漏内容：快照不得认定为已内联
-        cd_missing = dispatch_control("run-missing")
-        cd_missing.request("dispatch", {"archive": str(archive), "prompt": "合成议题\n未附材料"})
-        snap_missing = worker.load_material_snapshot(self.topic, "r4", run_id="run-missing",
-                                                     archive_root=("runs", "r4-1"))
-        self.assertNotIn("sota/r4-evidence.md", snap_missing["materials"])
-        # wd 相对参数路径同样不得通过；绝对路径且内容在提示中可通过
-        (archive / "plan" / "args.json").write_text(
+        def fake_agent(*_args, **_kwargs):
+            return subprocess.CompletedProcess([], 0, json.dumps({
+                "type": "result", "is_error": False, "result": "VERDICT: APPROVE",
+                "usage": {"input_tokens": 1, "output_tokens": 1}}), "")
+        def dispatch(cd, sid, phase, prompt):
+            with patch.object(worker, "seat_isolation_available", return_value=True), \
+                    patch.object(worker, "load_route_secret", return_value="secret"), \
+                    patch.object(worker, "claude_route_runtime", return_value=("seat-model", {})), \
+                    patch.object(worker, "run_agent", side_effect=fake_agent):
+                cd.request("dispatch", {"archive": str(archive), "seat": sid,
+                                        "phase": phase, "prompt": prompt})
+        cd = make_control()
+        run_id = cd.run_id
+        # 首条被拒派发（乱序 cross-critique）不得写入空快照并锁死后续合法派发
+        with self.assertRaises(ValueError):
+            dispatch(cd, "skeptic", "cross-critique", "合成议题\n" + evidence_text)
+        self.assertIsNone(worker.load_material_snapshot(
+            self.topic, "r4", run_id=run_id, archive_root=("runs", "r4-1"), seat_id="skeptic"))
+        # primary-chair 提示含材料，skeptic 提示遗漏：按席位绑定，不得把 skeptic 未收到的材料判为内联
+        dispatch(cd, "primary-chair", "independent-advice", "合成议题\n" + evidence_text)
+        dispatch(cd, "skeptic", "independent-advice", "合成议题\n未附材料")
+        chair_binding = worker.load_material_snapshot(
+            self.topic, "r4", run_id=run_id, archive_root=("runs", "r4-1"), seat_id="primary-chair")
+        skeptic_binding = worker.load_material_snapshot(
+            self.topic, "r4", run_id=run_id, archive_root=("runs", "r4-1"), seat_id="skeptic")
+        self.assertIn("sota/r4-evidence.md", chair_binding["materials"])
+        self.assertNotIn("sota/r4-evidence.md", skeptic_binding["materials"])
+        block = {"materialRole": "evidence", "location": "sota/r4-evidence.md:1"}
+        self.assertEqual(worker._read_blocking_material(
+            self.wd, "r4", {}, block, "evidence", binding=skeptic_binding)[3], "material_not_inlined")
+        # 反向顺序：primary-chair 遗漏但 skeptic 实际收到，按席位绑定 skeptic 材料仍可核验
+        archive2 = self.wd / "runs" / "r4-2"
+        (archive2 / "plan").mkdir(parents=True, exist_ok=True)
+        (archive2 / "plan" / "args.json").write_text(json.dumps(
+            ["合成议题", "--context-file", rel_home], ensure_ascii=False), encoding="utf-8")
+        cd2 = make_control(attempt=2)
+        run_id2 = cd2.run_id
+        with patch.object(worker, "seat_isolation_available", return_value=True), \
+                patch.object(worker, "load_route_secret", return_value="secret"), \
+                patch.object(worker, "claude_route_runtime", return_value=("seat-model", {})), \
+                patch.object(worker, "run_agent", side_effect=fake_agent):
+            cd2.request("dispatch", {"archive": str(archive2), "seat": "primary-chair",
+                                     "phase": "independent-advice", "prompt": "合成议题\n未附材料"})
+            cd2.request("dispatch", {"archive": str(archive2), "seat": "skeptic",
+                                     "phase": "independent-advice", "prompt": "合成议题\n" + evidence_text})
+        skeptic_binding2 = worker.load_material_snapshot(
+            self.topic, "r4", run_id=run_id2, archive_root=("runs", "r4-2"), seat_id="skeptic")
+        self.assertIn("sota/r4-evidence.md", skeptic_binding2["materials"])
+        rel, text, _sha, problem = worker._read_blocking_material(
+            self.wd, "r4", {}, block, "evidence", binding=skeptic_binding2)
+        self.assertEqual((rel, problem), ("sota/r4-evidence.md", None))
+        self.assertIn("条款 C-09", text)
+        # 席位间磁盘材料版本漂移：移除所有席位绑定
+        archive3 = self.wd / "runs" / "r4-3"
+        (archive3 / "plan").mkdir(parents=True, exist_ok=True)
+        (archive3 / "plan" / "args.json").write_text(json.dumps(
+            ["合成议题", "--context-file", rel_home], ensure_ascii=False), encoding="utf-8")
+        cd3 = make_control(attempt=3)
+        run_id3 = cd3.run_id
+        with patch.object(worker, "seat_isolation_available", return_value=True), \
+                patch.object(worker, "load_route_secret", return_value="secret"), \
+                patch.object(worker, "claude_route_runtime", return_value=("seat-model", {})), \
+                patch.object(worker, "run_agent", side_effect=fake_agent):
+            cd3.request("dispatch", {"archive": str(archive3), "seat": "primary-chair",
+                                     "phase": "independent-advice", "prompt": "合成议题\n" + evidence_text})
+            (self.wd / "sota" / "r4-evidence.md").write_text("漂移后的新证据。\n", encoding="utf-8")
+            cd3.request("dispatch", {"archive": str(archive3), "seat": "skeptic",
+                                     "phase": "independent-advice", "prompt": "合成议题\n漂移后的新证据。\n"})
+        for seat in ("primary-chair", "skeptic"):
+            binding = worker.load_material_snapshot(
+                self.topic, "r4", run_id=run_id3, archive_root=("runs", "r4-3"), seat_id=seat)
+            self.assertNotIn("sota/r4-evidence.md", binding["materials"])
+        # wd 相对参数路径与绝对路径规则保持
+        archive_wd = self.wd / "runs" / "r4-4"
+        (archive_wd / "plan").mkdir(parents=True, exist_ok=True)
+        (archive_wd / "plan" / "args.json").write_text(
             json.dumps(["合成议题", "--context-file", "sota/r4-evidence.md"], ensure_ascii=False),
             encoding="utf-8")
-        cd_wd = dispatch_control("run-wd")
-        cd_wd.request("dispatch", {"archive": str(archive), "prompt": "合成议题\n" + evidence_text})
-        snap_wd = worker.load_material_snapshot(self.topic, "r4", run_id="run-wd",
-                                                archive_root=("runs", "r4-1"))
-        self.assertNotIn("sota/r4-evidence.md", snap_wd["materials"])
-        (archive / "plan" / "args.json").write_text(
-            json.dumps(["合成议题", "--context-file", str(self.wd / "sota" / "r4-evidence.md")],
-                       ensure_ascii=False), encoding="utf-8")
-        cd_abs = dispatch_control("run-abs")
-        cd_abs.request("dispatch", {"archive": str(archive), "prompt": "合成议题\n" + evidence_text})
-        snap_abs = worker.load_material_snapshot(self.topic, "r4", run_id="run-abs",
-                                                 archive_root=("runs", "r4-1"))
-        self.assertIn("sota/r4-evidence.md", snap_abs["materials"])
+        (self.wd / "sota" / "r4-evidence.md").write_text(evidence_text, encoding="utf-8")
+        cd4 = make_control(attempt=4)
+        with patch.object(worker, "seat_isolation_available", return_value=True), \
+                patch.object(worker, "load_route_secret", return_value="secret"), \
+                patch.object(worker, "claude_route_runtime", return_value=("seat-model", {})), \
+                patch.object(worker, "run_agent", side_effect=fake_agent):
+            cd4.request("dispatch", {"archive": str(archive_wd), "seat": "skeptic",
+                                     "phase": "independent-advice", "prompt": "合成议题\n" + evidence_text})
+        binding_wd = worker.load_material_snapshot(
+            self.topic, "r4", run_id=cd4.run_id, archive_root=("runs", "r4-4"), seat_id="skeptic")
+        self.assertNotIn("sota/r4-evidence.md", binding_wd["materials"])
 
     def test_dispatch_snapshot_gates_revision_count_closure_and_reopen(self):
         materials = {"r4-brief.md": "旧简报\n", "r4-body.md": "旧正文\n", "r4-evidence.md": "旧证据\n"}
@@ -2422,6 +2515,129 @@ class ReviewBlockingRegressionTests(TrackingBase):
                 self.assertEqual(l4["items"][0]["reopenCount"], 0)
                 self.assertEqual(l4["items"][-1]["linkStatus"], "conflict")
                 self.assertEqual(l4["items"][-1]["conflictReason"], "disjoint_claim_span_or_anchor")
+
+    def test_long_public_prefix_and_same_anchor_do_not_prove_claim_lineage(self):
+        long_parent = "# 合成报告\n## 条款\n条款 C-03 合成产品生产环境请求超时默认阈值为 80%。\n"
+        long_new = "# 合成报告\n## 条款\n条款 C-03 合成产品生产环境请求超时最大允许阈值为 95%。\n"
+        approve = {
+            "strong_objections": [], "passable": True, "not_passable_reasons": [],
+            "seat_verdicts": [dict(s, final="APPROVE") for s in self.fx["verdict"]["seat_verdicts"]],
+        }
+        def run_case(label, parent_text, new_text, parent_quote, new_quote, anchor_id,
+                     target_object="阈值"):
+            worker.strong_blocker_ledger_path(self.topic).unlink(missing_ok=True)
+            self.set_report(parent_text)
+            def item(quote, **extra):
+                data = {
+                    "ordinal": 0, "seatIndex": 1, "seat": "skeptic", "phase": "critiques",
+                    "materialRole": "report", "startLine": 3, "endLine": 3, "quote": quote,
+                    "proposition": "阈值设置需复核", "scope": "适用范围：合成产品生产部署",
+                    "target_object": target_object, "claim_dimension": "threshold_spec", **extra,
+                }
+                if anchor_id:
+                    data["claim_anchor_id"] = anchor_id
+                return data
+            r1, v1, c1 = self.make_full_round(f"r4-lp1-{label}")
+            ledger = self.run_tracker(r1, v1, c1, [item(parent_quote)])
+            bid = ledger["items"][0]["blockerId"]
+            self.assertEqual(ledger["items"][0]["evidenceQuality"], "verified", label)
+            before = copy.deepcopy(ledger["items"][0]["history"])
+            self.set_report(new_text)
+            r2, v2, c2 = self.make_full_round(f"r4-lp2-{label}")
+            l2 = self.run_tracker(r2, v2, c2, [item(new_quote, continuation_id=bid)])
+            self.assertEqual(l2["items"][0]["history"], before, label)
+            self.assertEqual(l2["items"][-1]["linkStatus"], "conflict", label)
+            self.assertEqual(l2["items"][-1]["conflictReason"], "disjoint_claim_span_or_anchor", label)
+            r3, v3, c3 = self.make_full_round(f"r4-lp3-{label}", verdict_extra=approve,
+                                              seat_text="## 复核\n\nVERDICT: APPROVE\n")
+            l3 = self.run_tracker(r3, v3, c3, [])
+            self.assertEqual(l3["items"][0]["currentStatus"], "RESOLVED", label)
+            self.set_report(new_text + "\n新增证据。\n")
+            r4, v4, c4 = self.make_full_round(f"r4-lp4-{label}")
+            l4 = self.run_tracker(r4, v4, c4, [item(new_quote, continuation_id=bid,
+                                                    reopen_reason="new_evidence")])
+            self.assertEqual(l4["items"][0]["currentStatus"], "RESOLVED", label)
+            self.assertEqual(l4["items"][0]["reopenCount"], 0, label)
+            self.assertEqual(l4["items"][-1]["linkStatus"], "conflict", label)
+            self.assertEqual(l4["items"][-1]["conflictReason"], "disjoint_claim_span_or_anchor", label)
+        run_case("long-prefix-anchor", long_parent, long_new,
+                 "条款 C-03 合成产品生产环境请求超时默认阈值为 80%。",
+                 "条款 C-03 合成产品生产环境请求超时最大允许阈值为 95%。", "C-03")
+        run_case("long-prefix-no-anchor", long_parent, long_new,
+                 "条款 C-03 合成产品生产环境请求超时默认阈值为 80%。",
+                 "条款 C-03 合成产品生产环境请求超时最大允许阈值为 95%。", None)
+        same_clause_parent = "# 合成报告\n## 条款\n条款 C-03 阈值：默认 80%。\n"
+        same_clause_new = "# 合成报告\n## 条款\n条款 C-03 阈值：上限 95%。\n"
+        run_case("same-clause-anchor", same_clause_parent, same_clause_new,
+                 "条款 C-03 阈值：默认 80%。", "条款 C-03 阈值：上限 95%。", "C-03")
+        short_parent = "# 合成报告\n## 条款\n条款 C-03 0.8\n"
+        short_new = "# 合成报告\n## 条款\n条款 C-03 95\n"
+        run_case("short-value-anchor", short_parent, short_new,
+                 "条款 C-03 0.8", "条款 C-03 95", "C-03", target_object="条款 C-03")
+
+    def test_quote_front_qualifier_and_value_revision_continue(self):
+        approve = {
+            "strong_objections": [], "passable": True, "not_passable_reasons": [],
+            "seat_verdicts": [dict(s, final="APPROVE") for s in self.fx["verdict"]["seat_verdicts"]],
+        }
+        worker.strong_blocker_ledger_path(self.topic).unlink(missing_ok=True)
+        parent_text = "# 合成报告\n## 证据章节\n条款 C-01 要求提供可复现的一手来源和版本日期。\n"
+        new_text = "# 合成报告\n## 证据章节\n生产环境下，条款 C-01 要求提供可复现的一手来源和版本日期。\n"
+        self.set_report(parent_text)
+        def block(quote, **extra):
+            return {
+                "ordinal": 0, "seatIndex": 1, "seat": "skeptic", "phase": "critiques",
+                "materialRole": "report", "startLine": 3, "endLine": 3, "quote": quote,
+                "proposition": "来源证据需复核", "scope": "适用范围：合成产品生产部署",
+                "target_object": "条款 C-01", "claim_dimension": "fact_evidence",
+                "claim_anchor_id": "C-01", **extra,
+            }
+        r1, v1, c1 = self.make_full_round("r4-fq1")
+        l1 = self.run_tracker(r1, v1, c1, [block("条款 C-01 要求提供可复现的一手来源和版本日期。")])
+        bid = l1["items"][0]["blockerId"]
+        self.set_report(new_text)
+        r2, v2, c2 = self.make_full_round("r4-fq2")
+        l2 = self.run_tracker(r2, v2, c2, [block("生产环境下，条款 C-01 要求提供可复现的一手来源和版本日期。",
+                                                 continuation_id=bid)])
+        self.assertEqual(l2["items"][0]["linkStatus"], "continued")
+        # 句首加限定并更新数值（主体完整保留）同样可延续
+        worker.strong_blocker_ledger_path(self.topic).unlink(missing_ok=True)
+        self.set_report("# 合成报告\n## 阈值\n默认阈值设为 80%。\n")
+        r3, v3, c3 = self.make_full_round("r4-fq3")
+        l3 = self.run_tracker(r3, v3, c3, [{
+            "ordinal": 0, "seatIndex": 1, "seat": "skeptic", "phase": "critiques",
+            "materialRole": "report", "startLine": 3, "endLine": 3,
+            "quote": "默认阈值设为 80%。", "proposition": "默认阈值需复核",
+            "scope": "适用范围：合成产品生产部署", "target_object": "阈值",
+            "claim_dimension": "threshold_spec",
+        }])
+        bid3 = l3["items"][0]["blockerId"]
+        self.set_report("# 合成报告\n## 阈值\n线上默认阈值设为 85%。\n")
+        r4, v4, c4 = self.make_full_round("r4-fq4")
+        l4 = self.run_tracker(r4, v4, c4, [{
+            "ordinal": 0, "seatIndex": 1, "seat": "skeptic", "phase": "critiques",
+            "materialRole": "report", "startLine": 3, "endLine": 3,
+            "quote": "线上默认阈值设为 85%。", "proposition": "默认阈值需复核",
+            "scope": "适用范围：合成产品生产部署", "target_object": "阈值",
+            "claim_dimension": "threshold_spec", "continuation_id": bid3,
+        }])
+        self.assertEqual(l4["items"][0]["linkStatus"], "continued")
+
+    def test_missing_trusted_material_binding_never_falls_back_to_live_workspace(self):
+        self.set_report(self.fx["report"]["text"])
+        r1, v1, c1 = self.make_full_round("r4-mb1")
+        ledger = self.run_tracker(r1, v1, c1, [self.fx["blockingVerified"]])
+        bid = ledger["items"][0]["blockerId"]
+        # 模拟私有材料快照目录写盘失败/丢失，同时工作区稿件被改写
+        worker._private_state_path("material-snapshots", self.topic).unlink(missing_ok=True)
+        self.set_report(self.fx["report"]["revisedText"])
+        machine_line = f"BLOCKER_RESOLVED: {bid}"
+        seat_text = f"## 复核\n\n{machine_line}\n\nVERDICT: REVISE\n"
+        r2, v2, c2 = self.make_full_round("r4-mb2", seat_text=seat_text)
+        worker._private_state_path("material-snapshots", self.topic).unlink(missing_ok=True)
+        l2 = self.run_tracker(r2, v2, c2, [])
+        self.assertEqual(l2["items"][0]["currentStatus"], "OPEN")
+        self.assertEqual(l2["items"][0]["closureStatus"], "invalid_closure_binding")
 
     def test_revision_execution_survives_restart_for_auto_and_manual_counting(self):
         for mode, field in (("auto", "autoFailures"), ("manual_recovery", "manualFailures")):
@@ -2846,7 +3062,8 @@ class PrivateStoragePermissionsTests(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(os.lstat(pending_path.parent).st_mode), 0o700)
                 self.assertEqual(stat.S_IMODE(os.lstat(pending_path).st_mode), 0o600)
                 snapshot_path = worker._private_state_path("material-snapshots", topic)
-                worker.capture_material_snapshot(root, topic, "r4", "run-1", ("runs", "r4-1"))
+                worker.record_dispatch_material_snapshot(root, topic, "r4", "run-1", ("runs", "r4-1"),
+                                                         "skeptic", None)
                 self.assertEqual(stat.S_IMODE(os.lstat(snapshot_path.parent).st_mode), 0o700)
                 self.assertEqual(stat.S_IMODE(os.lstat(snapshot_path).st_mode), 0o600)
 

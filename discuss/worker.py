@@ -10818,22 +10818,58 @@ def _sanitize_dispatch_prompt_text(text):
     return re.sub(r"[\x00-\x09\x0b-\x1f\x7f]", "", str(text or ""))
 
 
-def capture_material_snapshot(wd, topic, stage, run_id, archive_root, prompt=None):
-    """派发时绑定进入可信席位提示的实际内联材料与工作稿路径及内容摘要；后续核验只接受这一版本。"""
+def _clean_material_entries(materials):
+    if not isinstance(materials, dict):
+        return None
+    clean = {}
+    for rel, entry in materials.items():
+        if not isinstance(rel, str) or not isinstance(entry, dict):
+            return None
+        sha = entry.get("sha256")
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
+            return None
+        role = entry.get("role")
+        clean[rel] = {"sha256": sha, "role": role if isinstance(role, str) else None}
+    return clean
+
+
+def _clean_manuscript_snapshot(value):
+    if value is None:
+        return None
+    if (not isinstance(value, dict) or not isinstance(value.get("path"), str)
+            or not isinstance(value.get("sha256"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", value["sha256"])):
+        return None
+    return {"path": value["path"], "sha256": value["sha256"]}
+
+
+def _read_current_manuscript_snapshot(wd, stage):
+    report_rel = resolve_stage_report_file(wd, stage, None)
+    if not report_rel:
+        return None
+    try:
+        report_text = safe_read(wd, *split_rel(report_rel), errors="strict")
+    except Exception:
+        return None
+    return {"path": report_rel, "sha256": _sha256_text(report_text)}
+
+
+def record_dispatch_material_snapshot(wd, topic, stage, run_id, archive_root, seat_id, prompt):
+    """在合法席位派发后按席位保存实际进入该席提示的内联材料绑定，并维护稿件/材料版本漂移隔离。"""
     if (not wd or not isinstance(topic, dict) or topic.get("id") is None or not topic.get("publicId")
             or stage not in ("r2", "r3", "r4")
             or not isinstance(run_id, str) or not run_id.strip() or len(run_id) > 200
+            or not isinstance(seat_id, str) or not seat_id.strip()
             or not archive_root):
         return None
     root = tuple(archive_root)
     args_present, context_paths = _context_paths_from_archive(wd, root)
-    # 无法证明实际内联（args 缺失/不可解析或未出现在本次实际派发提示中）时按未内联处理。
     inlined = context_paths if args_present else set()
     prompt_text = _sanitize_dispatch_prompt_text(prompt) if isinstance(prompt, str) else ""
-    materials = {}
+    seat_materials = {}
     for role in ("body", "evidence", "brief"):
         rel = f"sota/{stage}-{role}.md"
-        if inlined is not None and rel not in inlined:
+        if rel not in inlined:
             continue
         try:
             text = safe_read(wd, *split_rel(rel), errors="strict")
@@ -10842,22 +10878,8 @@ def capture_material_snapshot(wd, topic, stage, run_id, archive_root, prompt=Non
         content = _sanitize_dispatch_prompt_text(text).strip()
         if not prompt_text or not content or content not in prompt_text:
             continue
-        materials[rel] = {"sha256": _sha256_text(text), "role": role}
-    manuscript = None
-    report_rel = resolve_stage_report_file(wd, stage, None)
-    if report_rel:
-        try:
-            report_text = safe_read(wd, *split_rel(report_rel), errors="strict")
-        except Exception:
-            report_text = None
-        if report_text is not None:
-            manuscript = {"path": report_rel, "sha256": _sha256_text(report_text)}
-    record = {
-        "version": MATERIAL_SNAPSHOT_VERSION, "stage": stage, "runId": run_id,
-        "archiveRoot": list(root), "materials": materials, "manuscript": manuscript,
-        "inlineContextKnown": bool(args_present), "inlined": sorted(inlined),
-        "capturedAt": now_iso(),
-    }
+        seat_materials[rel] = {"sha256": _sha256_text(text), "role": role}
+    current_manuscript = _read_current_manuscript_snapshot(wd, stage)
     try:
         path = _private_state_path("material-snapshots", topic)
         try:
@@ -10867,18 +10889,84 @@ def capture_material_snapshot(wd, topic, stage, run_id, archive_root, prompt=Non
         if (not isinstance(data, dict) or data.get("version") != MATERIAL_SNAPSHOT_VERSION
                 or data.get("topicKey") != _topic_key(topic) or not isinstance(data.get("snapshots"), dict)):
             data = {"version": MATERIAL_SNAPSHOT_VERSION, "topicKey": _topic_key(topic), "snapshots": {}}
-        data["snapshots"][f"{stage}|{run_id}"] = record
+        key = f"{stage}|{run_id}"
+        existing = data["snapshots"].get(key)
+        if (not isinstance(existing, dict) or existing.get("version") != MATERIAL_SNAPSHOT_VERSION
+                or existing.get("stage") != stage or existing.get("runId") != run_id
+                or existing.get("archiveRoot") != list(root)
+                or not isinstance(existing.get("seats"), dict)):
+            existing = None
+        if existing is None:
+            record = {
+                "version": MATERIAL_SNAPSHOT_VERSION, "stage": stage, "runId": run_id,
+                "archiveRoot": list(root), "manuscript": None, "materials": {},
+                "seats": {}, "capturedAt": now_iso(),
+            }
+        else:
+            record = json.loads(json.dumps(existing, ensure_ascii=False))
+            record["seats"] = {
+                sid: {
+                    "seatId": sid,
+                    "materials": (_clean_material_entries(item.get("materials")) or {}),
+                    "inlined": item.get("inlined") if isinstance(item.get("inlined"), list) else [],
+                    "inlineContextKnown": bool(item.get("inlineContextKnown")),
+                    "capturedAt": item.get("capturedAt") if isinstance(item.get("capturedAt"), str) else now_iso(),
+                }
+                for sid, item in record["seats"].items() if isinstance(sid, str) and isinstance(item, dict)
+            }
+            record["materials"] = _clean_material_entries(record.get("materials")) or {}
+            record["manuscript"] = _clean_manuscript_snapshot(record.get("manuscript"))
+        had_seats = bool(record["seats"])
+        bound_rels = set(record["materials"].keys())
+        for item in record["seats"].values():
+            bound_rels.update(item.get("materials", {}).keys())
+        for rel in bound_rels:
+            try:
+                current_sha = _sha256_text(safe_read(wd, *split_rel(rel), errors="strict"))
+            except Exception:
+                current_sha = None
+            stored_shas = set()
+            if rel in record["materials"]:
+                stored_shas.add(record["materials"][rel]["sha256"])
+            for item in record["seats"].values():
+                if rel in item.get("materials", {}):
+                    stored_shas.add(item["materials"][rel]["sha256"])
+            if current_sha is None or any(sha != current_sha for sha in stored_shas):
+                # 磁盘版本在席位间发生漂移/缺失：该材料从所有席位绑定移除，不允许作为证据。
+                seat_materials.pop(rel, None)
+                record["materials"].pop(rel, None)
+                for item in record["seats"].values():
+                    item.get("materials", {}).pop(rel, None)
+        if not had_seats:
+            record["manuscript"] = current_manuscript
+        elif record["manuscript"] != current_manuscript:
+            record["manuscript"] = None
+        if not had_seats:
+            record["materials"] = json.loads(json.dumps(seat_materials, ensure_ascii=False))
+        else:
+            record["materials"] = {
+                rel: dict(entry) for rel, entry in (record.get("materials") or {}).items()
+                if isinstance(seat_materials.get(rel), dict)
+                and seat_materials[rel].get("sha256") == entry.get("sha256")
+            }
+        record["seats"][seat_id] = {
+            "seatId": seat_id, "materials": seat_materials,
+            "inlined": sorted(inlined), "inlineContextKnown": bool(args_present),
+            "capturedAt": now_iso(),
+        }
+        record["capturedAt"] = now_iso()
+        data["snapshots"][key] = record
         keys = list(data["snapshots"].keys())
         if len(keys) > MATERIAL_SNAPSHOT_MAX_RECORDS:
-            for key in keys[:len(keys) - MATERIAL_SNAPSHOT_MAX_RECORDS]:
-                data["snapshots"].pop(key, None)
+            for old_key in keys[:len(keys) - MATERIAL_SNAPSHOT_MAX_RECORDS]:
+                data["snapshots"].pop(old_key, None)
         _write_private_json_atomic(path, data)
         return record
     except Exception:
         return None
 
 
-def load_material_snapshot(topic, stage, run_id=None, archive_root=None):
+def load_material_snapshot(topic, stage, run_id=None, archive_root=None, seat_id=None):
     if not isinstance(topic, dict) or topic.get("id") is None or not topic.get("publicId"):
         return None
     try:
@@ -10901,35 +10989,43 @@ def load_material_snapshot(topic, stage, run_id=None, archive_root=None):
         match = record
     if not isinstance(match, dict):
         return None
-    materials = match.get("materials")
-    if not isinstance(materials, dict):
+    seats_raw = match.get("seats") if isinstance(match.get("seats"), dict) else {}
+    clean_seats = {}
+    for sid, item in seats_raw.items():
+        if not isinstance(sid, str) or not isinstance(item, dict):
+            return None
+        mats = _clean_material_entries(item.get("materials"))
+        if mats is None:
+            return None
+        clean_seats[sid] = {
+            "materials": mats,
+            "inlined": item.get("inlined") if isinstance(item.get("inlined"), list) else None,
+            "inlineContextKnown": bool(item.get("inlineContextKnown")),
+        }
+    shared_materials = _clean_material_entries(match.get("materials"))
+    if shared_materials is None:
         return None
-    clean_materials = {}
-    for rel, entry in materials.items():
-        if (not isinstance(rel, str) or not isinstance(entry, dict)
-                or not isinstance(entry.get("sha256"), str)
-                or not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])):
-            return None
-        clean_materials[rel] = {"sha256": entry["sha256"], "role": entry.get("role")}
-    manuscript = match.get("manuscript")
-    if manuscript is not None:
-        if (not isinstance(manuscript, dict) or not isinstance(manuscript.get("path"), str)
-                or not isinstance(manuscript.get("sha256"), str)
-                or not re.fullmatch(r"[0-9a-f]{64}", manuscript["sha256"])):
-            return None
-        manuscript = {"path": manuscript["path"], "sha256": manuscript["sha256"]}
-    return {
+    manuscript = _clean_manuscript_snapshot(match.get("manuscript"))
+    if match.get("manuscript") is not None and manuscript is None:
+        return None
+    base = {
         "stage": stage, "runId": match.get("runId"), "archiveRoot": list(match.get("archiveRoot") or []),
-        "materials": clean_materials, "manuscript": manuscript,
-        "inlineContextKnown": bool(match.get("inlineContextKnown")),
-        "inlined": match.get("inlined") if isinstance(match.get("inlined"), list) else None,
+        "manuscript": manuscript, "sharedMaterials": shared_materials,
     }
+    if seat_id is not None:
+        seat = clean_seats.get(seat_id)
+        if seat is None:
+            return None
+        return {**base, "seatId": seat_id, "materials": seat["materials"],
+                "inlined": seat["inlined"], "inlineContextKnown": seat["inlineContextKnown"]}
+    return {**base, "materials": shared_materials}
 
 
-def _material_binding_for(wd, topic, stage, control, archive_root):
+def _material_binding_for(wd, topic, stage, control, archive_root, seat_id=None):
     if control is None or not isinstance(getattr(control, "run_id", None), str):
         return None
-    return load_material_snapshot(topic, stage, run_id=control.run_id, archive_root=archive_root)
+    return load_material_snapshot(topic, stage, run_id=control.run_id,
+                                  archive_root=archive_root, seat_id=seat_id)
 
 
 def _read_blocking_material(wd, stage, result, item, role, binding=None):
@@ -11428,33 +11524,38 @@ def _material_text_from(value):
 
 def _strip_quote_locator(quote, anchor_id=None):
     text = str(quote or "").strip()
-    if valid_claim_anchor_id(anchor_id or "") and text.count(anchor_id) == 1:
-        text = text.replace(anchor_id, " ", 1)
-    for pattern in (
-        r"^(?:条款|附录|证据|条目)\s*[A-Za-z]{0,16}[-_.]?\d+(?:[._/-]\d+)*[A-Za-z]?(?:[条款项])?\s*",
-        r"^第[一二三四五六七八九十百千零〇0-9]+[条章节项款](?:第[一二三四五六七八九十百千零〇0-9]+[款项目])?\s*",
-    ):
-        text = re.sub(pattern, "", text, count=1)
+    if valid_claim_anchor_id(anchor_id or ""):
+        aid = anchor_id.strip()
+        # 先剥离“条款/附录/证据/条目 + 编号”的完整定位前缀（含句中），再清理残留独立编号。
+        text = re.sub(r"(?:条款|附录|证据|条目)\s*" + re.escape(aid) + r"\s*", " ", text)
+        text = re.sub(r"(?<![A-Za-z0-9])" + re.escape(aid) + r"(?![A-Za-z0-9])\s*", " ", text)
+    text = re.sub(
+        r"(?:条款|附录|证据|条目)\s*[A-Za-z]{0,16}[-_.]?\d+(?:[._/-]\d+)*[A-Za-z]?(?:[条款项])?\s*",
+        " ", text)
+    text = re.sub(
+        r"第[一二三四五六七八九十百千零〇0-9]+[条章节项款](?:第[一二三四五六七八九十百千零〇0-9]+[款项目])?\s*",
+        " ", text)
     return text
 
 
+def _claim_edit_core(quote, anchor_id=None):
+    key = _claim_atom_key(_strip_quote_locator(quote, anchor_id))
+    key = key.replace("：", "").replace(":", "")
+    key = re.sub(r"[0-9０-９]+(?:\.[0-9０-９]+)?%?", "", key)
+    return re.sub(r"[和与及或]", "", key)
+
+
 def _quote_local_edit_compatible(parent_quote, current_quote, anchor_id=None):
-    """不同引文仅在开头主体保持显著连续前缀的局部修改下可视为同一论断；整题替换保守拒绝。"""
-    p_key = _claim_atom_key(_strip_quote_locator(parent_quote, anchor_id))
-    c_key = _claim_atom_key(_strip_quote_locator(current_quote, anchor_id))
+    """仅当去定位并忽略数值/连接词后的论断主体完整保留于另一引文时视为同一论断；
+    不以公共前缀/相似度比例放行，整句或整行换成另一论断保守拒绝。"""
+    p_key = _claim_edit_core(parent_quote, anchor_id)
+    c_key = _claim_edit_core(current_quote, anchor_id)
     if not p_key or not c_key:
         return False
     if p_key == c_key:
         return True
-    shorter = min(len(p_key), len(c_key))
-    if shorter < 2:
-        return False
-    prefix = 0
-    for left, right in zip(p_key, c_key):
-        if left != right:
-            break
-        prefix += 1
-    return prefix >= 2 and prefix * 2 >= shorter
+    shorter, longer = (p_key, c_key) if len(p_key) <= len(c_key) else (c_key, p_key)
+    return len(shorter) >= 2 and shorter in longer
 
 
 def _quote_claim_compatible(parent_span, parent_quote, current_span, current_quote, anchor_id=None):
@@ -11768,7 +11869,21 @@ class StrongBlockerTracker:
         self.trust_cache = {}
         self.formal_valid = _formal_review_valid(verdict)
         self.material_binding = _material_binding_for(wd, topic, stage, control, self.archive_parts)
-        self.manuscript = manuscript_snapshot(wd, stage, result, self.material_binding)
+        self._seat_binding_cache = {}
+        manuscript_binding = self.material_binding
+        if self.control is not None and not isinstance(manuscript_binding, dict):
+            # 可信派发轮次缺少私有绑定/写盘异常时不得回退读取可写工作区文件。
+            manuscript_binding = {}
+        self.manuscript = manuscript_snapshot(wd, stage, result, manuscript_binding)
+
+    def _seat_binding(self, row):
+        sid = row.get("id") if isinstance(row, dict) else None
+        if not isinstance(sid, str) or not sid:
+            return None
+        if sid not in self._seat_binding_cache:
+            self._seat_binding_cache[sid] = _material_binding_for(
+                self.wd, self.topic, self.stage, self.control, self.archive_parts, seat_id=sid)
+        return self._seat_binding_cache[sid]
 
     def _trust_for(self, row):
         key = (row["seat"], row["seatIndex"])
@@ -12039,7 +12154,7 @@ class StrongBlockerTracker:
         phase = _blocking_phase(item, row, self.verdict)
         observation = _build_blocking_observation(
             self.wd, self.stage, self.result, item, row, phase, self.verdict, self.run_bases,
-            supplemental=False, material_binding=self.material_binding)
+            supplemental=False, material_binding=self._seat_binding(row))
         observation["_index"] = index
         return observation, row
 
@@ -12112,7 +12227,7 @@ class StrongBlockerTracker:
                 phase = _blocking_phase(item, row, self.verdict)
                 observation = _build_blocking_observation(
                     self.wd, self.stage, self.result, item, row, phase, self.verdict, self.run_bases,
-                    supplemental=True, material_binding=self.material_binding)
+                    supplemental=True, material_binding=None)
             except Exception as exc:  # noqa: BLE001
                 ledger.setdefault("trackingGaps", []).append({
                     "reason": "supplement_invalid", "stage": self.stage, "index": index,
@@ -15040,9 +15155,6 @@ def build_r4_attempt_candidate(topic, wd, stage, result, verdict, raw_blocking, 
         manifest = _r4_formal_manifest(wd, archive_parts, verdict, model_config)
         if manifest is None:
             return None
-        material_binding = _material_binding_for(wd, topic, stage, control, archive_parts)
-        if material_binding is None:
-            return None
         archive_digest = manifest["digest"]
         # 按白名单拷贝判定，绝不携带 synthesis/summary 等私有或非协议对象。
         v = json.loads(json.dumps({key: verdict[key] for key in _R4_ATTEMPT_VERDICT_KEYS if key in verdict},
@@ -15245,9 +15357,11 @@ def build_r4_attempt_candidate(topic, wd, stage, result, verdict, raw_blocking, 
             if req_conflict:
                 return None
             try:
+                seat_binding = _material_binding_for(
+                    wd, topic, stage, control, archive_parts, seat_id=row["id"])
                 obs = _build_blocking_observation(
                     wd, stage, result, raw, row, phase, verdict, run_bases,
-                    supplemental=False, material_binding=material_binding)
+                    supplemental=False, material_binding=seat_binding)
             except Exception:
                 return None
             if not isinstance(obs, dict) or obs.get("evidenceQuality") != "verified":
@@ -15755,7 +15869,6 @@ class CouncilDispatch:
         self.closed = False
         self.artifacts = {}
         self.verdict = None
-        self._material_snapshot_captured = False
         self.lock = threading.Lock()
 
     def request(self, action, payload):
@@ -15785,14 +15898,6 @@ class CouncilDispatch:
                 raise RuntimeError("Council 未取得已冻结的务虚表决模式")
             self.archive = archive
             if action == "dispatch":
-                if not self._material_snapshot_captured:
-                    try:
-                        capture_material_snapshot(
-                            self.wd, getattr(self.worker, "topic", None), self.stage,
-                            self.run_id, tuple(parts), prompt=payload.get("prompt"))
-                    except Exception:
-                        pass
-                    self._material_snapshot_captured = True
                 return self.dispatch(payload)
             return self.verify(payload, parts)
 
@@ -15865,6 +15970,14 @@ class CouncilDispatch:
         if type(requested_timeout) is not int or not 0 < requested_timeout <= limit:
             raise ValueError("席位超时必须在冻结项目预算内")
         timeout = requested_timeout
+        if phase == "independent-advice":
+            try:
+                archive_parts = tuple(self.archive.relative_to(self.wd).parts) if self.archive else None
+                record_dispatch_material_snapshot(
+                    self.wd, getattr(self.worker, "topic", None), self.stage,
+                    self.run_id, archive_parts, sid, prompt)
+            except Exception:
+                pass
         proxy = self.worker.proxy
         call_id = secrets.token_hex(16)
         token = proxy.issue_token(self.topic, self.generation, self.lease, self.stage, self.attempt,
