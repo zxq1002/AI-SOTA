@@ -2553,6 +2553,8 @@ class ReviewBlockingRegressionTests(TrackingBase):
             r2, v2, c2 = self.make_full_round(f"r4-lp2-{label}")
             l2 = self.run_tracker(r2, v2, c2, [item(new_quote, continuation_id=bid)])
             self.assertEqual(l2["items"][0]["history"], before, label)
+            self.assertEqual(l2["items"][0]["autoFailures"], 0, label)
+            self.assertEqual(l2["items"][0]["consecutiveFailures"], 0, label)
             self.assertEqual(l2["items"][-1]["linkStatus"], "conflict", label)
             self.assertEqual(l2["items"][-1]["conflictReason"], "disjoint_claim_span_or_anchor", label)
             r3, v3, c3 = self.make_full_round(f"r4-lp3-{label}", verdict_extra=approve,
@@ -2565,6 +2567,7 @@ class ReviewBlockingRegressionTests(TrackingBase):
                                                     reopen_reason="new_evidence")])
             self.assertEqual(l4["items"][0]["currentStatus"], "RESOLVED", label)
             self.assertEqual(l4["items"][0]["reopenCount"], 0, label)
+            self.assertEqual(l4["items"][0]["autoFailures"], 0, label)
             self.assertEqual(l4["items"][-1]["linkStatus"], "conflict", label)
             self.assertEqual(l4["items"][-1]["conflictReason"], "disjoint_claim_span_or_anchor", label)
         run_case("long-prefix-anchor", long_parent, long_new,
@@ -2589,6 +2592,23 @@ class ReviewBlockingRegressionTests(TrackingBase):
         run_case("p95-p99-no-anchor", p95_parent, p95_new,
                  "条款 C-03 请求延迟 P95 阈值为 80 ms。",
                  "条款 C-03 请求延迟 P99 阈值为 95 ms。", None, target_object="请求延迟")
+        run_case("short-quote-anchor", p95_parent, p95_new,
+                 "请求延迟", "请求延迟", "C-03", target_object="请求延迟")
+        run_case("short-quote-no-anchor", p95_parent, p95_new,
+                 "请求延迟", "请求延迟", None, target_object="请求延迟")
+        cn_parent = "# 合成报告\n## 条款\n条款 C-03 请求延迟第95百分位阈值为 80 ms。\n"
+        cn_new = "# 合成报告\n## 条款\n条款 C-03 请求延迟第99百分位阈值为 95 ms。\n"
+        run_case("cn-percentile-anchor", cn_parent, cn_new,
+                 "条款 C-03 请求延迟第95百分位阈值为 80 ms。",
+                 "条款 C-03 请求延迟第99百分位阈值为 95 ms。", "C-03", target_object="请求延迟")
+        run_case("cn-percentile-no-anchor", cn_parent, cn_new,
+                 "条款 C-03 请求延迟第95百分位阈值为 80 ms。",
+                 "条款 C-03 请求延迟第99百分位阈值为 95 ms。", None, target_object="请求延迟")
+        cn_fenwei_parent = "# 合成报告\n## 条款\n条款 C-03 请求延迟 95 分位阈值为 80 ms。\n"
+        cn_fenwei_new = "# 合成报告\n## 条款\n条款 C-03 请求延迟 99 分位阈值为 95 ms。\n"
+        run_case("cn-fenwei-anchor", cn_fenwei_parent, cn_fenwei_new,
+                 "条款 C-03 请求延迟 95 分位阈值为 80 ms。",
+                 "条款 C-03 请求延迟 99 分位阈值为 95 ms。", "C-03", target_object="请求延迟")
 
     def test_quote_front_qualifier_and_value_revision_continue(self):
         worker.strong_blocker_ledger_path(self.topic).unlink(missing_ok=True)

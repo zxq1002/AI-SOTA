@@ -11547,20 +11547,25 @@ def _strip_quote_locator(quote, anchor_id=None):
 
 
 def _claim_edit_core(quote, anchor_id=None):
-    key = _claim_atom_key(_strip_quote_locator(quote, anchor_id))
-    key = key.replace("：", "").replace(":", "")
-    kept = []
-    for part in re.findall(r"[a-z0-9]+|[^a-z0-9]+", key):
-        # 保留 P95 / ISO27001 等字母前缀标识中的数字，只忽略独立数值（阈值/百分比/时长等）。
-        if re.fullmatch(r"[a-z][a-z0-9]*[0-9][a-z0-9]*", part):
-            kept.append(part)
-        else:
-            kept.append(re.sub(r"[0-9]+", "", part))
-    return re.sub(r"[和与及或]", "", "".join(kept))
+    raw = _normalize_claim_text(_strip_quote_locator(quote, anchor_id))
+    # 中文百分位/英文序数指标中的数字属于指标身份，转为字母前缀标识后参与核心文本。
+    raw = re.sub(r"(\d+)(\s*)(?=(?:百分位数|百分位|分位))",
+                 lambda m: "pct" + m.group(1) + m.group(2), raw)
+    raw = re.sub(r"(\d+)(st|nd|rd|th)\b", r"pct\1\2", raw)
+    tokens = []
+    for match in re.finditer(r"[a-z][a-z0-9]*|\d+(?:\.\d+)?|[\u4e00-\u9fff]", raw):
+        token = match.group(0)
+        if re.fullmatch(r"\d+(?:\.\d+)?", token):
+            # 独立数值（阈值、百分比、时长等）允许修订变化。
+            continue
+        if token in ("和", "与", "及", "或"):
+            continue
+        tokens.append(token)
+    return "|".join(tokens)
 
 
 def _quote_local_edit_compatible(parent_quote, current_quote, anchor_id=None):
-    """仅当去定位并忽略数值/连接词后的论断主体完整保留于另一引文时视为同一论断；
+    """仅当去定位并保留指标标识数字、忽略独立数值与连接词后的论断主体完整保留于另一引文时视为同一论断；
     不以公共前缀/相似度比例放行，整句或整行换成另一论断保守拒绝。"""
     p_key = _claim_edit_core(parent_quote, anchor_id)
     c_key = _claim_edit_core(current_quote, anchor_id)
@@ -11569,7 +11574,7 @@ def _quote_local_edit_compatible(parent_quote, current_quote, anchor_id=None):
     if p_key == c_key:
         return True
     shorter, longer = (p_key, c_key) if len(p_key) <= len(c_key) else (c_key, p_key)
-    return len(shorter) >= 2 and shorter in longer
+    return f"|{shorter}|" in f"|{longer}|"
 
 
 def _quote_claim_compatible(parent_span, parent_quote, current_span, current_quote, anchor_id=None):
@@ -11583,7 +11588,10 @@ def _quote_claim_compatible(parent_span, parent_quote, current_span, current_quo
     if not parent_quote_k or not current_quote_k:
         return False
     if parent_quote_k == current_quote_k:
-        return True
+        if parent_span_k == current_span_k:
+            return True
+        # 引文只是重复出现的宽泛对象/短语时，必须同时核验其所属论断上下文一致。
+        return _quote_local_edit_compatible(parent_span, current_span, anchor_id)
     if not _quote_local_edit_compatible(parent_quote, current_quote, anchor_id):
         return False
     parent_whole = parent_quote_k == parent_span_k
@@ -11882,14 +11890,8 @@ class StrongBlockerTracker:
         self.attempt_id = None
         self.trust_cache = {}
         self.formal_valid = _formal_review_valid(verdict)
-        self.material_binding = _material_binding_for(wd, topic, stage, control, self.archive_parts)
         self._seat_binding_cache = {}
         self._seat_manuscript_cache = {}
-        manuscript_binding = self.material_binding
-        if self.control is not None and not isinstance(manuscript_binding, dict):
-            # 可信派发轮次缺少私有绑定/写盘异常时不得回退读取可写工作区文件。
-            manuscript_binding = {}
-        self.manuscript = manuscript_snapshot(wd, stage, result, manuscript_binding)
 
     def _seat_binding(self, row):
         sid = row.get("id") if isinstance(row, dict) else None
