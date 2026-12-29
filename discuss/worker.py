@@ -11570,15 +11570,34 @@ def _claim_edit_core(quote, anchor_id=None):
 
 def _quote_local_edit_compatible(parent_quote, current_quote, anchor_id=None):
     """仅当去定位并保留指标标识数字、忽略独立数值与连接词后的论断主体完整保留于另一引文时视为同一论断；
-    不以公共前缀/相似度比例放行，整句或整行换成另一论断保守拒绝。"""
-    p_key = _claim_edit_core(parent_quote, anchor_id)
-    c_key = _claim_edit_core(current_quote, anchor_id)
-    if not p_key or not c_key:
+    不以公共前缀/相似度比例放行，扩展引文若新增独立指标/断言标记或整句替换也保守拒绝。"""
+    p_tokens = _claim_edit_tokens(parent_quote, anchor_id)
+    c_tokens = _claim_edit_tokens(current_quote, anchor_id)
+    if not p_tokens or not c_tokens:
         return False
-    if p_key == c_key:
+    if p_tokens == c_tokens:
         return True
-    shorter, longer = (p_key, c_key) if len(p_key) <= len(c_key) else (c_key, p_key)
-    return f"|{shorter}|" in f"|{longer}|"
+    if len(p_tokens) <= len(c_tokens):
+        shorter_tokens, longer_tokens, shorter_raw_obj, longer_raw_obj = (
+            p_tokens, c_tokens, parent_quote, current_quote)
+    else:
+        shorter_tokens, longer_tokens, shorter_raw_obj, longer_raw_obj = (
+            c_tokens, p_tokens, current_quote, parent_quote)
+    occurrences = _token_occurrences(longer_tokens, shorter_tokens)
+    if len(occurrences) != 1:
+        return False
+    offset = occurrences[0]
+    extra_tokens = longer_tokens[:offset] + longer_tokens[offset + len(shorter_tokens):]
+    if any(re.fullmatch(r"[a-z][a-z0-9]*[0-9][a-z0-9]*", token) for token in extra_tokens):
+        return False
+    shorter_raw = _normalize_claim_text(_strip_quote_locator(shorter_raw_obj, anchor_id))
+    longer_raw = _normalize_claim_text(_strip_quote_locator(longer_raw_obj, anchor_id))
+    for marker in ("且", "另", "同时", "另外", "此外", "；", ";"):
+        if longer_raw.count(marker) > shorter_raw.count(marker):
+            return False
+    if longer_raw.count("。") > shorter_raw.count("。"):
+        return False
+    return True
 
 
 def _token_occurrences(seq, needle):

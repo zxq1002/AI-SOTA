@@ -2618,6 +2618,18 @@ class ReviewBlockingRegressionTests(TrackingBase):
                  "请求延迟", "请求延迟", None, target_object="请求延迟")
         run_case("added-claim-p95-to-p99-anchor", p95_parent, extended,
                  "请求延迟 P95", "请求延迟 P99", "C-03", target_object="请求延迟")
+        # 完整引文扩展同样不得把新增独立论断并入父项
+        run_case("full-quote-extension-anchor", p95_parent, extended,
+                 "条款 C-03 请求延迟 P95 阈值为 80 ms。",
+                 "条款 C-03 请求延迟 P95 阈值为 80 ms 且请求延迟 P99 阈值为 95 ms。",
+                 "C-03", target_object="请求延迟")
+        run_case("full-quote-extension-no-anchor", p95_parent, extended,
+                 "条款 C-03 请求延迟 P95 阈值为 80 ms。",
+                 "条款 C-03 请求延迟 P95 阈值为 80 ms 且请求延迟 P99 阈值为 95 ms。",
+                 None, target_object="请求延迟")
+        # 反向删减：父稿含 P95/P99、父引文为 P99，修订稿删除 P99 后新引文为宽泛短语
+        run_case("reverse-deletion-anchor", extended, p95_parent,
+                 "请求延迟 P99", "请求延迟", "C-03", target_object="请求延迟")
         cn_parent = "# 合成报告\n## 条款\n条款 C-03 请求延迟第95百分位阈值为 80 ms。\n"
         cn_new = "# 合成报告\n## 条款\n条款 C-03 请求延迟第99百分位阈值为 95 ms。\n"
         run_case("cn-percentile-anchor", cn_parent, cn_new,
