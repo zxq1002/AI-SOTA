@@ -11599,9 +11599,12 @@ def _quote_local_edit_compatible(parent_quote, current_quote, anchor_id=None):
     extra_tokens = extra_before + extra_after
     if any(re.fullmatch(r"[a-z][a-z0-9]*[0-9][a-z0-9]*", token) for token in extra_tokens):
         return False
-    if len(shorter_tokens) >= 2 and len(extra_tokens) >= 2:
+    if len(shorter_tokens) >= 2:
         shorter_pairs = {tuple(shorter_tokens[i:i + 2]) for i in range(len(shorter_tokens) - 1)}
-        extra_pairs = {tuple(extra_tokens[i:i + 2]) for i in range(len(extra_tokens) - 1)}
+        extra_pairs = set()
+        for side in (extra_before, extra_after):
+            if len(side) >= 2:
+                extra_pairs.update(tuple(side[i:i + 2]) for i in range(len(side) - 1))
         if shorter_pairs & extra_pairs:
             # 新增/删减部分重复使用原论断主体二元组，视为并列或独立的另一论断。
             return False
@@ -11625,6 +11628,14 @@ def _quote_local_edit_compatible(parent_quote, current_quote, anchor_id=None):
     def starts_qualifier(tokens):
         return any(tuple(tokens[:len(prefix)]) == prefix for prefix in qualifier_starts)
 
+    def prefix_clause_allowed(tokens):
+        if not tokens:
+            return True
+        if tokens[-1] in ("下", "时", "中", "内", "后", "前"):
+            return len(tokens) >= 2
+        return any(tuple(tokens[:len(prefix)]) == prefix for prefix in (
+            ("在",), ("根", "据"), ("依", "据"), ("按", "照"), ("对", "于"), ("针", "对")))
+
     def suffix_clause_allowed(tokens):
         if not tokens:
             return True
@@ -11636,9 +11647,12 @@ def _quote_local_edit_compatible(parent_quote, current_quote, anchor_id=None):
 
     comma_added = ((longer_raw.count("，") + longer_raw.count(","))
                    > (shorter_raw.count("，") + shorter_raw.count(",")))
-    if comma_added and extra_after and not suffix_clause_allowed(extra_after):
-        # 新增逗号并列从句只能是句首/句尾适用范围等限定；独立断言保守拒绝。
-        return False
+    if comma_added:
+        # 新增逗号并列从句只能是句首/句尾适用范围等限定；前后独立断言均保守拒绝。
+        if extra_before and not prefix_clause_allowed(extra_before):
+            return False
+        if extra_after and not suffix_clause_allowed(extra_after):
+            return False
     if extra_after and extra_after[0] == "并" and not suffix_clause_allowed(extra_after):
         return False
     return True

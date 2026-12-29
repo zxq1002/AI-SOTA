@@ -2668,6 +2668,16 @@ class ReviewBlockingRegressionTests(TrackingBase):
                 run_case(f"nonnumeric-shrink-{kind}-{suffix}", ext_text, default_parent,
                          nonnumeric_quotes[kind], "条款 C-03 默认阈值为 80%。",
                          anchor, target_object="阈值")
+        prefix_ext = "# 合成报告\n## 条款\n条款 C-03 上限由管理员配置，默认阈值为 80%。\n"
+        prefix_quote = "条款 C-03 上限由管理员配置，默认阈值为 80%。"
+        for anchor in ("C-03", None):
+            suffix = "anchor" if anchor else "no-anchor"
+            run_case(f"prefix-claim-ext-{suffix}", default_parent, prefix_ext,
+                     "条款 C-03 默认阈值为 80%。", prefix_quote,
+                     anchor, target_object="阈值")
+            run_case(f"prefix-claim-shrink-{suffix}", prefix_ext, default_parent,
+                     prefix_quote, "条款 C-03 默认阈值为 80%。",
+                     anchor, target_object="阈值")
         cn_parent = "# 合成报告\n## 条款\n条款 C-03 请求延迟第95百分位阈值为 80 ms。\n"
         cn_new = "# 合成报告\n## 条款\n条款 C-03 请求延迟第99百分位阈值为 95 ms。\n"
         run_case("cn-percentile-anchor", cn_parent, cn_new,
