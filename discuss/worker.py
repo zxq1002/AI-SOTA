@@ -11598,6 +11598,9 @@ def _quote_claim_compatible(parent_span, parent_quote, current_span, current_quo
     current_whole = current_quote_k == current_span_k
     if parent_whole or current_whole:
         return parent_whole and current_whole
+    # 引文不等且仅覆盖部分区间时，不能单凭词元包含和单从句位置映射，必须同时核验上下文。
+    if not _quote_local_edit_compatible(parent_span, current_span, anchor_id):
+        return False
     p_atoms = _claim_atom_units(parent_span)
     c_atoms = _claim_atom_units(current_span)
     p_keys = [_claim_atom_key(a) for a in p_atoms]
