@@ -2503,21 +2503,18 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
       const container = attempt[key];
       if (isPlainObject(container) && hasOwn(container, 'source')) sources.push(container.source);
     }
-    const flagIsTrue = (raw, names) => {
-      const f = fieldAlias(raw, names);
-      return f.present && !f.conflict && f.value === true;
-    };
+    // 准入一致性校验由 validateR4Evidence 负责；这里只提取历史排除信号，
+    // 任一受支持的别名显式为 true 或明示 final-review 即保守持久化（含别名冲突载荷）。
+    const anyAliasTrue = (raw, names) => names.some((name) => hasOwn(raw, name) && raw[name] === true);
+    const anyAliasFinalReview = (raw, names) => names.some((name) => hasOwn(raw, name) && raw[name] === 'final-review');
     return sources.some((raw) => {
       if (!isPlainObject(raw)) return false;
-      if (flagIsTrue(raw, ['previousFinalQueuedAt', 'hasPreviousFinalQueuedAt'])) return true;
-      if (flagIsTrue(raw, ['finalReview'])) return true;
-      if (flagIsTrue(raw, ['finalCouncilHit', 'final_council_hit'])) return true;
-      const topReview = fieldAlias(raw, ['reviewSource']);
-      if (!topReview.conflict && topReview.value === 'final-review') return true;
-      if (isPlainObject(raw.review)) {
-        const nestedReview = fieldAlias(raw.review, ['source']);
-        if (!nestedReview.conflict && nestedReview.value === 'final-review') return true;
-      }
+      if (anyAliasTrue(raw, ['previousFinalQueuedAt', 'hasPreviousFinalQueuedAt'])) return true;
+      if (raw.finalReview === true) return true;
+      if (anyAliasTrue(raw, ['finalCouncilHit', 'final_council_hit'])) return true;
+      if (anyAliasFinalReview(raw, ['kind', 'sourceKind'])) return true;
+      if (raw.reviewSource === 'final-review') return true;
+      if (isPlainObject(raw.review) && raw.review.source === 'final-review') return true;
       return false;
     });
   }

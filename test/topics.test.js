@@ -2865,6 +2865,31 @@ test('第四轮自动续修：r4Attempt.source 终审信号持久化为 review-b
     ['evidence.source.finalCouncilHit', (a) => {
       a.evidence.source = { ...structuredClone(r4Fixture.source), finalCouncilHit: true };
     }],
+    ['finalCouncilHit 与别名冲突（保留 false 追加 true）', (a) => {
+      a.source.finalCouncilHit = false;
+      a.source.final_council_hit = true;
+    }],
+    ['finalCouncilHit 反向别名冲突', (a) => {
+      a.source.finalCouncilHit = true;
+      a.source.final_council_hit = false;
+    }],
+    ['previousFinalQueuedAt 与别名冲突（保留 false 追加 true）', (a) => {
+      a.source.previousFinalQueuedAt = false;
+      a.source.hasPreviousFinalQueuedAt = true;
+    }],
+    ['previousFinalQueuedAt 反向别名冲突', (a) => {
+      a.source.previousFinalQueuedAt = true;
+      a.source.hasPreviousFinalQueuedAt = false;
+    }],
+    ['kind=final-review', (a) => { a.source.kind = 'final-review'; }],
+    ['sourceKind=final-review', (a) => {
+      delete a.source.kind;
+      a.source.sourceKind = 'final-review';
+    }],
+    ['reviewSource 与嵌套 review.source 冲突', (a) => {
+      a.source.reviewSource = 'other';
+      a.source.review = { source: 'final-review' };
+    }],
   ];
   const pids = cases.map((_, i) => `p-attempt-final-${i}`);
   const { app, db } = await makeAutoApp(pids);
