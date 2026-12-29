@@ -11546,7 +11546,7 @@ def _strip_quote_locator(quote, anchor_id=None):
     return text
 
 
-def _claim_edit_core(quote, anchor_id=None):
+def _claim_edit_tokens(quote, anchor_id=None):
     raw = _normalize_claim_text(_strip_quote_locator(quote, anchor_id))
     # 中文百分位/英文序数指标中的数字属于指标身份，转为字母前缀标识后参与核心文本。
     raw = re.sub(r"(\d+)(\s*)(?=(?:百分位数|百分位|分位))",
@@ -11561,7 +11561,11 @@ def _claim_edit_core(quote, anchor_id=None):
         if token in ("和", "与", "及", "或"):
             continue
         tokens.append(token)
-    return "|".join(tokens)
+    return tokens
+
+
+def _claim_edit_core(quote, anchor_id=None):
+    return "|".join(_claim_edit_tokens(quote, anchor_id))
 
 
 def _quote_local_edit_compatible(parent_quote, current_quote, anchor_id=None):
@@ -11577,6 +11581,52 @@ def _quote_local_edit_compatible(parent_quote, current_quote, anchor_id=None):
     return f"|{shorter}|" in f"|{longer}|"
 
 
+def _token_occurrences(seq, needle):
+    if not needle or len(needle) > len(seq):
+        return []
+    n = len(needle)
+    return [index for index in range(len(seq) - n + 1) if seq[index:index + n] == needle]
+
+
+def _partial_quote_context_mapped(parent_span, parent_quote, current_span, current_quote, anchor_id=None):
+    """部分引文必须能在跨版本保留的上下文词元中唯一映射到对应引文区间，不能落入新增独立论断。"""
+    p_tokens = _claim_edit_tokens(parent_span, anchor_id)
+    c_tokens = _claim_edit_tokens(current_span, anchor_id)
+    pq_tokens = _claim_edit_tokens(parent_quote, anchor_id)
+    cq_tokens = _claim_edit_tokens(current_quote, anchor_id)
+    if not p_tokens or not c_tokens or not pq_tokens or not cq_tokens:
+        return False
+    pq_occ = _token_occurrences(p_tokens, pq_tokens)
+    cq_occ = _token_occurrences(c_tokens, cq_tokens)
+    if len(pq_occ) != 1 or len(cq_occ) != 1:
+        return False
+    pq_start, pq_end = pq_occ[0], pq_occ[0] + len(pq_tokens)
+    cq_start, cq_end = cq_occ[0], cq_occ[0] + len(cq_tokens)
+
+    def overlaps(a_start, a_end, b_start, b_end):
+        return a_start < b_end and b_start < a_end
+
+    p_in_c = _token_occurrences(c_tokens, p_tokens)
+    if len(p_in_c) == 1:
+        offset = p_in_c[0]
+        preserved_start, preserved_end = offset, offset + len(p_tokens)
+        if not (preserved_start <= cq_start and cq_end <= preserved_end):
+            return False
+        mapped_pq = (offset + pq_start, offset + pq_end)
+        return overlaps(mapped_pq[0], mapped_pq[1], cq_start, cq_end)
+    if len(p_in_c) > 1:
+        return False
+    c_in_p = _token_occurrences(p_tokens, c_tokens)
+    if len(c_in_p) != 1:
+        return False
+    offset = c_in_p[0]
+    preserved_start, preserved_end = offset, offset + len(c_tokens)
+    if not (preserved_start <= pq_start and pq_end <= preserved_end):
+        return False
+    mapped_cq = (offset + cq_start, offset + cq_end)
+    return overlaps(pq_start, pq_end, mapped_cq[0], mapped_cq[1])
+
+
 def _quote_claim_compatible(parent_span, parent_quote, current_span, current_quote, anchor_id=None):
     """同一句/段可含并列论断时，具体引文必须唯一绑定到同一从句原子或整段文本。"""
     if not parent_span or not current_span or not parent_quote or not current_quote:
@@ -11590,16 +11640,18 @@ def _quote_claim_compatible(parent_span, parent_quote, current_span, current_quo
     if parent_quote_k == current_quote_k:
         if parent_span_k == current_span_k:
             return True
-        # 引文只是重复出现的宽泛对象/短语时，必须同时核验其所属论断上下文一致。
-        return _quote_local_edit_compatible(parent_span, current_span, anchor_id)
+        # 引文只是重复出现的宽泛对象/短语时，必须核验其所属上下文及在上下文中的唯一映射位置。
+        return _partial_quote_context_mapped(
+            parent_span, parent_quote, current_span, current_quote, anchor_id)
     if not _quote_local_edit_compatible(parent_quote, current_quote, anchor_id):
         return False
     parent_whole = parent_quote_k == parent_span_k
     current_whole = current_quote_k == current_span_k
     if parent_whole or current_whole:
         return parent_whole and current_whole
-    # 引文不等且仅覆盖部分区间时，不能单凭词元包含和单从句位置映射，必须同时核验上下文。
-    if not _quote_local_edit_compatible(parent_span, current_span, anchor_id):
+    # 引文不等且仅覆盖部分区间时，不能单凭词元包含和单从句位置映射，必须核验唯一上下文映射。
+    if not _partial_quote_context_mapped(
+            parent_span, parent_quote, current_span, current_quote, anchor_id):
         return False
     p_atoms = _claim_atom_units(parent_span)
     c_atoms = _claim_atom_units(current_span)

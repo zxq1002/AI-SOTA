@@ -2551,7 +2551,9 @@ class ReviewBlockingRegressionTests(TrackingBase):
             before = copy.deepcopy(ledger["items"][0]["history"])
             self.set_report(new_text)
             r2, v2, c2 = self.make_full_round(f"r4-lp2-{label}")
-            l2 = self.run_tracker(r2, v2, c2, [item(new_quote, continuation_id=bid)])
+            l2 = self.run_tracker(
+                r2, v2, c2, [item(new_quote, continuation_id=bid)],
+                revision_context={"executionMode": "auto", "revisionExecuted": True})
             self.assertEqual(l2["items"][0]["history"], before, label)
             self.assertEqual(l2["items"][0]["autoFailures"], 0, label)
             self.assertEqual(l2["items"][0]["consecutiveFailures"], 0, label)
@@ -2604,6 +2606,18 @@ class ReviewBlockingRegressionTests(TrackingBase):
                  "请求延迟 P95", "请求延迟", "C-03", target_object="请求延迟")
         run_case("partial-quote-reverse-no-anchor", p95_parent, p95_new,
                  "请求延迟 P95", "请求延迟", None, target_object="请求延迟")
+        extended = ("# 合成报告\n## 条款\n"
+                    "条款 C-03 请求延迟 P95 阈值为 80 ms 且请求延迟 P99 阈值为 95 ms。\n")
+        run_case("added-claim-partial-anchor", p95_parent, extended,
+                 "请求延迟", "请求延迟 P99", "C-03", target_object="请求延迟")
+        run_case("added-claim-partial-no-anchor", p95_parent, extended,
+                 "请求延迟", "请求延迟 P99", None, target_object="请求延迟")
+        run_case("added-claim-short-same-anchor", p95_parent, extended,
+                 "请求延迟", "请求延迟", "C-03", target_object="请求延迟")
+        run_case("added-claim-short-same-no-anchor", p95_parent, extended,
+                 "请求延迟", "请求延迟", None, target_object="请求延迟")
+        run_case("added-claim-p95-to-p99-anchor", p95_parent, extended,
+                 "请求延迟 P95", "请求延迟 P99", "C-03", target_object="请求延迟")
         cn_parent = "# 合成报告\n## 条款\n条款 C-03 请求延迟第95百分位阈值为 80 ms。\n"
         cn_new = "# 合成报告\n## 条款\n条款 C-03 请求延迟第99百分位阈值为 95 ms。\n"
         run_case("cn-percentile-anchor", cn_parent, cn_new,
