@@ -10819,8 +10819,8 @@ def capture_material_snapshot(wd, topic, stage, run_id, archive_root):
         return None
     root = tuple(archive_root)
     args_present, context_paths = _context_paths_from_archive(wd, root)
-    # 归档参数文件存在却不可解析时按“未证明内联”处理，不退回磁盘上任意文件。
-    inlined = context_paths if args_present else None
+    # 无法证明实际内联（args 缺失或不可解析）时不得退回磁盘上任意文件，按未内联处理。
+    inlined = context_paths if args_present else set()
     materials = {}
     for role in ("body", "evidence", "brief"):
         rel = f"sota/{stage}-{role}.md"
@@ -10843,7 +10843,7 @@ def capture_material_snapshot(wd, topic, stage, run_id, archive_root):
     record = {
         "version": MATERIAL_SNAPSHOT_VERSION, "stage": stage, "runId": run_id,
         "archiveRoot": list(root), "materials": materials, "manuscript": manuscript,
-        "inlineContextKnown": inlined is not None, "inlined": sorted(inlined) if inlined is not None else None,
+        "inlineContextKnown": bool(args_present), "inlined": sorted(inlined),
         "capturedAt": now_iso(),
     }
     try:
@@ -21168,8 +21168,11 @@ class Worker:
         if not isinstance(pending, dict):
             raise RuntimeError("第四轮待提交记录格式无效")
         raw_stages = pending.get("invalidateStages")
+        if raw_stages is None:
+            # 兼容此前版本已落盘的待提交记录：当时同样在 r4 门禁阻断后冻结。
+            raw_stages = sorted(stages_from("r4"))
         if not isinstance(raw_stages, list):
-            raise RuntimeError("第四轮待提交记录缺少阶段失效清单")
+            raise RuntimeError("第四轮待提交记录阶段失效清单无效")
         valid_keys = {key for key, _, _ in STAGES}
         invalidate = {name for name in raw_stages if isinstance(name, str) and name in valid_keys}
         if len(invalidate) != len(raw_stages) or not invalidate:
