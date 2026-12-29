@@ -10,6 +10,7 @@ import { computeConfigDigest, RUNNER_TYPES, inferOrigin } from './discussion-mod
 import { readDiscussionMaintenanceGate } from '../lib/discussion-maintenance.js';
 import { countReportBodyWords, validReportBodyMaxWords, REPORT_BODY_DEFAULT, REPORT_BODY_USER_MAX, REPORT_BODY_ADMIN_MAX } from '../lib/report-length.js';
 import { inspectMarkdownInlineImages } from '../lib/inline-images.js';
+import { validatePreResearchInput } from '../lib/pre-research.js';
 
 function reportBodyLimit(value, max = REPORT_BODY_ADMIN_MAX) {
   if (!validReportBodyMaxWords(value, max)) throw new UserError(`报告正文上限须为 1000～${max} 字的整数（附录不计）`);
@@ -1593,10 +1594,12 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
     };
   }
 
-  function approve(id, actor, { reportBodyMaxWords, reportType, runner, runnerOptions } = {}) {
+  function approve(id, actor, { reportBodyMaxWords, reportType, runner, runnerOptions, preResearchMode, preResearchContent } = {}) {
     return db.tx(() => {
       const cur = get(id);
       if (!cur) throw new UserError('议题不存在', 404);
+      // 预研校验在任何状态迁移之前：非讨论议题显式携参、未知模式或非法正文均不改变状态、不留下材料。
+      const pre = validatePreResearchInput({ kind: cur.kind, preResearchMode, preResearchContent });
       if (cur.kind === 'interpretation') {
         const snapshot = interpretationRunnerSnapshot(runner, runnerOptions);
         const t = transition(id, ['pending'], 'queued', {
@@ -1612,10 +1615,43 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
       // 报告类型未传、留空或纯空白时保留提交人选择；显式值须在白名单内。审批入队后冻结。
       const nextType = validReportType(reportType);
       const rtype = nextType === null ? cur.report_type : nextType;
-      const t = transition(id, ['pending'], 'queued', { reviewed_at: now(), queued_at: now(), reject_reason: null, report_body_max_words: maxWords, report_type: rtype }, '管理员已通过审批，进入待讨论队列');
-      audit(actor, 'topic.approve', t.public_id, { title: t.title, reportBodyMaxWords: maxWords, reportType: rtype });
+      const isDiscussion = cur.kind === 'discussion';
+      const mode = isDiscussion ? pre.mode : 'none';
+      const t = transition(id, ['pending'], 'queued', {
+        reviewed_at: now(), queued_at: now(), reject_reason: null, report_body_max_words: maxWords, report_type: rtype,
+        ...(isDiscussion ? { pre_research_mode: mode } : {}),
+      }, '管理员已通过审批，进入待讨论队列');
+      if (isDiscussion) {
+        if (mode === 'manual') {
+          db.run(`INSERT INTO topic_pre_research(topic_id, content, bytes, sha256, updated_at)
+            VALUES(:id, :content, :bytes, :sha256, :t)
+            ON CONFLICT(topic_id) DO UPDATE SET content = excluded.content, bytes = excluded.bytes,
+              sha256 = excluded.sha256, updated_at = excluded.updated_at`, {
+            id: t.id, content: pre.content, bytes: pre.bytes, sha256: pre.sha256, t: now(),
+          });
+        } else {
+          db.run('DELETE FROM topic_pre_research WHERE topic_id = :id', { id: t.id });
+        }
+      }
+      audit(actor, 'topic.approve', t.public_id, {
+        title: t.title, reportBodyMaxWords: maxWords, reportType: rtype,
+        ...(isDiscussion ? {
+          preResearchMode: mode,
+          ...(mode === 'manual' ? { preResearchBytes: pre.bytes, preResearchSha256: pre.sha256 } : {}),
+        } : {}),
+      });
       return t;
     });
+  }
+
+  /** 后台详情页专用的预研材料读取入口；除该函数外任何查询均不读取私有正文。 */
+  function getPreResearch(topicId) {
+    const id = Number(topicId) || 0;
+    const t = get(id);
+    if (!t || t.kind !== 'discussion' || t.pre_research_mode !== 'manual') return null;
+    const row = db.get('SELECT content, bytes, sha256, updated_at FROM topic_pre_research WHERE topic_id = :id', { id });
+    if (!row) return null;
+    return { mode: 'manual', content: row.content, bytes: row.bytes, sha256: row.sha256, updatedAt: row.updated_at };
   }
 
   /** 拒绝；allowResubmit 为真且未用完重提次数时，提交人可在删除期限前修改后重新提交 */
@@ -1655,8 +1691,13 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
       const round = t.resubmits + 1;
       db.run(`INSERT INTO topic_revisions(topic_id, round, title, body, reject_reason, rejected_at)
         VALUES(:id, :round, :title, :body, :reason, :at)`, { id: t.id, round, title: t.title, body: t.body, reason: t.reject_reason, at: t.reviewed_at });
+      // 拒绝重提回到待审批：清除旧材料、模型快照、执行目录绑定与进度，确保再次审批不复用旧底稿产物与断点。
+      db.run('DELETE FROM topic_pre_research WHERE topic_id = :id', { id: t.id });
+      db.run('DELETE FROM topic_model_configs WHERE topic_id = :id', { id: t.id });
       const res = db.run(`UPDATE topics SET status = 'pending', title = :title, body = :body, resubmits = :round, resubmit_allowed = 0,
-          reject_reason = NULL, reviewed_at = NULL, queued_at = NULL, updated_at = :t, report_body_max_words = :maxWords, report_type = :rtype
+          reject_reason = NULL, reviewed_at = NULL, queued_at = NULL, updated_at = :t, report_body_max_words = :maxWords, report_type = :rtype,
+          pre_research_mode = 'none', workdir = NULL, started_at = NULL, finished_at = NULL, progress = '{}',
+          result_title = NULL, result_summary = NULL, result_md = NULL
         WHERE id = :id AND status = 'rejected' AND resubmits = :old`, { title: tt.text, body: bb.text, round, t: now(), id: t.id, old: t.resubmits, maxWords, rtype });
       if (!Number(res.changes)) throw new UserError('议题状态已变化，请刷新页面后重试', 409);
       event(t.id, { kind: 'status', message: `提交人已修改议题并重新提交（第 ${round} 次），等待管理员审批` });
@@ -1670,10 +1711,13 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
     const t = getByPublicId(publicId);
     if (!t || !['discussion', 'interpretation'].includes(t.kind)) throw new UserError('议题不存在', 404);
     if (!canWithdraw(t)) throw new UserError(`议题当前状态为“${TOPIC_STATUS[t.status]}”，不能删除`, 409);
-    const res = db.run("DELETE FROM topics WHERE id = :id AND status IN ('pending', 'rejected')", { id: t.id });
-    if (!Number(res.changes)) throw new UserError('议题状态已变化，请刷新页面后重试', 409);
-    audit('submitter', 'topic.withdraw', t.public_id, { title: t.title, status: t.status });
-    return t;
+    return db.tx(() => {
+      db.run('DELETE FROM topic_pre_research WHERE topic_id = :id', { id: t.id });
+      const res = db.run("DELETE FROM topics WHERE id = :id AND status IN ('pending', 'rejected')", { id: t.id });
+      if (!Number(res.changes)) throw new UserError('议题状态已变化，请刷新页面后重试', 409);
+      audit('submitter', 'topic.withdraw', t.public_id, { title: t.title, status: t.status });
+      return t;
+    });
   }
 
   const revisions = (topicId) => db.all('SELECT * FROM topic_revisions WHERE topic_id = :id ORDER BY round', { id: Number(topicId) || 0 });
@@ -1691,10 +1735,15 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
   }
 
   // 讨论中断或已取消的议题重新排队；执行器按讨论目录中的进度续做
-  function requeue(id, actor, note = '', { reportType, runner, runnerOptions } = {}) {
+  function requeue(id, actor, note = '', { reportType, runner, runnerOptions, preResearchMode, preResearchContent } = {}) {
     return db.tx(() => {
       const current = get(id);
       if (!current) throw new UserError('议题不存在', 404);
+      if (preResearchMode !== undefined || preResearchContent !== undefined) {
+        const error = new UserError('预研材料在审批时已冻结，重新排队不能修改', 400);
+        error.code = 'PRE_RESEARCH_IMMUTABLE';
+        throw error;
+      }
       if (current.kind === 'interpretation') {
         if (typeof note !== 'string') throw new UserError('续做说明须为文本');
         const clean = cleanText(note, RESUME_NOTE_MAX, { multiline: true });
@@ -1861,6 +1910,7 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
       db.run('DELETE FROM topic_validation_records WHERE topic_id = :id', { id: t.id });
       db.run('DELETE FROM topic_r4_attempts WHERE topic_id = :id', { id: t.id });
       db.run('DELETE FROM topic_model_configs WHERE topic_id = :id', { id: t.id });
+      db.run('DELETE FROM topic_pre_research WHERE topic_id = :id', { id: t.id });
       db.run('DELETE FROM topics WHERE id = :id', { id: t.id });
     });
     audit(actor, 'topic.delete', t.public_id, { title: t.title });
@@ -2122,6 +2172,36 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
         return null;
       };
 
+      let preResearch = null;
+      const claimPreResearch = (t) => {
+        if (t.kind !== 'discussion' || t.pre_research_mode !== 'manual') return { ok: true, value: null };
+        const row = db.get('SELECT content, bytes, sha256 FROM topic_pre_research WHERE topic_id = :id', { id: t.id });
+        if (!row || Buffer.byteLength(String(row.content), 'utf8') !== row.bytes || sha256(String(row.content)) !== row.sha256) {
+          return { ok: false };
+        }
+        return { ok: true, value: { mode: 'manual', content: row.content, bytes: row.bytes, sha256: row.sha256 } };
+      };
+      const abortBrokenPreResearchTopic = (t) => {
+        transition(t.id, ['discussing', 'queued'], 'failed', { finished_at: now() }, '人工预研材料异常，讨论中断，等待管理员处理');
+        event(t.id, {
+          kind: 'error', internal: true,
+          message: '人工预研材料记录缺失或完整性校验失败，议题已中断，未交付执行器',
+        });
+        db.run('DELETE FROM topic_execution_leases WHERE topic_id = :id', { id: t.id });
+      };
+
+      for (let selectionAttempt = 0; selectionAttempt < 1000; selectionAttempt += 1) {
+        chosen = null;
+        isFresh = false;
+        isResumed = false;
+        chosenConfig = null;
+        chosenDigest = null;
+        isValidation = false;
+        autoStartEventId = null;
+        autoResumeEventId = null;
+        autoFreshStart = false;
+        preResearch = null;
+
       if (gate.mode === 'validation') {
         if (!gate.allowlist || gate.allowlist.length === 0) return null;
         const active = db.get("SELECT * FROM topics WHERE status = 'discussing' ORDER BY started_at LIMIT 1");
@@ -2349,6 +2429,17 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
         }
       }
 
+        if (!chosen) return null;
+        const pre = claimPreResearch(chosen);
+        if (!pre.ok) {
+          abortBrokenPreResearchTopic(chosen);
+          chosen = null;
+          continue;
+        }
+        preResearch = pre.value;
+        break;
+      }
+
       if (!chosen) return null;
 
       if (isValidation) {
@@ -2378,8 +2469,11 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
         generation: gate.maintenanceGeneration, isValidation, workerSupports: newAuto, tracking: newTracking,
       });
 
+      const claimedTopic = autoR4 ? { ...chosen, autoR4 } : { ...chosen };
+      if (preResearch) claimedTopic.preResearch = preResearch;
       return {
-        topic: autoR4 ? { ...chosen, autoR4 } : chosen,
+        topic: claimedTopic,
+        preResearch,
         fresh: isFresh,
         resumed: isResumed,
         validation: isValidation,
@@ -2858,6 +2952,7 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
         db.run('DELETE FROM topic_validation_records WHERE topic_id = :id', { id: item.id });
         db.run('DELETE FROM topic_r4_attempts WHERE topic_id = :id', { id: item.id });
         db.run('DELETE FROM topic_model_configs WHERE topic_id = :id', { id: item.id });
+        db.run('DELETE FROM topic_pre_research WHERE topic_id = :id', { id: item.id });
       }
       return Number(db.run("DELETE FROM topics WHERE status = 'unverified' AND created_at < :cutoff", { cutoff }).changes);
     });
@@ -2873,6 +2968,7 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
         db.run('DELETE FROM topic_validation_records WHERE topic_id = :id', { id: t.id });
         db.run('DELETE FROM topic_r4_attempts WHERE topic_id = :id', { id: t.id });
         db.run('DELETE FROM topic_model_configs WHERE topic_id = :id', { id: t.id });
+        db.run('DELETE FROM topic_pre_research WHERE topic_id = :id', { id: t.id });
         if (!Number(db.run("DELETE FROM topics WHERE id = :id AND status = 'rejected' AND reviewed_at < :cutoff", { id: t.id, cutoff }).changes)) continue;
         audit('system', 'topic.expire', t.public_id, { title: t.title });
         n++;
@@ -2903,7 +2999,7 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
 
   return {
     get, getByPublicId, events, event, create, createInterpretation, findInterpretationDuplicate, verifyByCode, verifyByToken, prepareVerifyResend, commitVerifyResend, prepareAccess, commitAccess, checkAccess,
-    listPublic, pendingCount, queuePosition, queueBusy, listAdmin, counts, approve, reject, resubmit, withdraw, revisions, cancel, requeue, resumeGuidance, remove,
+    listPublic, pendingCount, queuePosition, queueBusy, listAdmin, counts, approve, getPreResearch, reject, resubmit, withdraw, revisions, cancel, requeue, resumeGuidance, remove,
     claim, report, complete, fail, linkReport, byReport, purgeUnverified, purgeRejected, createReportReview, latestReviews,
     inheritedReportType,
     isOpen, setOpen,

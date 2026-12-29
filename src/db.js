@@ -508,6 +508,21 @@ export const MIGRATIONS = [
   ALTER TABLE reports ADD COLUMN hot INTEGER NOT NULL DEFAULT 0
     CHECK(hot IN (0, 1));
   `,
+  // v32：常规讨论议题审批时可选附带人工预研材料。
+  // topics 仅保存轻量模式，正文/字节数/摘要存独立私有表（不参与列表与状态轮询查询）。
+  // 回滚须恢复升级前 v31 快照；SQLite ≥ 3.35 维护窗口亦可先删表再 DROP COLUMN。
+  `
+  ALTER TABLE topics ADD COLUMN pre_research_mode TEXT NOT NULL DEFAULT 'none'
+    CHECK(pre_research_mode IN ('none', 'manual'));
+
+  CREATE TABLE topic_pre_research (
+    topic_id INTEGER PRIMARY KEY REFERENCES topics(id) ON DELETE CASCADE,
+    content TEXT NOT NULL,
+    bytes INTEGER NOT NULL CHECK(bytes > 0 AND bytes <= 131072),
+    sha256 TEXT NOT NULL CHECK(length(sha256) = 64),
+    updated_at TEXT NOT NULL
+  );
+  `,
 ];
 
 const SOURCE_BACKFILL_META = 'interpretation_source_backfill';

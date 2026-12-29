@@ -1,6 +1,6 @@
 # 部署与运维
 
-> 版本 v1.88.0 · 更新日期 2026-12-29 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.91.0 · 更新日期 2026-12-29 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 > 文档修订日期：2026-12-29；上行为项目版本日期。
 
 在 ARM64 Linux 服务器上用 Docker Compose 部署站点，以及日常运维、证书、环境变量与 GitHub Actions 部署。讨论执行器的部署与启用见 [议题申请与讨论执行器](discussion-worker.md)。
@@ -101,7 +101,7 @@ Caddyfile 以单文件挂载，内容变化不会触发容器重建，因此每�
 
 ### 跨数据库迁移版本回滚与备份恢复
 
-当新版本包含数据库迁移（例如 v1.19.0 的 v11/v12 迁移、v1.60.0 的 v29 `versions.allow_data_images`，或本版本的 v31 `reports.hot` 人工热点标记）时，新代码启动后数据库 `schema_version` 已被推进。此时若直接将镜像回滚至旧版本，旧代码将直接运行在新 schema 上（v1.18.x 不感知新表列与 scope，缩小范围的令牌会恢复原授权的全部权限，且后台报渠道无效；v1.19+ 的 `openDb` 也会主动拒绝启动）。`deploy.sh rollback` 会自动检测目标版本支持的迁移版本与当前数据库版本，跨迁移回滚或版本未确认时主动拦截。v29 只追加单列且不改写存量行，但仍须使用升级前由 v28 容器生成的快照；v30 追加可空 `topics.draft_discarded_at` 并按保守条件一次性回填历史翻译解读议题，回滚须恢复升级前 v29 备份（含废弃标记列的写入会丢失），严禁用新版本代码或镜像先迁移再备份。v30 历史回填以“已完成、无报告、无匹配待审稿且存在待审生成动态”等保守条件推断，无法区分曾产出报告但报告后来被删除、或草稿因过期被定时清理的历史议题，宁可漏标不可误标。v31 仅追加 `reports.hot INTEGER NOT NULL DEFAULT 0 CHECK(hot IN (0, 1))`，存量报告默认 0 且不回填、不改写存量行，回滚须恢复升级前 v30 备份（含热点标记列的写入会丢失）；仅在不回滚整库且确认 SQLite ≥ 3.35 的维护窗口内才可评估 `ALTER TABLE reports DROP COLUMN hot`，标准回滚仍以 v30 备份为准。报告列表 NEW/HOT 图片标识仅渲染在前后台列表页（前台 `/` 不缓存、后台 `no-store`），不改变公开报告详情页缓存规则，热点标记/取消不触发 Cloudflare 缓存刷新或订阅邮件。第四轮自动续修的 `topic_r4_attempts` 附表沿用 `createTopicStore` 启动幂等建表（不推进 `schema_version`、不重写存量行），部署前仍按既有流程保留数据库与调度器私有状态的一致备份；关闭优先通过清空 `DISCUSS_AUTO_R4_TOPICS` 并重启，回滚到不识别附表的旧版本前须暂停/排空领取并确认无已协商 discussing、自动 queued 续做或未确认回执，保留附表与私有记录，不得单独回退数据库使预算复活；无法对齐时保持关闭并人工核账。
+当新版本包含数据库迁移（例如 v1.19.0 的 v11/v12 迁移、v1.60.0 的 v29 `versions.allow_data_images`、v1.90.0 的 v31 `reports.hot` 人工热点标记，或 v1.91.0 的 v32 议题人工预研材料）时，新代码启动后数据库 `schema_version` 已被推进。此时若直接将镜像回滚至旧版本，旧代码将直接运行在新 schema 上（v1.18.x 不感知新表列与 scope，缩小范围的令牌会恢复原授权的全部权限，且后台报渠道无效；v1.19+ 的 `openDb` 也会主动拒绝启动）。`deploy.sh rollback` 会自动检测目标版本支持的迁移版本与当前数据库版本，跨迁移回滚或版本未确认时主动拦截。v29 只追加单列且不改写存量行，但仍须使用升级前由 v28 容器生成的快照；v30 追加可空 `topics.draft_discarded_at` 并按保守条件一次性回填历史翻译解读议题，回滚须恢复升级前 v29 备份（含废弃标记列的写入会丢失），严禁用新版本代码或镜像先迁移再备份。v30 历史回填以“已完成、无报告、无匹配待审稿且存在待审生成动态”等保守条件推断，无法区分曾产出报告但报告后来被删除、或草稿因过期被定时清理的历史议题，宁可漏标不可误标。v31 仅追加 `reports.hot INTEGER NOT NULL DEFAULT 0 CHECK(hot IN (0, 1))`，存量报告默认 0 且不回填、不改写存量行，回滚须恢复升级前 v30 备份（含热点标记列的写入会丢失）；仅在不回滚整库且确认 SQLite ≥ 3.35 的维护窗口内才可评估 `ALTER TABLE reports DROP COLUMN hot`，标准回滚仍以 v30 备份为准。v32 为 `topics` 追加 `pre_research_mode TEXT NOT NULL DEFAULT 'none' CHECK(pre_research_mode IN ('none', 'manual'))` 并新建私有表 `topic_pre_research`（外键级联，正文、1～131072 UTF-8 字节与 64 位摘要）；存量议题默认 `none` 且不改写存量行，回滚到 v1.90.0 或更早版本须恢复升级前 v31 备份并同步整包回退站点与执行器（v1.91.0 之前的执行器不感知预研字段，禁止与 v1.91.0 站点混部后单边回退；`deploy.sh` 的迁移版本门禁会阻止不匹配回滚）；仅在不回滚整库且确认 SQLite ≥ 3.35 的维护窗口内才可评估先 `DROP TABLE topic_pre_research` 再 `ALTER TABLE topics DROP COLUMN pre_research_mode`，标准回滚仍以升级前快照为准。报告列表 NEW/HOT 图片标识仅渲染在前后台列表页（前台 `/` 不缓存、后台 `no-store`），不改变公开报告详情页缓存规则，热点标记/取消不触发 Cloudflare 缓存刷新或订阅邮件。第四轮自动续修的 `topic_r4_attempts` 附表沿用 `createTopicStore` 启动幂等建表（不推进 `schema_version`、不重写存量行），部署前仍按既有流程保留数据库与调度器私有状态的一致备份；关闭优先通过清空 `DISCUSS_AUTO_R4_TOPICS` 并重启，回滚到不识别附表的旧版本前须暂停/排空领取并确认无已协商 discussing、自动 queued 续做或未确认回执，保留附表与私有记录，不得单独回退数据库使预算复活；无法对齐时保持关闭并人工核账。
 
 > [!NOTE]
 > 部署升级前请确保应用服务处于运行状态（脚本依赖正在运行的应用容器执行 `compose exec app node src/tasks.js backup` 生成升级前备份）。若应用已被手动停止，部署脚本将跳过升级前自动备份；此时若新版本启动触发了数据库迁移而健康检查失败，为避免旧版本直接运行在升级后的数据库上，自动回滚将被拦截，须人工排查并手动恢复备份。若需停机维护后再部署，建议在停机前先执行 `./deploy/deploy.sh backup` 手动备份。
@@ -420,6 +420,7 @@ curl -sI https://aisota.win/admin/login | grep -iE '^(http/|cache-control):'
 
 ## 本文更新历史
 
+- 2026-12-29 · v1.91.0：补充 v32 数据库迁移（`topics.pre_research_mode` 与私有预研表 `topic_pre_research`）的升级前备份、跨版本回滚与站点/执行器整包回退说明（Issue #334 第二片）。
 - 2026-12-29 · v1.88.0：新增 `DISCUSS_AUTO_R4_TOPICS` 单议题灰度与重启生效说明、`topic_r4_attempts` 幂等附表的一致备份/关闭优先/混部排空回滚约束（Issue #325，执行器本片不变）。
 - 2026-12-25 · v1.83.0：新增报告与科技资讯公开内容页访问统计（Issue #316）部署说明：现有 Token 补充只读 `Zone → Analytics → Read`、Cloudflare GraphQL 查询口径与北京时间窗口、`meta.cloudflare_views_enabled` 独立开关（默认开启且与缓存刷新开关解耦）、统计接口 `no-store`/降级与部署后核验步骤；明确凭据仍只存服务器环境变量或部署 Secret。
 - 2026-12-22 · v1.78.0：新增 v31 数据库迁移（`reports.hot` 人工热点标记列，默认 0）的升级前备份与跨版本回滚说明；补充列表页 NEW/HOT 图片标识仅作用于列表页、不改变详情页缓存策略，热点标记不触发 Cloudflare 缓存刷新或订阅邮件。

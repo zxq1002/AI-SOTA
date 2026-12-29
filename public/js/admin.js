@@ -196,6 +196,119 @@
     confirm.addEventListener('input', check);
     source.addEventListener('input', check);
   });
+
+  // 人工预研材料：互斥模式切换、本地 .md/.txt 以严格 UTF-8 读入与实时字节计数
+  var PRE_RESEARCH_MAX_BYTES = 128 * 1024;
+  function preResearchNormalize(text) {
+    return String(text || '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+  }
+  function preResearchBytes(text) {
+    var normalized = preResearchNormalize(text);
+    if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(normalized).length;
+    return unescape(encodeURIComponent(normalized)).length;
+  }
+  document.querySelectorAll('[data-pre-research-form]').forEach(function (form) {
+    var radios = Array.prototype.slice.call(form.querySelectorAll('input[name="preResearchMode"]'));
+    var manualBox = form.querySelector('[data-pre-research-manual]');
+    var textarea = form.querySelector('[data-pre-research-content]');
+    var fileInput = form.querySelector('[data-pre-research-file]');
+    var counter = form.querySelector('[data-pre-research-count]');
+    var errorNode = form.querySelector('[data-pre-research-error]');
+    if (!radios.length || !manualBox || !textarea) return;
+    var maxBytes = Number(form.getAttribute('data-max-bytes')) || PRE_RESEARCH_MAX_BYTES;
+    function selectedMode() {
+      var checked = form.querySelector('input[name="preResearchMode"]:checked');
+      return checked ? checked.value : 'none';
+    }
+    var readSeq = 0;
+    var activeReader = null;
+    function cancelPendingRead(clearInput) {
+      readSeq += 1;
+      if (activeReader) {
+        var reader = activeReader;
+        activeReader = null;
+        try {
+          if (typeof reader.abort === 'function') reader.abort();
+        } catch (e) { /* 忽略中止异常 */ }
+      }
+      if (clearInput && fileInput) fileInput.value = '';
+    }
+    function setError(message) {
+      if (errorNode) errorNode.textContent = message || '';
+    }
+    function updateCount() {
+      if (!counter) return;
+      var bytes = preResearchBytes(textarea.value);
+      counter.textContent = '当前约 ' + bytes.toLocaleString('en-US') + ' 字节（上限 128 KiB = 131,072 字节）';
+      counter.className = 'hint' + (bytes > maxBytes ? ' over' : '');
+    }
+    function syncMode() {
+      var manual = selectedMode() === 'manual';
+      if (!manual) {
+        cancelPendingRead(true);
+        setError('');
+      }
+      manualBox.hidden = !manual;
+      textarea.disabled = !manual;
+      if (fileInput) fileInput.disabled = !manual;
+      updateCount();
+    }
+    radios.forEach(function (radio) {
+      radio.addEventListener('change', function () {
+        cancelPendingRead(true);
+        syncMode();
+      });
+    });
+    textarea.addEventListener('input', function () {
+      cancelPendingRead(true);
+      updateCount();
+    });
+    if (fileInput) {
+      fileInput.addEventListener('change', function () {
+        var file = fileInput.files && fileInput.files[0];
+        cancelPendingRead(false);
+        setError('');
+        if (!file) {
+          fileInput.value = '';
+          return;
+        }
+        if (selectedMode() !== 'manual') {
+          fileInput.value = '';
+          return;
+        }
+        if (!/\.(md|txt)$/i.test(file.name)) {
+          setError('仅支持本地读取 .md 或 .txt 文本文件，已拒绝该文件。');
+          fileInput.value = '';
+          return;
+        }
+        var readId = readSeq;
+        var reader = new FileReader();
+        activeReader = reader;
+        reader.onerror = function () {
+          if (readId !== readSeq) return;
+          activeReader = null;
+          setError('读取本地文件失败，请重试或直接粘贴文本。');
+          fileInput.value = '';
+        };
+        reader.onload = function () {
+          if (readId !== readSeq) return;
+          activeReader = null;
+          if (selectedMode() !== 'manual') return;
+          try {
+            var text = new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array(reader.result));
+            textarea.value = text;
+            setError('');
+            updateCount();
+          } catch (e) {
+            setError('文件不是有效的 UTF-8 文本（或为二进制文件），已拒绝读入。');
+          }
+          fileInput.value = '';
+        };
+        reader.readAsArrayBuffer(file);
+      });
+    }
+    syncMode();
+  });
 })();
 
 // 模型目录有强度信息时约束可选项；目录不完整仍交给执行器校验。
