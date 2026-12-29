@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { isDeepStrictEqual } from 'node:util';
@@ -1926,4 +1927,35 @@ test('部署默认宿主模型留空时后台保留空值语义，不把议题�
     assert.doesNotMatch(preflightSettings.body, /执行器部署默认宿主模型：deepseek-v4\.1-flash/);
     assert.match(preflightSettings.body, /当前无运行中的讨论议题，空闲时不显示上次会话/);
   } finally { await app.close(); db.close(); }
+});
+
+test('智谱官方路由的端点在站点和调度器上判定一致，漂移只影响该路由', () => {
+  const registered = loadRegisteredRoutes();
+  const official = registered.find(r => r.id === 'route-zhipu-compat');
+  assert.ok(official);
+  assert.equal(official.credentialRef, 'cred-zhipu-compat');
+  assert.equal(official.originAssurance, 'approved-route');
+  assert.ok(Object.keys(official.models).length > 0);
+  assert.ok(!Object.hasOwn(official.models, '*'));
+  const accepted = ['https://open.bigmodel.cn/api/anthropic', 'HTTPS://OPEN.BIGMODEL.CN:443/api/anthropic/'];
+  const rejected = [
+    'http://open.bigmodel.cn/api/anthropic', 'https://open.bigmodel.cn:444/api/anthropic',
+    'https://other.invalid/api/anthropic', 'https://open.bigmodel.cn/API/anthropic',
+    'https://user@open.bigmodel.cn/api/anthropic', 'https://open.bigmodel.cn/api/anthropic?type=2',
+    'https://open.bigmodel.cn/api/anthropic#fragment', 'https://open.bigmodel.cn/x/../api/anthropic',
+    'https://open.bigmodel.cn/api/anthropic?', 'https://open.bigmodel.cn/api/anthropic#',
+  ];
+  const routes = [...accepted, ...rejected].map(endpoint => ({ ...official, endpoint }));
+  const expected = routes.map(r => accepted.includes(r.endpoint));
+  const site = routes.map(route => {
+    const [other, checked] = validateCompatibleRoutes([registered.find(r => r.id === 'native'), route]);
+    assert.equal(other.endpointDrifted, undefined);
+    return !checked.endpointDrifted;
+  });
+  assert.deepEqual(site, expected);
+  const check = spawnSync('python3', ['-B', '-c',
+    'import sys,json; from discuss.worker import is_official_zhipu_route; print(json.dumps([is_official_zhipu_route(r) for r in json.load(sys.stdin)]))'],
+    { input: JSON.stringify(routes), encoding: 'utf8' });
+  assert.equal(check.status, 0, check.stderr);
+  assert.deepEqual(JSON.parse(check.stdout), expected);
 });

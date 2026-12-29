@@ -353,7 +353,7 @@ function currentDiscussion(config) {
     const routeId = binding.routeId || 'native';
     if (!routeId || routeId === 'native' || routeId === 'route-anthropic-native') continue;
     const route = routes.find((r) => r && r.id === routeId);
-    if (!route) return null;
+    if (!route || route.endpointDrifted) return null;
     const modelId = binding.modelId || binding.model;
     if (modelId && !(route.models?.[modelId] || route.models?.['*'])) return null;
   }
@@ -362,7 +362,7 @@ function currentDiscussion(config) {
     const routeId = seat?.routeId;
     if (!routeId || routeId === 'native' || routeId === 'route-anthropic-native') continue;
     const route = routes.find((r) => r && r.id === routeId);
-    if (!route) return null;
+    if (!route || route.endpointDrifted) return null;
     const modelId = seat?.bindingRef ? config.bindings?.[seat.bindingRef]?.modelId : null;
     if (modelId && !(route.models?.[modelId] || route.models?.['*'])) return null;
   }

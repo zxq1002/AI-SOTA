@@ -101,7 +101,7 @@ export function inferOrigin(runnerType, modelId = '', upstreamProviderId = null,
     if (routeId && routeId !== 'native' && routeId !== 'route-anthropic-native') {
       const routes = loadRegisteredRoutes();
       const route = routes.find((r) => r.id === routeId);
-      if (route) {
+      if (route && !zhipuDrifted(route)) {
         const mapped = route.models?.[rawModel] || route.models?.['*'];
         if (!mapped) return { vendor: 'unknown', family: 'unknown', assurance: 'unknown' };
         return { vendor: mapped.originVendor || route.originVendor, family: mapped.modelFamily || route.modelFamily, assurance: route.originAssurance || 'approved-route' };
@@ -326,6 +326,14 @@ function buildRunnerBinding(runnerType, raw, config) {
   const route = runnerType === 'claude' ? routeForBinding(config, routeId) : null;
   if (runnerType === 'claude' && routeId && routeId !== 'native' && routeId !== 'route-anthropic-native') {
     if (!route) return { error: `兼容路由 ${routeId} 未登记` };
+    if (routeId === ZHIPU_ROUTE) {
+      const registered = loadRegisteredRoutes().find(r => r.id === routeId);
+      if (!registered) return { error: '智谱官方路由未登记' };
+      try {
+        assertZhipuRoute(route);
+        assertZhipuRoute(registered);
+      } catch (error) { return { error: error.message }; }
+    }
     if (!route.models?.[modelId] && !route.models?.['*']) return { error: `兼容路由 ${routeId} 未覆盖模型 ${modelId}` };
   }
   const inferred = inferOrigin(runnerType, effectiveDispatchModel, upstreamProviderId, routeId);
@@ -581,6 +589,26 @@ export function extractBindingFields(b, { strict = false, label = '' } = {}) {
   };
 }
 
+const ZHIPU_ROUTE = 'route-zhipu-compat';
+const ZHIPU_ENDPOINT = 'https://open.bigmodel.cn/api/anthropic';
+
+// 先校验原始地址，避免 URL 构造器消除路径中的 ..、空查询串等差异。
+function zhipuDrifted(route) {
+  return route?.id === ZHIPU_ROUTE && (route.originVendor !== 'zhipu'
+    || !/^https:\/\/open\.bigmodel\.cn(?::443)?$/i.test(route.endpoint?.split('/').slice(0, 3).join('/'))
+    || !/^api\/anthropic\/*$/.test(route.endpoint?.split('/').slice(3).join('/')));
+}
+
+function assertZhipuRoute(route) {
+  if (route?.id !== ZHIPU_ROUTE) return;
+  if (route.endpointDrifted || zhipuDrifted(route)) throw new UserError('智谱官方路由端点已漂移，请核对登记配置');
+  if (route.credentialRef !== 'cred-zhipu-compat' || route.modelFamily !== 'glm'
+      || route.originAssurance !== 'approved-route' || route.models?.['*']
+      || Object.values(route.models || {}).some(m => (m.originVendor || 'zhipu') !== 'zhipu' || (m.modelFamily || 'glm') !== 'glm')) {
+    throw new UserError('智谱官方路由凭据引用、来源或模型映射无效');
+  }
+}
+
 export function validateCompatibleRoutes(routes, config = null) {
   if (!routes) return [];
   if (!Array.isArray(routes)) {
@@ -599,12 +627,14 @@ export function validateCompatibleRoutes(routes, config = null) {
     }
     seenIds.add(id);
 
-    const endpoint = String(r.endpoint || '').trim();
-    if (!endpoint) {
+    let endpoint = String(r.endpoint || '').trim();
+    const drift = zhipuDrifted({ ...r, id, endpoint });
+    if (id === ZHIPU_ROUTE && !drift) endpoint = ZHIPU_ENDPOINT;
+    if (!drift && !endpoint) {
       throw new UserError(`路由 ${id} 缺少端点 endpoint`);
     }
     try {
-      const u = new URL(endpoint);
+      const u = new URL(drift ? ZHIPU_ENDPOINT : endpoint);
       const isHttp = u.protocol === 'http:';
       const isHttps = u.protocol === 'https:';
       if (!isHttp && !isHttps) {
@@ -646,6 +676,7 @@ export function validateCompatibleRoutes(routes, config = null) {
         }
       }
     }
+    if (drift) cleanRoute.endpointDrifted = true;
     validated.push(cleanRoute);
   }
 
@@ -660,6 +691,7 @@ export function validateCompatibleRoutes(routes, config = null) {
           if (!matched) {
             throw new UserError(`未登记的 Claude 路由：${routeId}`);
           }
+          assertZhipuRoute(matched);
           if (bObj.modelId && matched.models) {
             const mappedModel = matched.models[bObj.modelId] || matched.models['*'];
             if (!mappedModel) {
@@ -978,6 +1010,8 @@ export function checkModelConfigV2(config, { saving = false } = {}) {
       if (!auth) {
         throw new UserError(`未登记的 Claude 路由：${r.id}（不在权威路由注册表中）`);
       }
+      if (r.id === ZHIPU_ROUTE && (auth.endpointDrifted || r.endpointDrifted)
+          && !Object.values(config.bindings).some(b => b.runnerType === 'claude' && b.routeId === r.id)) continue;
       if (
         String(r.version || '1') !== String(auth.version || '1') ||
         r.endpoint !== auth.endpoint ||
@@ -1013,6 +1047,7 @@ export function checkModelConfigV2(config, { saving = false } = {}) {
       throw new UserError(`未登记的 Claude 路由：${targetRouteId}`);
     }
 
+    assertZhipuRoute(effectiveRoute);
     for (const { key, binding } of claudeBindings) {
       // 版本由服务端按权威登记解析，不信任表单隐藏字段或旧绑定；登记变化时以当前权威版本冻结。
       binding.routeId = effectiveRoute.id;
@@ -1374,7 +1409,7 @@ export function createDiscussionModels(db, { audit }) {
     const maintenanceMode = getMaintenanceGate().mode;
     return { ...state, needsRevalidation: needsRevalidationNow(state), capable: capable(), host, workerState, workerTopic, workerStage,
       primaryDefaultChanged, maintenanceMode,
-      registeredRoutes: validateCompatibleRoutes(loadRegisteredRoutes()).map((r) => ({ id: r.id, name: r.name || r.id, version: r.version, models: r.models })) };
+      registeredRoutes: validateCompatibleRoutes(loadRegisteredRoutes()).map((r) => ({ id: r.id, name: r.name || r.id, version: r.version, models: r.models, ...(r.endpointDrifted ? { endpointDrifted: true } : {}) })) };
   };
 
   function save(input, actor, { reset = false } = {}) {

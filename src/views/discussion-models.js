@@ -228,7 +228,7 @@ export function discussionModelsBlock(state, csrf) {
                 <td>
                   <select aria-label="${role.name || role.label} 兼容路由" name="${role.id}_routeId" ${b.runnerType === 'claude' && state.capable ? '' : raw('disabled')}>
                     <option value="native" ${b.routeId === 'native' || !b.routeId ? raw('selected') : ''}>官方直连</option>
-                    ${(state.registeredRoutes || []).filter((r) => r.id !== 'route-anthropic-native').map((r) => html`<option value="${r.id}" ${b.routeId === r.id ? raw('selected') : ''}>${r.name}</option>`)}
+                    ${(state.registeredRoutes || []).filter((r) => r.id !== 'route-anthropic-native').map((r) => html`<option value="${r.id}" ${r.endpointDrifted ? raw('disabled') : ''} ${b.routeId === r.id ? raw('selected') : ''}>${r.name}</option>`)}
                   </select>
                   <input type="hidden" name="${role.id}_routeRevision" value="${b.routeRevision || '1'}">
                 </td>
@@ -263,6 +263,7 @@ export function discussionModelsBlock(state, csrf) {
       </div>
 
       ${(isV2 ? RUNNER_TYPES : Object.keys(providersV1)).map((p) => html`<datalist id="model-catalog-${p}">${(state.inventory?.providers?.[p]?.models || []).map((m) => html`<option value="${m.id}" data-efforts="${state.inventory?.providers?.[p]?.stale ? '' : (m.efforts || []).join(',')}">${m.name || m.id}${(m.efforts || []).length ? `（${m.efforts.join(' / ')}）` : ''}</option>`)}</datalist>`)}
+      ${isV2 && state.registeredRoutes?.some(r => r.endpointDrifted) ? html`<p role="alert">智谱官方路由端点已漂移，该路由已停用。请检查路由登记或选择其他路由。</p>` : ''}
       ${isV2 ? (state.registeredRoutes || []).filter((r) => r.id !== 'native' && r.id !== 'route-anthropic-native').map((r) => html`<datalist id="model-catalog-route-${r.id}">${Object.keys(r.models || {}).filter((k) => k !== '*').map((mid) => html`<option value="${mid}">${mid}${r.models[mid]?.upstreamModel && r.models[mid]?.upstreamModel !== mid ? `（映射至 ${r.models[mid].upstreamModel}）` : ''}</option>`)}</datalist>`) : ''}
 
       <div class="form-actions model-actions">

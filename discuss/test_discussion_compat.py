@@ -132,6 +132,11 @@ SCENARIOS = {
 # 按阶段确定检查范围（--providers）：场景 → (替身参数, 插件配置变化, 请求的提供方, 执行器应采取的处理)
 ZHIPU_SCENARIOS = {
     "scoped-zhipu": ("ok", 32.5, ("claude",), "proceed"),
+    "scoped-zhipu-warning": ("warning", 80, ("claude",), "risk"),
+    "scoped-zhipu-exhausted": ("exhausted", 100, ("claude",), "quota"),
+    "scoped-zhipu-limited": ("rate_limited", None, ("claude",), "quota"),
+    "scoped-zhipu-auth": ("auth", None, ("claude",), "env"),
+    "scoped-zhipu-unknown": ("unknown", None, ("claude",), "risk"),
     "scoped-zhipu-mixed": ("quota_blocked", 95, ("claude", "codex"), "quota"),
 }
 SCOPED_SCENARIOS = {
@@ -335,7 +340,7 @@ class Sandbox:
         if scenario in ZHIPU_SCENARIOS:
             status, used, _, _ = ZHIPU_SCENARIOS[scenario]
             balance = self.base / f"{scenario}-balance.json"
-            balance.write_text(json.dumps({"provider": "zhipu", "status": status, "windows": [
+            balance.write_text(json.dumps({"provider": "zhipu", "status": status, "windows": [] if used is None else [
                 {"id": "rolling_5h", "used_percent": used, "remaining_percent": 100 - used},
                 {"id": "weekly", "used_percent": 18, "remaining_percent": 82},
             ]}), encoding="utf-8")
@@ -1409,6 +1414,67 @@ class LiveDiscussionGroup(unittest.TestCase):
             w = worker.Worker()
             with self.assertRaisesRegex(RuntimeError, "席位计划未通过锁定校验"):
                 w.run_interpretation_preflight(Path(tmp), binding)
+
+    def test_zhipu_live_preflight_three_paths(self):
+        """合成 HTTP → 真实 worker → 锁定脚本，不能靠模拟脚本文案通过指纹校验。"""
+        requests = []
+
+        class Usage(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                requests.append((self.path, self.headers.get("Authorization")))
+                body = json.dumps({"success": True, "code": 200, "data": {"limits": [
+                    {"type": "CREDIT_LIMIT", "unit": 3, "number": 5, "percentage": 32.5},
+                    {"type": "CREDIT_LIMIT", "unit": 6, "number": 1, "percentage": 18},
+                ]}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.box.prepare("seeded-global")
+        route = {"id": "route-zhipu-compat", "version": "1", "originVendor": "zhipu",
+                 "credentialRef": "cred-zhipu-compat", "modelFamily": "glm", "originAssurance": "approved-route",
+                 "endpoint": "https://open.bigmodel.cn/api/anthropic",
+                 "models": {"glm-test": {"upstreamModel": "glm-test", "originVendor": "zhipu", "modelFamily": "glm"}}}
+        binding = {"runnerType": "claude", "modelId": "glm-test", "effort": None, "routeId": route["id"],
+                   "routeRevision": "1", "originVendor": "zhipu", "modelFamily": "glm", "route": route,
+                   "originAssurance": "approved-route", "canonicalOriginKey": "zhipu:glm"}
+        server = http.server.HTTPServer(("127.0.0.1", 0), Usage)
+        self.addCleanup(server.server_close)
+        with tempfile.TemporaryDirectory(dir=self.box.base) as tmp:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(server.shutdown)
+            wd = Path(tmp)
+            w = worker.Worker()
+            w.model_config = {"protocol": 2, "configId": "zh", "routes": [route], "bindings": {"host": binding},
+                              "host": {"bindingRef": "host"}, "council": {"seats": []}}
+            manual = {"providers": ["claude"], "cancelled": lambda: False, "deadline": time.monotonic() + 120}
+            url = f"http://127.0.0.1:{server.server_port}/quota"
+            with patch.dict(os.environ, self.box.env, clear=True), patch.object(worker, "HOME", self.box.root), \
+                 patch.object(worker, "AGENT_USER", ""), patch.object(worker, "PREFLIGHT_SCOPED", True), \
+                 patch.object(worker, "quota_child_env", return_value=self.box.env), \
+                 patch.object(worker, "load_registered_routes", return_value=[route]), \
+                 patch.object(worker, "load_route_secret", return_value="synthetic-363"), \
+                 patch.object(worker, "ZHIPU_USAGE_URL", url), patch.object(w, "report"), \
+                 patch.object(w, "sleep_until", side_effect=worker.Cancelled):
+                result = w.run_preflight(wd, "draft", manual=manual)
+                self.assertEqual(result["parsed"]["providers"]["Claude"]["level"], 0, result)
+                w.run_interpretation_preflight(wd, binding)
+                self.assertEqual(w.preflight["providers"]["Claude"]["level"], 0)
+                self.assertFalse(list(wd.rglob("*zhipu-balance*.json")))
+                w.run_preflight(wd, "draft")
+                active = Path(w.active_zhipu_balance_file)
+                self.assertTrue(active.is_file())
+                self.assertNotIn("synthetic-363", active.read_text())
+                self.assertEqual(w.preflight["providers"]["Claude"]["level"], 0)
+                w.clear_zhipu_balance()
+                self.assertFalse(active.exists())
+                self.assertEqual(requests, [("/quota", "Bearer synthetic-363")] * 3)
 
     def test_interpretation_compat_uses_only_frozen_account(self):
         runner = {"runnerType": "claude", "modelId": "deepseek-v4-pro", "routeRevision": "1",
