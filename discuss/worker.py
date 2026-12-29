@@ -11616,6 +11616,11 @@ def _quote_local_edit_compatible(parent_quote, current_quote, anchor_id=None):
     extra_tokens = extra_before + extra_after
     if any(re.fullmatch(r"[a-z][a-z0-9]*[0-9][a-z0-9]*", token) for token in extra_tokens):
         return False
+    predicate_chars = set(
+        "由为是有可需应必将设配管规则阈值指策略缺问风险执行令请使效要求得能会须"
+        "降升增减变化提高低扩缩改善优劣势强弱快慢多少长短")
+    if any(token in predicate_chars for token in extra_tokens):
+        return False
     if len(shorter_tokens) >= 2:
         shorter_pairs = {tuple(shorter_tokens[i:i + 2]) for i in range(len(shorter_tokens) - 1)}
         extra_pairs = set()
@@ -11645,22 +11650,26 @@ def _quote_local_edit_compatible(parent_quote, current_quote, anchor_id=None):
     def starts_qualifier(tokens):
         return any(tuple(tokens[:len(prefix)]) == prefix for prefix in qualifier_starts)
 
+    connector_increase = any(
+        longer_raw.count(conn) > shorter_raw.count(conn) for conn in ("与", "和", "及", "、"))
+
     def prefix_clause_allowed(tokens):
         if not tokens:
             return True
-        if tokens[-1] in ("下", "时", "中", "内", "后", "前"):
-            return len(tokens) >= 2
-        return any(tuple(tokens[:len(prefix)]) == prefix for prefix in (
-            ("在",), ("根", "据"), ("依", "据"), ("按", "照"), ("对", "于"), ("针", "对")))
+        if any(token in predicate_chars for token in tokens):
+            return False
+        return len(tokens) >= 2 and tokens[-1] in ("下", "时", "中", "内", "后", "前", "上", "外")
 
-    def suffix_clause_allowed(tokens):
+    def suffix_clause_allowed(tokens, allow_noun=False):
         if not tokens:
             return True
+        if any(token in predicate_chars for token in tokens):
+            return False
         if starts_qualifier(tokens):
             return True
         if tokens[0] == "并" and len(tokens) > 1:
             return any(tuple(tokens[1:1 + len(verb)]) == verb for verb in qualifier_verbs)
-        return False
+        return bool(allow_noun and len(tokens) <= 6)
 
     comma_added = ((longer_raw.count("，") + longer_raw.count(","))
                    > (shorter_raw.count("，") + shorter_raw.count(",")))
@@ -11693,7 +11702,7 @@ def _quote_local_edit_compatible(parent_quote, current_quote, anchor_id=None):
             if cid != before_edge and not prefix_clause_allowed(chunk):
                 return False
         for cid, chunk in clause_chunks(short_end, len(longer_tokens)):
-            if cid != after_edge and not suffix_clause_allowed(chunk):
+            if cid != after_edge and not suffix_clause_allowed(chunk, allow_noun=connector_increase):
                 return False
     if extra_before:
         # 无逗号前置连接词（如“并”）分隔的从句逐段核验，不能以首个限定语涵盖后续独立断言。
@@ -11707,10 +11716,14 @@ def _quote_local_edit_compatible(parent_quote, current_quote, anchor_id=None):
                 current.append(token)
         if current:
             segments.append(current)
-        if len(segments) > 1 and not all(prefix_clause_allowed(segment) for segment in segments):
+        if not all(prefix_clause_allowed(segment) for segment in segments):
             return False
-    if extra_after and extra_after[0] == "并" and not suffix_clause_allowed(extra_after):
-        return False
+    if extra_after:
+        if extra_after[0] == "并":
+            if not suffix_clause_allowed(extra_after):
+                return False
+        elif not suffix_clause_allowed(extra_after, allow_noun=connector_increase):
+            return False
     return True
 
 
