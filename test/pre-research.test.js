@@ -182,7 +182,7 @@ test('v32 迁移：新增模式列与私有表、默认 none、约束与级联�
   db.close();
   db = openDb(file);
   try {
-    assert.equal(db.getMeta('schema_version'), '32');
+    assert.equal(db.getMeta('schema_version'), '33');
     const topic = topicRow(db, 'legacy-v31');
     assert.equal(topic.pre_research_mode, 'none');
     assert.equal(preCount(db, topic.id), 0);

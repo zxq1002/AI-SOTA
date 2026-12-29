@@ -56,7 +56,16 @@ if (!autoR4Parsed.valid) {
   console.warn('DISCUSS_AUTO_R4_TOPICS 配置无效，第四轮自动续修已整组关闭（不输出配置值）');
 }
 
+export function deepReviewConfig(e) {
+  if (!bool(e.DEEP_REVIEW_ENABLED)) return null;
+  const { DEEP_REVIEW_PROJECT: project, DEEP_REVIEW_CLIENT_ID: clientId,
+    DEEP_REVIEW_CLIENT_SECRET: clientSecret, DEEP_REVIEW_REFRESH_TOKEN: refreshToken } = e;
+  if (![project, clientId, clientSecret, refreshToken].every(v => v?.trim())) return null;
+  return { project, clientId, clientSecret, refreshToken, geminiApiKey: e.DEEP_REVIEW_GEMINI_API_KEY || '' };
+}
+
 export const config = {
+  deepReview: deepReviewConfig(env),
   port: Number(env.PORT || 3000),
   host: env.HOST || '0.0.0.0',
   dataDir,

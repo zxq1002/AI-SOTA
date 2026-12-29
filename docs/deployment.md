@@ -1,7 +1,7 @@
 # 部署与运维
 
-> 版本 v1.91.0 · 更新日期 2026-12-29 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
-> 文档修订日期：2026-12-29；上行为项目版本日期。
+> 版本 v1.92.0 · 更新日期 2026-12-30 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 文档修订日期：2026-12-30；上行为项目版本日期。
 
 在 ARM64 Linux 服务器上用 Docker Compose 部署站点，以及日常运维、证书、环境变量与 GitHub Actions 部署。讨论执行器的部署与启用见 [议题申请与讨论执行器](discussion-worker.md)。
 
@@ -373,6 +373,19 @@ curl -sI https://aisota.win/admin/login | grep -iE '^(http/|cache-control):'
 | `DISCUSS_WORKER_TOKEN` | 空 | 讨论执行器调用内部接口 `/internal/worker/*` 的令牌；`DISCUSS_ENABLED=true` 时由部署脚本在服务器上生成，不经过本机。未设置时内部接口不存在 |
 | `DISCUSS_AUTO_R4_TOPICS` | 空（关闭） | 第四轮有限自动续修按议题 `publicId` 灰度白名单，逗号分隔完整标识；去两端空白后精确匹配，不支持通配/前缀/客户端覆盖。任意非法条目整组关闭且日志告警不含配置值；修改后重启站点生效。只对正常模式、库内原值 `discussion` + `research` 的议题开放；关闭只阻止新扣次，已承诺续做由兼容版本收尾；每议题终身最多两次，不因人工重排或恢复补充预算 |
 
+### Deep Review
+
+默认关闭。按 [Google 认证说明](https://developers.google.com/deep-review/docs/authentication)启用 `deepreview.googleapis.com`，使用具备项目配额权限的用户完成 OAuth 离线授权，范围须包含 `https://www.googleapis.com/auth/cloud-platform`。本站使用刷新令牌模式。仅在站点容器环境配置以下变量。可在目标机部署目录权限 0600 的 `.env` 中设置，重建站点容器后生效。部署脚本不会从本机 deploy.env 转发这些变量。不要放进 Worker 环境、站点配置 JSON 或版本库。
+
+| 变量 | 说明 |
+|---|---|
+| `DEEP_REVIEW_ENABLED` | 显式设置 true 开启，缺少必填项时关闭 |
+| `DEEP_REVIEW_PROJECT` | Google Cloud 项目 ID，用作 x-goog-user-project |
+| `DEEP_REVIEW_CLIENT_ID`、`DEEP_REVIEW_CLIENT_SECRET`、`DEEP_REVIEW_REFRESH_TOKEN` | 同一 OAuth 客户端和授权用户的凭据 |
+| `DEEP_REVIEW_GEMINI_API_KEY` | 可选，仅创建评审时传递并由该项目承担推理费，不读取通用 Gemini 密钥 |
+
+先备份数据库、升级执行器至 1.23.0，再发布站点并启用。SQLite v33 新增 deep_reviews 表，含报告外审原文，备份按私密数据保护。跨版本回退前先处理在途任务并按既有流程恢复升级前快照。停用前按需清理远端文档。Alpha 接口以 [REST 文档](https://developers.google.com/deep-review/reference/rest) 为准，使用合成报告验证额度、预估、提交、刷新、删除与再次审议，检查浏览器和日志无凭据。
+
 ## 6. 通过 GitHub Actions 部署
 
 除了在本机执行 `./deploy/deploy.sh`，也可以在 GitHub 上手动触发工作流 `.github/workflows/deploy.yml` 完成同样的部署：Actions 页选择 **deploy** → **Run workflow**，或在本机执行 `gh workflow run deploy`。本机直接执行 `./deploy/deploy.sh` 不经过 GitHub Actions 的 `precheck` 人工核验检查点，需维护者自行核对实际业务变更范围和关联 Issue 的「维护者预核验」复选框状态。
@@ -419,6 +432,8 @@ curl -sI https://aisota.win/admin/login | grep -iE '^(http/|cache-control):'
 手动与自动部署共用按部署 SHA 检出的核验脚本。完整候选集中至少一个关联 Code PR 须包含在部署提交内；其余仅在可证明免部署时豁免。部署核验评论发出后重新收集和判定关联 PR，覆盖标签在关单前最后读取。需要部署的后续关联 PR 缺失时，Issue 保持打开并列出 PR 编号。
 
 ## 本文更新历史
+
+- 2026-12-30 · v1.92.0 新增 Deep Review 认证与 v33 上线说明。
 
 - 2026-12-29 · v1.91.0：补充 v32 数据库迁移（`topics.pre_research_mode` 与私有预研表 `topic_pre_research`）的升级前备份、跨版本回滚与站点/执行器整包回退说明（Issue #334 第二片）。
 - 2026-12-29 · v1.88.0：新增 `DISCUSS_AUTO_R4_TOPICS` 单议题灰度与重启生效说明、`topic_r4_attempts` 幂等附表的一致备份/关闭优先/混部排空回滚约束（Issue #325，执行器本片不变）。

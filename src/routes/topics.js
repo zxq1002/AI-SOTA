@@ -614,17 +614,19 @@ export function createTopicRoutes(d) {
       const report = store.getReport(req.params.id);
       if (!report) return notFound(reply, req);
       const version = store.getVersionById(report.staged_version_id || report.current_version_id);
-      return sendHtml(reply, atv.reportReviewPage({ report, review: topics.latestReviews([report.id]).get(report.id),
+      return sendHtml(reply, atv.reportReviewPage({ report,
+        externalReviews: d.deepReviews.choices(report.id, version?.id ?? null), review: topics.latestReviews([report.id]).get(report.id),
         originalBodyWords: countReportBodyWords(version?.content), reportType: topics.inheritedReportType(report.id), worker: workerStatus(),
         maintenanceMode: topics.getMaintenanceGate().mode, ...ctx(req, reply) }));
     });
 
-    admin.post('/admin/reports/:id/review', async (req, reply) => {
+    admin.post('/admin/reports/:id/review', { preHandler: rejectMultipart }, async (req, reply) => {
       const mErr = topics.isMaintenanceBlocked('review');
       if (mErr) throw new UserError(mErr, 503);
       if (!config.workerToken) throw new UserError('讨论执行器尚未配置，请启用后再提交审议', 409);
       const b = req.body || {};
-      const t = topics.createReportReview({ reportId: req.params.id, versionId: b.version, body: b.body, reportBodyMaxWords: b.reportBodyMaxWords, reportType: b.reportType }, actor(req));
+      if (b.deepReviewId !== undefined && !d.deepReviews.enabled) throw new UserError('Deep Review 未启用', 409);
+      const t = topics.createReportReview({ deepReviewId: b.deepReviewId, reportId: req.params.id, versionId: b.version, body: b.body, reportBodyMaxWords: b.reportBodyMaxWords, reportType: b.reportType }, actor(req));
       setFlash(reply, 'ok', '已提交再次审议；通过后可审核终稿并更新原报告版本');
       return back(reply, `/admin/topics/${t.id}`);
     });
@@ -1184,7 +1186,9 @@ export function createTopicRoutes(d) {
       w.get('/internal/worker/topics/:id', async (req) => {
         const t = topics.get(req.params.id);
         if (!t) throw new UserError('议题不存在', 404);
-        return { topic: brief(t) };
+        const topic = brief(t);
+        if (topic?.review) delete topic.review.externalReview;
+        return { topic };
       });
 
       // 与页面和完成接口共用计数器；只读检查，不改变状态或放行终审。

@@ -11,6 +11,7 @@ import { readFileSync, readdirSync, statSync, existsSync, createReadStream } fro
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { createDeepReviews } from './services/deep-reviews.js';
 import { createStore, UserError, normTags, normCategory, REPORT_PASSWORD_MIN, ADMIN_PASSWORD_MIN } from './services/store.js';
 import {
   createSigner, createRateLimiter, createThrottle, clientKey, safeEqual, verifyPassword, hashPassword, needsRehash, sha256,
@@ -202,7 +203,7 @@ export function markdownGap(content) {
 // mailer：测试时注入假的发信器；未传入时按 SMTP 配置创建（未配置则为 null，议题申请关闭）
 // assetVersion：测试时可注入固定值或取值函数；未传入时按静态资源内容计算（开发环境每次请求重算）
 // briefingClock：测试时可注入简报服务的固定时钟；未传入时使用系统时钟
-export function buildApp({ config: rawConfig, db, logger = false, mailer: mailerOverride, pusher: pusherOverride, assetVersion: assetVersionOverride, cloudflareFetch, cloudflarePurgeTimeoutMs, cloudflareAnalyticsFetch, cloudflareViewsOptions, briefingClock }) {
+export function buildApp({ config: rawConfig, db, logger = false, mailer: mailerOverride, pusher: pusherOverride, assetVersion: assetVersionOverride, deepReviewFetch, cloudflareFetch, cloudflarePurgeTimeoutMs, cloudflareAnalyticsFetch, cloudflareViewsOptions, briefingClock }) {
   const config = { ...SECURITY_DEFAULTS };
   for (const [k, v] of Object.entries(rawConfig)) if (v !== undefined && !(typeof v === 'number' && Number.isNaN(v))) config[k] = v;
   let cloudflareCache = null;
@@ -668,7 +669,9 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   // 报告解读待审通知：MCP 与站内翻译解读共用同一通道
   const reportPendingNotifier = createReportMcpPendingNotifier({ db, config, pusher, mailer, log: app.log });
   // 议题：前台申请与查看、后台审批与上架、执行器内部接口
+  const deepReviews = createDeepReviews(db, config.deepReview, deepReviewFetch);
   const topicRoutes = createTopicRoutes({
+    deepReviews,
     config, store, topics, discussionModels, workerPreflight, signer, mailer, pusher, sendHtml, sameOrigin, setFlash, baseUrl, cookieOpts, ctx,
     assetVer: () => assetVer, notFound: (reply, req) => notFound(reply, req), messagePage: pub.messagePage, log: app.log,
     onReportChanged: (id) => reportChanged(id),
@@ -1061,10 +1064,22 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
       return sendHtml(reply, adm.dashboardPage({ list, stats: store.stats(), filter: status, q, ...ctx(req, reply) }));
     });
 
+    admin.post('/admin/reports/:id/deep-review/:action', { bodyLimit: 16384, preHandler: rejectMultipart }, async (req, reply) => {
+      try {
+        const message = await deepReviews.run(req.params.id, req.params.action, req.body || {});
+        setFlash(reply, 'ok', message);
+        return reply.redirect(`/admin/reports/${Number(req.params.id)}#deep-review`, 303);
+      } catch (error) {
+        if (!(error instanceof UserError)) throw error;
+        return reply.code(error.status).type('text/plain; charset=utf-8').send(error.message);
+      }
+    });
+
     admin.get('/admin/reports/:id', async (req, reply) => {
       const report = store.getReport(req.params.id);
       if (!report) return notFound(reply, req);
       return sendHtml(reply, adm.reportAdminPage({
+        deepReviews: deepReviews.list(report.id), paidKey: deepReviews.paidKey,
         report, review: topics.latestReviews([report.id]).get(report.id), versions: store.listVersions(report.id), groups: store.listGroups(),
         group: report.group_id ? store.getGroup(report.group_id) : null,
         subscribers: { list: subscriptions.listForReport(report.id), stats: subscriptions.reportStats(report.id) }, ...ctx(req, reply),

@@ -184,7 +184,7 @@ function workerPanel(w, opts = {}) {
 
 const FILTERS = ['', 'pending', 'queued', 'discussing', 'completed', 'failed', 'rejected', 'cancelled'];
 
-export function reportReviewPage({ report: r, review, worker, csrf, maintenanceMode = 'normal', originalBodyWords, reportType, draftCount = 0, ...rest }) {
+export function reportReviewPage({ report: r, externalReviews = [], review, worker, csrf, maintenanceMode = 'normal', originalBodyWords, reportType, draftCount = 0, ...rest }) {
   const waiting = review && (['queued', 'discussing'].includes(review.status) || (review.status === 'completed' && !review.report_id));
   // 有暂存版本时以暂存版本为输入（上线前再审议），否则为当前版本
   const staged = r.staged_version_id ? { id: r.staged_version_id, seq: r.staged_seq } : null;
@@ -198,6 +198,10 @@ export function reportReviewPage({ report: r, review, worker, csrf, maintenanceM
         <input type="hidden" name="version" value="${staged ? staged.id : r.current_version_id || ''}">
         <div class="field"><label for="review-body">审议要求（可选）</label><textarea id="review-body" name="body" maxlength="1000" placeholder="例如：核实最新技术进展、补充来源，重点复核成本与落地条件。"></textarea>
           <span class="hint">最多 1000 个字符；留空时全面核实事实、来源与结论。原报告全文会作为本次审议的输入。</span></div>
+        ${externalReviews.length ? html`<fieldset class="field"><legend>附带本次 Deep Review 结果原文</legend>
+          <label><input type="radio" name="deepReviewId" value="" checked> 不附带</label>
+          ${externalReviews.map(r => html`<label><input type="radio" name="deepReviewId" value="${r.id}"> #${r.id} · ${JSON.parse(r.run_config).topology} · ${r.created_at} UTC</label>`)}
+          <p class="hint">仅列出本版本已完成的外审。原文将独立提供给讨论宿主，超过 256 KiB 时截断，不占用审议要求。</p></fieldset>` : ''}
         ${reportTypeField({ value: reportType })}
         ${reportLengthField({ value: validReportBodyMaxWords(originalBodyWords) ? originalBodyWords : '', max: REPORT_BODY_ADMIN_MAX, originalWords: originalBodyWords })}
         <div class="form-actions"><button class="btn primary" type="submit">提交讨论组审议</button></div>

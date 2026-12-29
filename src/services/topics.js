@@ -1379,7 +1379,7 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
   // 再审议的输入是报告的最新版本：有暂存版本时为暂存版本（标题等报告信息取随它保存的值），否则为当前版本。
   // source_state 记录开始时的完整版本状态，应用结果前核对未变。
   // 报告类型通过站内报告关联取得原议题类型并预选；无关联或原值缺失时默认 research，管理员可显式覆盖。
-  function createReportReview({ reportId, versionId, body, reportBodyMaxWords, reportType }, actor) {
+  function createReportReview({ reportId, versionId, deepReviewId, body, reportBodyMaxWords, reportType }, actor) {
     return db.tx(() => {
       const r = db.get('SELECT * FROM reports WHERE id = :id', { id: Number(reportId) || 0 });
       if (!r) throw new UserError('报告不存在', 404);
@@ -1403,6 +1403,20 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
       const t = now();
       const pid = randomBytes(9).toString('base64url');
       const snapshot = { title, seq: v.seq, label: v.label, docDate: v.doc_date, markdown: v.content };
+      if (deepReviewId !== undefined && deepReviewId !== '') {
+        if (!['number', 'string'].includes(typeof deepReviewId) || !/^[1-9]\d*$/.test(deepReviewId) || !Number.isSafeInteger(Number(deepReviewId))) throw new UserError('外审编号无效');
+        const row = db.get(`SELECT id, review_name, created_at, raw_text FROM deep_reviews
+          WHERE id=:id AND report_id=:report AND version_id=:version AND status='succeeded'`,
+        { id: Number(deepReviewId), report: r.id, version: v.id });
+        if (!row?.raw_text?.trim()) throw new UserError('须选择本报告该版本已完成的外审');
+        const bytes = Buffer.from(row.raw_text);
+        const limit = 256 * 1024;
+        const suffix = '\n[外审原文超过 256 KiB，已截断]';
+        let end = limit - Buffer.byteLength(suffix);
+        while ((bytes[end] & 0xc0) === 0x80) end--;
+        snapshot.externalReview = { source: 'google-deep-review', reviewId: row.id, reviewName: row.review_name,
+          createdAt: row.created_at, rawText: bytes.length > limit ? bytes.toString('utf8', 0, end) + suffix : row.raw_text };
+      }
       const id = Number(db.run(`INSERT INTO topics(public_id, title, body, email, status, access_hash, kind,
         source_report_id, source_version_id, source_snapshot, source_state, created_at, updated_at, reviewed_at, queued_at, report_body_max_words, report_type)
         VALUES(:pid, :title, :body, '', 'queued', :ah, 'report_review', :rid, :vid, :snapshot, :state, :t, :t, :t, :t, :maxWords, :rtype)`, {

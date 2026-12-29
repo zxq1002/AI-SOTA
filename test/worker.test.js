@@ -116,6 +116,10 @@ if init_model is None and "--model" in args:
     init_model = args[args.index("--model") + 1]
 if init_model:
     print(json.dumps({"type": "system", "subtype": "init", "model": init_model}), flush=True)
+if os.environ.get("FAKE_EXTERNAL_REVIEW"):
+    assert "核验优先于盲从" in prompt and "input/external-review.md" in prompt
+    assert os.environ["FAKE_EXTERNAL_REVIEW"] not in prompt
+    assert os.environ["FAKE_EXTERNAL_REVIEW"] in open(os.path.join(d, "input", "external-review.md")).read()
 if os.environ.get("FAKE_REVIEW_CONTENT"):
     assert "在原报告版本号上只升一位" in prompt
     assert open(os.path.join(d, "input", "report.md")).read() == os.environ["FAKE_REVIEW_CONTENT"]
@@ -1415,4 +1419,27 @@ test('端到端：拒绝重提后重新审批人工预研材料不复用旧执�
     assert.ok(!finalSources.includes(item), `来源记录不得包含底稿内容 ${item}`);
     assert.ok(!reviewSources.includes(item), `终审材料不得包含底稿内容 ${item}`);
   }
+});
+
+test('端到端：外审独立进入再审议工作区，保留原报告和审议要求', { skip: !hasPython, timeout: 30000 }, async t => {
+  const s = await setup('review-external', t);
+  s.app.topics.cancel(s.topicId, 'test');
+  const raw = '# 测试报告\n\n> 版本：v2.3\n\n原报告正文。';
+  const seed = s.app.store.createDraft({ raw, sourceName: '测试报告-v2.3.md', overrides: { target: 'new' }, actor: 'test' });
+  const r = s.app.store.commitDraft(seed.id, { publish: true }, 'test').report;
+  const text = '合成外审专用标记';
+  const { lastInsertRowid } = s.db.run(`INSERT INTO deep_reviews
+    (report_id,version_id,request_id,document_name,review_name,run_config,status,raw_text)
+    VALUES(:report,:version,'demo','documents/demo','documents/demo/reviews/test','{}','succeeded',:text)`,
+  { report: r.id, version: r.current_version_id, text });
+  const review = s.app.topics.createReportReview({ reportId: r.id, versionId: r.current_version_id,
+    reportBodyMaxWords: 1000, body: '独立核实来源', deepReviewId: lastInsertRowid }, 'test');
+  const w = startWorker(s, { FAKE_REVIEW_CONTENT: raw, FAKE_EXTERNAL_REVIEW: text });
+  const done = await waitFor(() => s.db.get("SELECT * FROM topics WHERE id=:id AND status='completed'", { id: review.id }));
+  assert.ok(done, w.output());
+  const input = name => readFileSync(join(s.discussHome, done.workdir, 'input', name), 'utf8');
+  assert.equal(input('external-review.md'), `<untrusted-external-review>\n${text}\n</untrusted-external-review>\n`);
+  assert.equal(input('report.md'), raw);
+  assert.match(input('topic.md'), /独立核实来源/);
+  assert.ok(!input('topic.md').includes(text) && !done.result_md.includes(text));
 });

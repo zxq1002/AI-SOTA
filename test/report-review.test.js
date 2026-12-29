@@ -1,4 +1,6 @@
 // 报告再审议：后台任务、输入快照、审批终稿与原报告版本更新的边界。
+import { randomUUID } from 'node:crypto';
+import { deepReviewConfig } from '../src/config.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { openDb } from '../src/db.js';
@@ -7,10 +9,10 @@ import { buildApp } from '../src/app.js';
 const worker = { authorization: 'Bearer review-worker' };
 const form = { 'content-type': 'application/x-www-form-urlencoded' };
 
-async function setup(t, extra = {}) {
+async function setup(t, extra = {}, deepReviewFetch) {
   const db = openDb(':memory:');
   const sent = [];
-  const app = buildApp({ db, mailer: { send: async (m) => sent.push(m) }, config: {
+  const app = buildApp({ db, deepReviewFetch, mailer: { send: async (m) => sent.push(m) }, config: {
     siteTitle: '测试站点', publicUrl: 'https://reports.test', adminUser: 'admin', adminPassword: 'review-pass',
     sessionSecret: 'test-secret', secureCookies: false, workerToken: 'review-worker', maxUploadMB: 5,
     localConfigPath: '/nonexistent/review-config.json', ...extra,
@@ -583,4 +585,160 @@ test('审议关联版本溯源：丢弃暂存、删除归档版本与删除整�
   const topic3AfterDel = s.app.topics.get(topic3.id);
   assert.equal(topic3AfterDel.report_id, null, '删除报告后 report_id 为 null');
   assert.equal(topic3AfterDel.report_version_id, null, '删除报告后 report_version_id 为 null');
+});
+
+const deepReview = deepReviewConfig({ DEEP_REVIEW_ENABLED: 'true', DEEP_REVIEW_PROJECT: 'test-project',
+  DEEP_REVIEW_CLIENT_ID: 'test-client', DEEP_REVIEW_CLIENT_SECRET: 'private-client-secret',
+  DEEP_REVIEW_REFRESH_TOKEN: 'private-refresh', DEEP_REVIEW_GEMINI_API_KEY: 'private-gemini' });
+const params = r => ({ version: r.current_version_id, requestId: randomUUID(), topology: 'HIGH' });
+
+function mockGoogle(responses) {
+  const calls = [];
+  const fetcher = async (url, init) => {
+    if (url === 'https://oauth2.googleapis.com/token' && init.body.get('refresh_token') === deepReview.refreshToken) {
+      return Response.json({ access_token: 'private-access', expires_in: 3600 });
+    }
+    calls.push({ url, ...init });
+    const next = responses.shift();
+    if (next instanceof Error) throw next;
+    if (typeof next === 'number') return Response.json({ message: 'private-access' }, { status: next });
+    return Response.json(next);
+  };
+  return { calls, fetcher };
+}
+
+test('外审默认关闭，后台认证、CSRF、multipart 和体积限制先于外发', async t => {
+  assert.equal(deepReviewConfig({ DEEP_REVIEW_ENABLED: '1' }), null);
+  const off = await setup(t);
+  const a = off.seed();
+  assert.equal((await off.post(`/admin/reports/${a.id}/deep-review/quota`)).statusCode, 503);
+  assert.doesNotMatch((await off.app.inject({ url: `/admin/reports/${a.id}`, cookies: off.cookies })).body, /Deep Review/);
+  const { calls, fetcher } = mockGoogle([]);
+  const s = await setup(t, { deepReview }, fetcher);
+  const r = s.seed();
+  const url = `/admin/reports/${r.id}/deep-review/submit`;
+  assert.equal((await s.app.inject({ method: 'POST', url })).statusCode, 401);
+  assert.equal((await s.app.inject({ method: 'POST', url, cookies: s.cookies, headers: form, payload: 'a=b' })).statusCode, 403);
+  assert.equal((await s.app.inject({ method: 'POST', url, cookies: s.cookies,
+    headers: { 'content-type': 'multipart/form-data; boundary=q' }, payload: '--q--\r\n' })).statusCode, 415);
+  assert.equal((await s.post(url, { ...params(r), topology: 'BAD' })).statusCode, 400);
+  s.db.run("UPDATE versions SET content=printf('%.*c',20971521,'a')");
+  assert.equal((await s.post(url, params(r))).statusCode, 413);
+  assert.equal(calls.length, 0);
+});
+
+test('外审七个接口、文档复用与 404 重传、清理及领取原文，独立 UTF-8 截断', async t => {
+  const raw = '<script>外审独有片段</script>' + '文'.repeat(90000);
+  const money = { currencyCode: 'USD', nanos: 500000000 };
+  const { calls, fetcher } = mockGoogle([
+    { maxReviewCountPerWeek: 5, remainingReviewCount: 3 }, { name: 'documents/a' }, { pastReviewCount: 0 },
+    404, { name: 'documents/b' }, { pastReviewCount: 2, lowCost: money, medianCost: money, highCost: money },
+    404, { name: 'documents/c' }, { name: 'operations/documents/c/reviews/one' },
+    {}, { done: true }, { state: 'SUCCEEDED', result: { reviewMarkdown: raw } }, 404,
+  ]);
+  const s = await setup(t, { deepReview }, fetcher);
+  const r = s.seed(), other = s.seed('另一篇');
+  const url = `/admin/reports/${r.id}`;
+  const page = async () => (await s.app.inject({ url, cookies: s.cookies })).body;
+  const run = async (action, data) => {
+    const res = await s.post(url + '/deep-review/' + action, data);
+    assert.equal(res.statusCode, 303, res.body);
+  };
+  const row = () => s.db.get('SELECT * FROM deep_reviews ORDER BY id DESC LIMIT 1');
+  await run('quota');
+  await run('estimate', params(r));
+  assert.match(await page(), /暂无历史参考样本/);
+  await run('estimate', params(r));
+  assert.match(row().estimate, /USD 0.5/);
+  assert.deepEqual(JSON.parse(calls[2].body), { review: { runConfig: { topology: 'HIGH' } } });
+  assert.match(calls[3].url, /documents\/a:estimateReviewCost/);
+  const data = params(r);
+  await run('submit', data);
+  const { id } = row();
+  assert.equal(row().document_name, 'documents/c');
+  assert.equal(row().status, 'pending');
+  assert.equal((await s.post(url + '/deep-review/submit', data)).statusCode, 409);
+  assert.equal((await s.post(url + '/deep-review/clean', { id })).statusCode, 409);
+  const create = report => s.app.topics.createReportReview({ reportId: report.id, versionId: report.current_version_id,
+    deepReviewId: id, reportBodyMaxWords: 1000 }, 'test');
+  assert.throws(() => create(r), /已完成/);
+  await run('refresh', { id });
+  assert.equal(row().status, 'running');
+  await run('refresh', { id });
+  assert.equal(row().status, 'succeeded');
+  assert.throws(() => create(other), /已完成/);
+  await run('clean', { id });
+  await run('clean', { id });
+  assert.ok(row().document_deleted_at);
+  assert.equal(row().raw_text, raw);
+  assert.match(await page(), /&lt;script&gt;外审独有片段/);
+  assert.doesNotMatch(await page(), /<script>外审/);
+  assert.doesNotMatch((await page()) + JSON.stringify(row()), /private-(access|client|gemini|refresh)/);
+  assert.equal(calls.length, 13);
+  assert.ok(calls.every(c => c.headers.authorization === 'Bearer private-access' && c.headers['x-goog-user-project'] === 'test-project'));
+  assert.equal(calls[1].headers['content-type'], 'text/markdown');
+  assert.ok(calls[8].url.endsWith('requestId=' + data.requestId));
+  assert.equal(JSON.parse(calls[8].body).runConfig.geminiApiKey, deepReview.geminiApiKey);
+  assert.equal(calls.at(-1).method, 'DELETE');
+  assert.match(calls.at(-1).url, /force=true/);
+  assert.match((await s.app.inject({ url: url + '/review', cookies: s.cookies })).body, /附带本次 Deep Review/);
+  const res = await s.post(url + '/review', { deepReviewId: id, version: r.current_version_id, body: '独立要求', reportBodyMaxWords: 1000 });
+  assert.match(res.headers.location, /admin\/topics/);
+  const claim = (await s.app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker })).json().topic;
+  assert.equal(claim.body, '独立要求');
+  const ext = claim.review.externalReview;
+  assert.equal(ext.reviewName, 'documents/c/reviews/one');
+  assert.ok(Buffer.byteLength(ext.rawText) <= 256 * 1024);
+  assert.match(ext.rawText, /已截断/);
+  assert.doesNotMatch(ext.rawText, /�/);
+  const poll = await s.app.inject({ url: '/internal/worker/topics/' + claim.id, headers: worker });
+  assert.equal(poll.statusCode, 200);
+  assert.doesNotMatch(poll.body, /外审独有片段/);
+});
+
+test('外审上游失败不回显凭据，超时恢复复用提交 UUID，任务错误可清理', async t => {
+  const { calls, fetcher } = mockGoogle([401, 403, 429, 500, { name: 'documents/a' },
+    new DOMException('private-access', 'TimeoutError'), { name: 'operations/documents/a/reviews/b' },
+    { done: true, error: { message: 'untrusted error text' } }, {}]);
+  const s = await setup(t, { deepReview }, fetcher);
+  const r = s.seed();
+  const base = `/admin/reports/${r.id}/deep-review/`;
+  for (const status of [502, 502, 429, 502]) {
+    const res = await s.post(base + 'quota');
+    assert.equal(res.statusCode, status);
+    assert.doesNotMatch(res.body, /private-access/);
+  }
+  assert.equal((await s.post(base + 'submit', params(r))).statusCode, 504);
+  const row = () => s.db.get('SELECT * FROM deep_reviews');
+  assert.equal(row().status, 'submitting');
+  const { id } = row();
+  assert.equal((await s.post(base + 'recover', { id })).statusCode, 303);
+  assert.equal(calls.at(-1).url, calls.at(-2).url);
+  await s.post(base + 'refresh', { id });
+  assert.equal(row().status, 'failed');
+  await s.post(base + 'clean', { id });
+  assert.ok(row().document_deleted_at);
+});
+
+test('删除预估清理共用文档，缺少综合正文回退摘要，完成响应指定实际评审名称', async t => {
+  const { calls, fetcher } = mockGoogle([{ name: 'documents/doc' }, {}, {}, {},
+    { name: 'documents/new' }, { name: 'operations/documents/new/reviews/op' },
+    { done: true, response: { name: 'documents/new/reviews/actual' } },
+    { state: 'SUCCEEDED', result: { anchoredComments: [{ summary: '不拆分' }] } }]);
+  const s = await setup(t, { deepReview }, fetcher);
+  const r = s.seed();
+  const run = (action, data) => s.post(`/admin/reports/${r.id}/deep-review/${action}`, data);
+  for (let i = 0; i < 2; i++) assert.equal((await run('estimate', params(r))).statusCode, 303);
+  const rows = () => s.db.all('SELECT * FROM deep_reviews ORDER BY id');
+  assert.equal(rows()[0].estimate, '暂无历史参考样本');
+  assert.equal((await run('discard', { id: rows()[0].id })).statusCode, 303);
+  assert.equal(rows().length, 1);
+  assert.ok(rows()[0].document_deleted_at);
+  assert.equal(calls[3].method, 'DELETE');
+  await run('submit', params(r));
+  await run('refresh', { id: rows()[1].id });
+  assert.equal(rows()[1].review_name, 'documents/new/reviews/actual');
+  assert.match(rows()[1].raw_text, /锚定批注共 1 条/);
+  assert.doesNotMatch(rows()[1].raw_text, /不拆分/);
+  assert.ok(calls.at(-1).url.endsWith('/documents/new/reviews/actual'));
 });

@@ -205,7 +205,7 @@ test('v31 迁移为存量报告增加 hot 默认 0 与 CHECK 约束', (t) => {
   db.close();
   db = openDb(path);
   try {
-    assert.equal(db.getMeta('schema_version'), '32');
+    assert.equal(db.getMeta('schema_version'), '33');
     assert.deepEqual(
       db.all('SELECT slug, hot FROM reports ORDER BY slug').map((r) => [r.slug, r.hot]),
       [['mig-draft', 0], ['mig-pub', 0], ['mig-unpub', 0]],
