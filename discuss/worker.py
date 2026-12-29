@@ -9874,6 +9874,61 @@ def r4_telemetry_path(topic):
     return _private_state_path("r4-telemetry", topic)
 
 
+def stage_execution_state_path(topic):
+    return _private_state_path("stage-executions", topic)
+
+
+def _stage_execution_batch(record):
+    return (record.get("startEventId"), record.get("dispatchResumeEventId"),
+            record.get("originResumeEventId"))
+
+
+def read_stage_execution_records(topic):
+    try:
+        data = _read_private_json(stage_execution_state_path(topic))
+    except FileNotFoundError:
+        return []
+    except Exception:
+        return []
+    if (not isinstance(data, dict) or data.get("version") != 1
+            or data.get("topicKey") != _topic_key(topic)
+            or not isinstance(data.get("records"), list)):
+        return []
+    records = []
+    for record in data["records"][:200]:
+        if not isinstance(record, dict):
+            continue
+        stage = record.get("stage")
+        sha = record.get("reportSha256")
+        if not isinstance(stage, str) or not stage or len(stage) > 40:
+            continue
+        if sha is not None and not (isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha)):
+            continue
+        if any(value is not None and (type(value) is not int or isinstance(value, bool))
+               for value in (record.get("startEventId"), record.get("dispatchResumeEventId"),
+                             record.get("originResumeEventId"))):
+            continue
+        records.append({"stage": stage, "startEventId": record.get("startEventId"),
+                        "originResumeEventId": record.get("originResumeEventId"),
+                        "dispatchResumeEventId": record.get("dispatchResumeEventId"),
+                        "reportSha256": sha,
+                        "recordedAt": record.get("recordedAt") if isinstance(record.get("recordedAt"), str) else now_iso()})
+    return records
+
+
+def persist_stage_execution(topic, record):
+    if not isinstance(topic, dict) or topic.get("id") is None or not topic.get("publicId"):
+        return False
+    records = [item for item in read_stage_execution_records(topic)
+               if not (item.get("stage") == record.get("stage")
+                       and _stage_execution_batch(item) == _stage_execution_batch(record))]
+    records.append(record)
+    records = records[-200:]
+    data = {"version": 1, "topicKey": _topic_key(topic), "records": records}
+    _write_private_json_atomic(stage_execution_state_path(topic), data)
+    return True
+
+
 def _read_private_json(path, max_bytes=4 * 1024 * 1024):
     path = Path(path)
     try:
@@ -10087,35 +10142,79 @@ def _strong_seat_plan(model_config, verdict=None):
     return rows
 
 
+def _seat_declared_tokens(text):
+    if not isinstance(text, str):
+        return []
+    return [part for part in re.split(r"[\s/|,，、·+()（）\[\]【】]+", text.strip().lower()) if part]
+
+
+def _strong_seat_allowed_tokens(row):
+    keys = {str(row.get("id") or "").lower(), str(row.get("seat") or "").lower(),
+            str(row.get("persona") or "").lower()}
+    if row.get("seat") == "verifier":
+        keys.update({"核验席", "verifier", "code-reviewer"})
+    elif row.get("seat") == "skeptic":
+        keys.update({"质疑席", "skeptic", "security-auditor"})
+    return {key for key in keys if key}
+
+
 def _match_strong_seat(item, plan_rows):
+    """严格按冻结席位匹配：索引与名称冲突、未知名称或名称子串一律拒绝。"""
     if not isinstance(item, dict) or not plan_rows:
         return None
-    seat_index = item.get("seatIndex", item.get("seat_index"))
-    if type(seat_index) is int and not isinstance(seat_index, bool):
-        row = next((r for r in plan_rows if r["seatIndex"] == seat_index), None)
-        if row:
-            return row
-    seat_id = str(item.get("seat_id") or item.get("seatId") or "").lower()
-    for row in plan_rows:
-        if seat_id and seat_id == row["id"].lower():
-            return row
-    raw = item.get("seat")
-    text = raw.lower() if isinstance(raw, str) else ("" if raw is None else str(raw).lower())
-    for row in plan_rows:
-        keys = {row["id"].lower(), row["seat"].lower(), str(row.get("persona") or "").lower()}
-        if row["seat"] == "verifier":
-            keys.update({"核验席", "verifier", "code-reviewer"})
-        else:
-            keys.update({"质疑席", "skeptic", "security-auditor"})
-        if any(k and k in text for k in keys):
-            return row
-    location = item.get("location") if isinstance(item.get("location"), str) else ""
-    m = re.search(r"/([0-9]{2})-([A-Za-z0-9_-]+)\.md$", location)
-    if m:
-        row = next((r for r in plan_rows if r["seatIndex"] == int(m.group(1))), None)
-        if row:
-            return row
-    return None
+    if "seatIndex" in item or "seat_index" in item:
+        if "seatIndex" in item and "seat_index" in item and item.get("seatIndex") != item.get("seat_index"):
+            return None
+        raw_index = item.get("seatIndex") if "seatIndex" in item else item.get("seat_index")
+        if type(raw_index) is not int or isinstance(raw_index, bool):
+            return None
+        seat_index = raw_index
+    else:
+        seat_index = None
+    seat_id_raw = item.get("seat_id", item.get("seatId"))
+    if item.get("seat_id") is not None and item.get("seatId") is not None and item.get("seat_id") != item.get("seatId"):
+        return None
+    if seat_id_raw is not None and not isinstance(seat_id_raw, str):
+        return None
+    seat_id = seat_id_raw.strip().lower() if isinstance(seat_id_raw, str) and seat_id_raw.strip() else None
+    raw_seat = item.get("seat")
+    if raw_seat is not None and not isinstance(raw_seat, str):
+        return None
+    seat_text = raw_seat.strip() if isinstance(raw_seat, str) and raw_seat.strip() else None
+    if raw_seat is not None and seat_text is None:
+        return None
+    candidates = list(plan_rows)
+    if seat_index is not None:
+        matched = [row for row in candidates if row["seatIndex"] == seat_index]
+        if not matched:
+            return None
+        candidates = matched
+    if seat_id is not None:
+        matched = [row for row in candidates if str(row.get("id") or "").lower() == seat_id]
+        if not matched:
+            return None
+        candidates = matched
+    if seat_text is not None:
+        tokens = _seat_declared_tokens(seat_text)
+        if not tokens:
+            return None
+        matched = [row for row in candidates if all(tok in _strong_seat_allowed_tokens(row) for tok in tokens)]
+        if len(matched) != 1:
+            return None
+        candidates = matched
+    if seat_index is None and seat_id is None and seat_text is None:
+        location = item.get("location") if isinstance(item.get("location"), str) else ""
+        match = re.search(r"/([0-9]{2})-([A-Za-z0-9_-]+)\.md$", location)
+        if not match:
+            return None
+        row = next((r for r in plan_rows if r["seatIndex"] == int(match.group(1))), None)
+        if not row:
+            return None
+        slug = match.group(2).lower()
+        if slug and slug != persona_slug(row.get("persona")):
+            return None
+        return row
+    return candidates[0] if len(candidates) == 1 else None
 
 
 def _blocking_phase(item, row, verdict):
@@ -10213,66 +10312,80 @@ def _copy_lists(value):
 
 
 def _list_regular_files_bounded(wd, root_parts, max_files=200, max_bytes=8 * 1024 * 1024):
+    """完整读取归档文件清单；任何不可读、符号链接、非常规文件、截断或超限都返回 None，绝不返回部分清单。"""
     if not wd or not root_parts:
-        return []
+        return None
     try:
         root_fd = _open_dirs(wd, list(root_parts))
     except Exception:
-        return []
-    out, budget = [], {"bytes": 0, "truncated": False}
+        return None
+    out, budget = [], {"bytes": 0, "failed": False}
 
     def walk(parts, dir_fd):
-        if len(out) >= max_files or budget["truncated"]:
+        if budget["failed"]:
             return
         try:
             with os.scandir(dir_fd) as entries:
                 items = sorted(entries, key=lambda e: e.name)
         except OSError:
+            budget["failed"] = True
             return
         for entry in items:
-            if len(out) >= max_files or budget["truncated"]:
+            if budget["failed"]:
                 return
             if entry.is_symlink():
-                continue
+                budget["failed"] = True
+                return
             if entry.is_dir(follow_symlinks=False):
                 try:
                     child_fd = os.open(entry.name, _DIR_FLAGS, dir_fd=dir_fd)
                 except OSError:
-                    continue
+                    budget["failed"] = True
+                    return
                 try:
                     walk(parts + [entry.name], child_fd)
                 finally:
                     os.close(child_fd)
                 continue
             if not entry.is_file(follow_symlinks=False):
-                continue
+                budget["failed"] = True
+                return
+            if len(out) >= max_files:
+                budget["failed"] = True
+                return
             try:
                 fd = os.open(entry.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
                              dir_fd=dir_fd)
             except OSError:
-                continue
+                budget["failed"] = True
+                return
             try:
                 st = os.fstat(fd)
                 if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-                    continue
+                    budget["failed"] = True
+                    return
                 if budget["bytes"] + st.st_size > max_bytes:
-                    budget["truncated"] = True
+                    budget["failed"] = True
                     return
                 chunks, total = [], 0
-                while total <= st.st_size:
-                    chunk = os.read(fd, min(65536, max(1, st.st_size + 1 - total)))
+                while True:
+                    chunk = os.read(fd, 65536)
                     if not chunk:
                         break
                     chunks.append(chunk)
                     total += len(chunk)
-                data = b"".join(chunks)
-                if total > max_bytes:
-                    budget["truncated"] = True
+                    if total > max_bytes or total > st.st_size:
+                        budget["failed"] = True
+                        return
+                if total != st.st_size:
+                    budget["failed"] = True
                     return
+                data = b"".join(chunks)
                 out.append(("/".join(parts + [entry.name]), data))
                 budget["bytes"] += len(data)
             except OSError:
-                continue
+                budget["failed"] = True
+                return
             finally:
                 os.close(fd)
 
@@ -10280,17 +10393,159 @@ def _list_regular_files_bounded(wd, root_parts, max_files=200, max_bytes=8 * 102
         walk(list(root_parts), root_fd)
     finally:
         os.close(root_fd)
+    if budget["failed"]:
+        return None
     return out
 
 
-def compute_archive_digest(wd, archive_parts):
+def compute_archive_manifest(wd, archive_parts, max_files=200, max_bytes=8 * 1024 * 1024):
     if not wd or not archive_parts:
         return None
-    files = _list_regular_files_bounded(wd, list(archive_parts))
+    files = _list_regular_files_bounded(wd, list(archive_parts), max_files=max_files, max_bytes=max_bytes)
     if not files:
         return None
-    manifest = [[rel, _sha256_bytes(data)] for rel, data in files]
-    return _sha256_text(_canonical_json(manifest))
+    manifest = sorted([[rel, _sha256_bytes(data)] for rel, data in files], key=lambda item: item[0])
+    return {"files": manifest, "digest": _sha256_text(_canonical_json(manifest))}
+
+
+def compute_archive_digest(wd, archive_parts):
+    manifest = compute_archive_manifest(wd, archive_parts)
+    return manifest["digest"] if manifest else None
+
+
+_R4_FORMAL_VERDICT_CORE_KEYS = (
+    "complete", "depth", "collect", "opinions_complete", "opinion_problems", "collected_only",
+    "required_delivery_met", "passable", "not_passable_reasons", "voting_mode",
+    "voting_contract_problems", "seat_verdicts", "strong_objections", "strong_unparsed",
+    "ordinary_objections", "seat_origin_proofs", "approving_origins", "degraded_seats",
+    "problems", "status", "quorum_met", "local_quorum_met", "plugin_exit",
+)
+
+
+def _r4_verdict_core_matches(disk_verdict, adopted_verdict):
+    if not isinstance(disk_verdict, dict) or not isinstance(adopted_verdict, dict):
+        return False
+    for key in _R4_FORMAL_VERDICT_CORE_KEYS:
+        if key in disk_verdict or key in adopted_verdict:
+            if _canonical_json(disk_verdict.get(key)) != _canonical_json(adopted_verdict.get(key)):
+                return False
+    return True
+
+
+def _r4_expected_seat_plan(model_config, verdict):
+    try:
+        if isinstance(model_config, dict):
+            defaults = json.loads(MODEL_DEFAULTS.read_text(encoding="utf-8"))
+            seats = configured_seats(model_config, defaults)["seats"]
+            if len(seats) == 5:
+                return [{"index": index, "persona": row.get("persona"), "id": row.get("id")}
+                        for index, row in enumerate(seats)]
+    except Exception:
+        pass
+    rows = verdict.get("seat_verdicts") if isinstance(verdict, dict) else None
+    if not isinstance(rows, list) or len(rows) != 5:
+        return None
+    by_index = {}
+    for row in rows:
+        if (not isinstance(row, dict) or type(row.get("index")) is not int
+                or isinstance(row.get("index"), bool) or not (0 <= row["index"] <= 4)
+                or row["index"] in by_index):
+            return None
+        persona = row.get("persona")
+        if not isinstance(persona, str) or not persona.strip() or not persona_slug(persona):
+            return None
+        by_index[row["index"]] = {"index": row["index"], "persona": persona, "id": row.get("seat")}
+    return [by_index[index] for index in range(5)]
+
+
+def _r4_formal_manifest(wd, archive_parts, verdict, model_config=None):
+    """完整正式归档清单与身份核对；任何必需件缺失、失效、漂移或读取截断一律返回 None。"""
+    if not wd or not archive_parts or not isinstance(verdict, dict):
+        return None
+    if not (verdict.get("complete") is True or verdict.get("collected_only") is True):
+        return None
+    if verdict.get("strong_unparsed"):
+        return None
+    if verdict.get("status") not in (None, "completed") or verdict.get("plugin_exit") not in (None, 0):
+        return None
+    manifest = compute_archive_manifest(wd, archive_parts)
+    if manifest is None:
+        return None
+    roots = [tuple(archive_parts)]
+    if archive_parts[-1] != "result":
+        roots.append(tuple(archive_parts) + ("result",))
+    summary_ok = False
+    for base in roots:
+        try:
+            parsed = json.loads(safe_read(wd, *base, "summary.json", errors="strict"))
+            if isinstance(parsed, dict):
+                summary_ok = True
+                break
+        except Exception:
+            continue
+    if not summary_ok:
+        return None
+    verdict_ok = False
+    for base in roots:
+        try:
+            disk = json.loads(safe_read(wd, *base, "verdict.json", errors="strict"))
+        except Exception:
+            continue
+        if _r4_verdict_core_matches(disk, verdict):
+            verdict_ok = True
+            break
+    if not verdict_ok:
+        return None
+    plan = _r4_expected_seat_plan(model_config, verdict)
+    if not plan:
+        return None
+    complete = verdict.get("complete") is True and verdict.get("collected_only") is not True
+    required_phase_files = [("responses", "independent-advice")]
+    if complete:
+        required_phase_files.append(("critiques", "cross-critique"))
+        if verdict.get("depth") == "deep":
+            required_phase_files.append(("revisions", "revision-after-critique"))
+    degraded_missing = {}
+    for item in verdict.get("degraded_seats") or []:
+        if not isinstance(item, dict) or type(item.get("index")) is not int or isinstance(item.get("index"), bool):
+            continue
+        missing_phases = item.get("missing_phases")
+        if isinstance(missing_phases, list):
+            for phase_name in missing_phases:
+                if phase_name in ("responses", "critiques", "revisions"):
+                    degraded_missing.setdefault(phase_name, set()).add(item["index"])
+    for directory, _phase in required_phase_files:
+        allowed_missing = degraded_missing.get(directory, set())
+        expected_rows = [row for row in plan if row["index"] not in allowed_missing]
+        if not expected_rows:
+            return None
+        found = False
+        for base in roots:
+            count = 0
+            for row in expected_rows:
+                parts = (*base, directory, f"{row['index']:02d}-{persona_slug(row['persona'])}.md")
+                try:
+                    safe_read(wd, *parts, errors="strict")
+                    count += 1
+                except Exception:
+                    continue
+            if count == len(expected_rows):
+                found = True
+                break
+        if not found:
+            return None
+    if complete:
+        synthesis_ok = False
+        for base in roots:
+            try:
+                safe_read(wd, *base, "synthesis.md", errors="strict")
+                synthesis_ok = True
+                break
+            except Exception:
+                continue
+        if not synthesis_ok:
+            return None
+    return manifest
 
 
 def _seat_dispatch_trust(wd, archive_parts, row, verdict, control):
@@ -10388,6 +10643,7 @@ def _parse_declared_material(item):
 
 
 def _allowed_blocking_material_paths(wd, stage, result, role):
+    """按当前阶段、角色与实际采纳的送审版本派生唯一材料路径；缺少权威绑定时返回空。"""
     role = _blocking_material_role({"materialRole": role})
     paths = []
     if role == "report":
@@ -10395,20 +10651,10 @@ def _allowed_blocking_material_paths(wd, stage, result, role):
         rel = _normalize_material_rel(report_file)
         if rel:
             paths.append(rel)
-    elif role in ("body", "r4-body"):
-        for rel in ([f"sota/{stage}-body.md"] if stage in ("r2", "r3") else []) + ["sota/r4-body.md"]:
-            if rel not in paths:
-                paths.append(rel)
-    elif role in ("evidence", "r4-evidence"):
-        for rel in ([f"sota/{stage}-evidence.md"] if stage in ("r2", "r3") else []) + ["sota/r4-evidence.md", "sota/research.md"]:
-            if rel not in paths:
-                paths.append(rel)
-    elif role in ("brief", "r4-brief"):
-        for rel in ([f"sota/{stage}-brief.md"] if stage in ("r2", "r3") else []) + ["sota/r4-brief.md"]:
-            if rel not in paths:
-                paths.append(rel)
-    elif role == "sources":
-        paths.append("sota/research.md")
+    elif role in ("body", "evidence", "brief"):
+        if stage in ("r2", "r3", "r4"):
+            paths.append(f"sota/{stage}-{role}.md")
+    # research.md 只由宿主提炼为送审证据摘要，不是实际内联的送审版本，不能单独作为已核实材料。
     return paths
 
 
@@ -10437,21 +10683,20 @@ def _prior_report_stage(stage):
 
 
 def resolve_stage_report_file(wd, stage, result):
-    """以调度器已采纳的前序阶段工作稿为准；仅在没有前序记录时兼容直接调用。"""
+    """以调度器已采纳的前序阶段工作稿为准；前序记录缺失时不回退到本轮宿主自填的路径。"""
     prior = _prior_report_stage(stage)
-    if prior and wd:
-        try:
-            prior_result = load_result(wd, prior) or {}
-            report = prior_result.get("report_file")
-            if isinstance(report, str) and report.strip():
-                return report.strip()
-        except Exception:
-            pass
-    if isinstance(result, dict):
-        report = result.get("report_file")
-        if isinstance(report, str) and report.strip():
-            return report.strip()
-    return None
+    if not prior or not wd:
+        return None
+    try:
+        prior_result = load_result(wd, prior) or {}
+    except Exception:
+        return None
+    if prior_result.get("status") != "done":
+        return None
+    report = prior_result.get("report_file")
+    if not isinstance(report, str) or not report.strip():
+        return None
+    return _normalize_material_rel(report)
 
 
 def manuscript_snapshot(wd, stage, result):
@@ -10890,6 +11135,9 @@ def claim_anchor_matches(parent_anchor, observation):
         return False
     if parent_span.count(anchor_id) != 1 or current_span.count(anchor_id) != 1:
         return False
+    # 同一编号条款可能包含多个独立论断；仅当跨轮区间均唯一限定为单个论断时才信任编号锚点。
+    if len(_claim_units(parent_span)) != 1 or len(_claim_units(current_span)) != 1:
+        return False
     parent_doc = _material_text_from(parent_anchor)
     current_doc = _material_text_from(observation)
     if parent_doc and parent_doc.count(anchor_id) != 1:
@@ -10946,7 +11194,16 @@ def _line_range_has_lineage(parent_lines, current_lines, p_bounds, c_bounds):
             if pi0 >= i1 and pi1 <= i2 and ci0 >= j1 and ci1 <= j2:
                 # 仅在局部替换块内建立映射；整章大幅重写或跨段同时替换一律保守拒绝。
                 if (i2 - i1) <= max(8, (pi1 - pi0) * 3 + 4) and (j2 - j1) <= max(8, (ci1 - ci0) * 3 + 4):
-                    return True
+                    p_len, c_len = i2 - i1, j2 - j1
+                    if p_len == c_len:
+                        # 等长局部块按行位置一一映射，要求父区间映射后的整段落在当前区间内。
+                        mapped_start = j1 + (pi0 - i1)
+                        mapped_end = j1 + (pi1 - i1)
+                        if ci0 <= mapped_start and mapped_end <= ci1:
+                            return True
+                    elif pi0 == i1 and pi1 == i2 and ci0 == j1 and ci1 == j2:
+                        # 长度变化时必须由整块替换整体对应，子区间无法唯一映射则拒绝。
+                        return True
     # 整块搬移：父区间与当前区间存在唯一相同的整段文本块，且确实落在对方目标区间内。
     p_seq = parent_lines[pi0:pi1]
     c_seq = current_lines[ci0:ci1]
@@ -12435,6 +12692,29 @@ def strong_blockers_sync_ack_accepted(response, batch):
     return True
 
 
+def r4_cycle_result_ack_accepted(response, payload=None):
+    """仅接受匹配三期协议与周期身份的明确受理回执；旧站点 active=true 不算确认。"""
+    if not isinstance(response, dict) or response.get("active") is False:
+        return False
+    tracking = response.get("tracking") if isinstance(response.get("tracking"), dict) else {}
+    version = response.get("trackingVersion", tracking.get("version"))
+    if version != R4_TRACKING_PROTOCOL or isinstance(version, bool):
+        return False
+    ack = None
+    for candidate in (response.get("r4CycleResultAck"), tracking.get("r4CycleResult"),
+                      response.get("r4CycleResult")):
+        if isinstance(candidate, dict):
+            ack = candidate
+            break
+    if not isinstance(ack, dict) or ack.get("accepted") is not True:
+        return False
+    if isinstance(payload, dict):
+        for field in ("startEventId", "originResumeEventId", "autoNo", "executionMode"):
+            if field in ack and ack.get(field) != payload.get(field):
+                return False
+    return True
+
+
 def plan_strong_blockers_sync(ledger, mode="delta", max_items=R4_SYNC_MAX_ITEMS,
                               max_bytes=R4_SYNC_MAX_BYTES, max_batches=R4_SYNC_MAX_BATCHES):
     if mode not in ("delta", "full"):
@@ -13652,6 +13932,36 @@ def call_total_tokens(provider, tokens):
     return sum(tokens.get(k, 0) for k in CLAUDE_TOKEN_KEYS)
 
 
+def validated_cli_usage(usage):
+    """严格校验兼容席位 CLI 返回的 usage；缺必需字段或类型非法时返回 None，绝不折算为 0。"""
+    if not isinstance(usage, dict) or not usage:
+        return None
+    def nonneg(value):
+        return type(value) is int and 0 <= value < 10 ** 13
+    if not (nonneg(usage.get("input_tokens")) and nonneg(usage.get("output_tokens"))):
+        return None
+    for key in ("cache_read_input_tokens", "cache_creation_input_tokens"):
+        if key in usage and not nonneg(usage.get(key)):
+            return None
+    cache = usage.get("cache_creation")
+    if cache is not None:
+        if not isinstance(cache, dict):
+            return None
+        for key in ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"):
+            if key in cache and not nonneg(cache.get(key)):
+                return None
+    cache = cache if isinstance(cache, dict) else {}
+    tokens = {
+        "input": usage["input_tokens"], "output": usage["output_tokens"],
+        "cache_read": usage.get("cache_read_input_tokens", 0),
+        "cache_write_5m": cache.get("ephemeral_5m_input_tokens", 0),
+        "cache_write_1h": cache.get("ephemeral_1h_input_tokens", 0),
+    }
+    tokens["cache_write_unsplit"] = max(
+        0, usage.get("cache_creation_input_tokens", 0) - tokens["cache_write_5m"] - tokens["cache_write_1h"])
+    return tokens
+
+
 def usage_attribution(collected, host_session, archives, seat_models, home, on=None, workdir="", owner_pids=frozenset()):
     """把采集结果归属到宿主、席位、讨论目录内其他会话、未能证明归属的会话与同期其他会话；返回 (calls, totals)"""
     calls = []
@@ -14271,12 +14581,33 @@ def claim_request_payload(readiness=None):
     }
 
 
+_R4_ATTEMPT_VERDICT_KEYS = (
+    "status", "plugin_exit", "depth", "complete", "quorum_met", "local_quorum_met",
+    "collected_only", "voting_mode", "required_delivery_met", "passable",
+    "not_passable_reasons", "problems", "degraded_seats", "strong_unparsed",
+    "voting_contract_problems", "ordinary_objections", "seat_verdicts",
+    "seat_origin_proofs", "approving_origins", "strong_objections",
+)
+_R4_CANONICAL_MATERIAL_ROLES = ("report", "r4-body", "r4-evidence", "r4-brief", "sources")
+
+
+def _r4_raw_field(source, names):
+    present = [name for name in names if name in source]
+    if not present:
+        return None, False, False
+    value = source[present[0]]
+    for name in present[1:]:
+        if _canonical_json(source[name]) != _canonical_json(value):
+            return None, True, True
+    return value, True, False
+
+
 def build_r4_attempt_candidate(topic, wd, stage, result, verdict, raw_blocking, model_config, control):
-    """从调度器已核验的正式 r4 归档构造 #325 r4Attempt v1；任一必要条件不满足返回 None，交回普通失败路径。"""
+    """从调度器已核验的正式 r4 归档构造 #325 r4Attempt v1；任何异常、冲突、丢失或超限整组拒绝。"""
     try:
         if stage != "r4" or not isinstance(topic, dict) or not isinstance(verdict, dict):
             return None
-        if not wd or not isinstance(raw_blocking, list):
+        if not wd or not isinstance(raw_blocking, list) or not raw_blocking or len(raw_blocking) > 32:
             return None
         auto = topic.get("autoR4") if isinstance(topic.get("autoR4"), dict) else {}
         if auto.get("canSubmit") is not True:
@@ -14309,27 +14640,43 @@ def build_r4_attempt_candidate(topic, wd, stage, result, verdict, raw_blocking, 
         archive_parts = _archive_parts(wd, stage, result, verdict)
         if not archive_parts:
             return None
-        archive_digest = compute_archive_digest(wd, archive_parts)
-        if not isinstance(archive_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", archive_digest):
+        manifest = _r4_formal_manifest(wd, archive_parts, verdict, model_config)
+        if manifest is None:
             return None
-        v = json.loads(json.dumps(verdict, ensure_ascii=False))
-        for key in ("blocking", "blocking_items", "counts", "delivery", "deliveries", "_source"):
-            v.pop(key, None)
-        depth = getattr(control, "verify_depth", None) or v.get("depth")
+        archive_digest = manifest["digest"]
+        # 按白名单拷贝判定，绝不携带 synthesis/summary 等私有或非协议对象。
+        v = json.loads(json.dumps({key: verdict[key] for key in _R4_ATTEMPT_VERDICT_KEYS if key in verdict},
+                                  ensure_ascii=False))
+        depth = getattr(control, "verify_depth", None)
+        if depth is not None and depth not in ("standard", "deep"):
+            return None
+        verdict_depth = v.get("depth")
+        if verdict_depth is not None and verdict_depth not in ("standard", "deep"):
+            return None
+        if depth is not None and verdict_depth is not None and depth != verdict_depth:
+            return None
+        depth = depth or verdict_depth
         plugin_exit = getattr(control, "verify_exit_code", None)
         if type(plugin_exit) is not int or isinstance(plugin_exit, bool):
             plugin_exit = v.get("plugin_exit")
-        v["status"] = v.get("status") or ("completed" if plugin_exit == 0 else "failed")
-        v["plugin_exit"] = plugin_exit if type(plugin_exit) is int and not isinstance(plugin_exit, bool) else 0
+        if v.get("status") not in (None, "completed"):
+            return None
+        if v.get("plugin_exit") not in (None, 0):
+            return None
+        if plugin_exit not in (None, 0):
+            return None
+        v["status"] = "completed"
+        v["plugin_exit"] = 0
         v["depth"] = depth
-        v["complete"] = v.get("complete") is True
-        v["quorum_met"] = v.get("quorum_met") is True
-        v["local_quorum_met"] = v.get("local_quorum_met") if isinstance(v.get("local_quorum_met"), bool) else bool(verdict_quorum_met(verdict))
-        if v["status"] != "completed" or v["plugin_exit"] != 0 or depth not in ("standard", "deep"):
+        if depth not in ("standard", "deep"):
             return None
-        if v["complete"] is not True or v.get("collected_only") is not False or v.get("quorum_met") is not True:
+        if v.get("complete") is not True or v.get("collected_only") is not False or v.get("quorum_met") is not True:
             return None
-        if v.get("local_quorum_met") is not True or v.get("required_delivery_met") is not True:
+        local_quorum = v.get("local_quorum_met")
+        if local_quorum is None:
+            local_quorum = bool(verdict_quorum_met(verdict))
+        v["local_quorum_met"] = local_quorum
+        if local_quorum is not True or v.get("required_delivery_met") is not True:
             return None
         if v.get("passable") is not False or v.get("voting_mode") is not None:
             return None
@@ -14346,123 +14693,206 @@ def build_r4_attempt_candidate(topic, wd, stage, result, verdict, raw_blocking, 
                 or not isinstance(proofs, list) or len(proofs) != 5
                 or not isinstance(strong_objections, list) or not 1 <= len(strong_objections) <= 5):
             return None
-        if not isinstance(v.get("approving_origins"), int) or not 2 <= v["approving_origins"] <= 5:
+        if type(v.get("approving_origins")) is not int or isinstance(v.get("approving_origins"), bool) \
+                or not 2 <= v["approving_origins"] <= 5:
             return None
-        for item in strong_objections:
-            if not isinstance(item, dict) or item.get("verdict") != "REVISE":
-                return None
-            if item.get("seat") not in ("skeptic", "verifier") or type(item.get("index")) is not int or not isinstance(item.get("phase"), str):
-                return None
-        plan = _strong_seat_plan(model_config, verdict)
         try:
             defaults = json.loads(MODEL_DEFAULTS.read_text(encoding="utf-8"))
             full_plan = configured_seats(model_config, defaults)["seats"]
         except Exception:
-            full_plan = plan
-        strong_keys = {(item.get("index"), item.get("seat"), item.get("phase")) for item in strong_objections}
+            full_plan = None
+        plan = _strong_seat_plan(model_config, verdict)
+        if not plan:
+            return None
+        expected_plan = _r4_expected_seat_plan(model_config, v)
+        if not expected_plan:
+            return None
+        seat_by_index = {}
+        for index, row in enumerate(seat_verdicts):
+            if not isinstance(row, dict):
+                return None
+            row_index = row.get("index")
+            if type(row_index) is not int or isinstance(row_index, bool) or not (0 <= row_index <= 4) or row_index in seat_by_index:
+                return None
+            seat_by_index[row_index] = row
+            expected = expected_plan[row_index]
+            if row.get("persona") != expected.get("persona"):
+                return None
+            if full_plan is not None:
+                frozen = full_plan[row_index]
+                if row.get("seat") != frozen.get("seat") or row.get("policy") != frozen.get("votingPolicy"):
+                    return None
+        if set(seat_by_index) != {0, 1, 2, 3, 4}:
+            return None
+        seen_proof_ids = set()
+        for proof in proofs:
+            if not isinstance(proof, dict) or proof.get("verified") is not True:
+                return None
+            seat_id = proof.get("seatId", proof.get("seat_id"))
+            if not isinstance(seat_id, str) or not seat_id or seat_id in seen_proof_ids:
+                return None
+            seen_proof_ids.add(seat_id)
+        strong_keys = set()
+        for item in strong_objections:
+            if not isinstance(item, dict) or item.get("verdict") != "REVISE":
+                return None
+            if item.get("seat") not in ("skeptic", "verifier") or type(item.get("index")) is not int \
+                    or isinstance(item.get("index"), bool) or not isinstance(item.get("phase"), str):
+                return None
+            row = next((r for r in plan if r["seatIndex"] == item["index"]), None)
+            if row is None or row["seat"] != item["seat"]:
+                return None
+            seat_row = seat_by_index.get(item["index"])
+            if seat_row is None or seat_row.get("final") != "REVISE" \
+                    or (seat_row.get("final_phase") or seat_row.get("finalPhase")) != item["phase"]:
+                return None
+            key = (item["index"], item["seat"], item["phase"])
+            if key in strong_keys:
+                return None
+            strong_keys.add(key)
         blocking_items = []
-        ordinal = 0
         seen_keys = set()
-        for index, raw in enumerate(raw_blocking):
+        used_ordinals = set()
+        next_ordinal = 0
+        for raw in raw_blocking:
             if not isinstance(raw, dict):
-                continue
+                return None
+            if raw.get("source") == "worker" or raw.get("origin") not in (None, "stage"):
+                return None
             row = _match_strong_seat(raw, plan)
             if row is None:
-                continue
-            phase = _blocking_phase(raw, row, verdict)
+                return None
+            phase, phase_present, phase_conflict = _r4_raw_field(raw, ["phase"])
+            if phase_conflict or not phase_present or not isinstance(phase, str) or phase not in PHASE_LABEL:
+                return None
+            key = (row["seatIndex"], row["seat"], phase)
+            if key not in strong_keys:
+                return None
+            role_raw, role_present, role_conflict = _r4_raw_field(raw, ["materialRole", "material_role"])
+            if role_conflict or not role_present or role_raw not in _R4_CANONICAL_MATERIAL_ROLES:
+                return None
+            normalized_role = _blocking_material_role({"materialRole": role_raw})
+            if R4_ATTEMPT_ROLE_MAP.get(normalized_role) != role_raw:
+                return None
+            ordinal_raw, ordinal_present, ordinal_conflict = _r4_raw_field(raw, ["ordinal", "index"])
+            if ordinal_conflict:
+                return None
+            if ordinal_present:
+                if type(ordinal_raw) is not int or isinstance(ordinal_raw, bool) or ordinal_raw < 0:
+                    return None
+                if ordinal_raw in used_ordinals:
+                    return None
+                ordinal = ordinal_raw
+            else:
+                while next_ordinal in used_ordinals:
+                    next_ordinal += 1
+                ordinal = next_ordinal
+            used_ordinals.add(ordinal)
+            next_ordinal = max(next_ordinal, ordinal + 1)
+            start_line, start_present, start_conflict = _r4_raw_field(raw, ["startLine", "start_line"])
+            end_line, end_present, end_conflict = _r4_raw_field(raw, ["endLine", "end_line"])
+            if start_conflict or end_conflict or not start_present or not end_present:
+                return None
+            if type(start_line) is not int or isinstance(start_line, bool) or type(end_line) is not int or isinstance(end_line, bool):
+                return None
+            if start_line < 1 or end_line < start_line:
+                return None
+            quote = raw.get("quote")
+            if not isinstance(quote, str) or not quote.strip() or len(quote) > 4000:
+                return None
+            quote_digest_raw, qd_present, qd_conflict = _r4_raw_field(raw, ["quoteDigest", "quote_digest"])
+            if qd_conflict:
+                return None
+            if qd_present and quote_digest_raw != _sha256_text(quote):
+                return None
+            target_digest_raw, td_present, td_conflict = _r4_raw_field(raw, ["targetDigest", "target_digest"])
+            if td_conflict:
+                return None
+            if td_present and (not isinstance(target_digest_raw, str) or not re.fullmatch(r"[0-9a-f]{64}", target_digest_raw)):
+                return None
+            verification = raw.get("verification")
+            if verification is not None:
+                if not isinstance(verification, dict) or not all(
+                        verification.get(flag) is True for flag in
+                        ("quoteMatched", "rangeValid", "targetLocated", "digestValid")):
+                    return None
+            for camel, snake in (("targetObject", "target_object"), ("claimDimension", "claim_dimension"),
+                                 ("claimAnchorId", "claim_anchor_id")):
+                _val, _present, conflict = _r4_raw_field(raw, [camel, snake])
+                if conflict:
+                    return None
+            for name in ("proposition", "scope"):
+                value = raw.get(name)
+                limit = 1000 if name == "proposition" else 500
+                if not isinstance(value, str) or not value.strip() or len(value) > limit:
+                    return None
+            target_object, target_present, target_conflict = _r4_raw_field(raw, ["target_object", "targetObject"])
+            dimension, dim_present, dim_conflict = _r4_raw_field(raw, ["claim_dimension", "claimDimension"])
+            if target_conflict or dim_conflict:
+                return None
+            if not target_present or not isinstance(target_object, str) or not target_object.strip():
+                return None
+            if len(target_object) > 300 or not dim_present or dimension not in CLAIM_DIMENSIONS:
+                return None
+            anchor_id, anchor_present, anchor_conflict = _r4_raw_field(raw, ["claim_anchor_id", "claimAnchorId"])
+            if anchor_conflict:
+                return None
+            if anchor_present and anchor_id not in (None, ""):
+                if not isinstance(anchor_id, str) or not valid_claim_anchor_id(anchor_id) or len(anchor_id) > 120:
+                    return None
+            req_value, req_present, req_conflict = _r4_raw_field(
+                raw, ["requirementSummary", "requirement_summary", "issue"])
+            if req_conflict:
+                return None
             try:
                 obs = _build_blocking_observation(wd, stage, result, raw, row, phase, verdict,
                                                    archive_parts, supplemental=False)
             except Exception:
-                obs = None
-            key = (row["seatIndex"], row["seat"], phase)
-            if key not in strong_keys:
-                continue
-            if isinstance(obs, dict) and obs.get("evidenceQuality") == "verified":
-                role = R4_ATTEMPT_ROLE_MAP.get(obs.get("materialRole"))
-                quote = obs.get("quote") if isinstance(obs.get("quote"), str) else ""
-                start_line, end_line = obs.get("startLine"), obs.get("endLine")
-                req = obs.get("proposition") or (raw.get("requirementSummary") if isinstance(raw.get("requirementSummary"), str) else "")
-                target_digest = obs.get("targetDigest")
+                return None
+            if not isinstance(obs, dict) or obs.get("evidenceQuality") != "verified":
+                return None
+            if obs.get("quote") != quote or obs.get("quoteDigest") != _sha256_text(quote):
+                return None
+            if obs.get("materialRole") != normalized_role:
+                return None
+            if obs.get("seatIndex") != row["seatIndex"] or obs.get("seat") != row["seat"]:
+                return None
+            if obs.get("phase") != phase or obs.get("startLine") != start_line or obs.get("endLine") != end_line:
+                return None
+            if (not obs.get("proposition") or not obs.get("scope") or not obs.get("targetObjectKey")
+                    or obs.get("claimDimension") not in CLAIM_DIMENSIONS):
+                return None
+            if obs.get("proposition") != raw.get("proposition") or obs.get("scope") != raw.get("scope"):
+                return None
+            if obs.get("targetObject") != target_object or obs.get("claimDimension") != dimension:
+                return None
+            span = obs.get("spanSnapshot")
+            if not isinstance(span, dict) or not (span.get("text") or "").strip():
+                return None
+            target_digest = obs.get("targetDigest")
+            if not isinstance(target_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", target_digest):
+                return None
+            if td_present and target_digest_raw != target_digest:
+                return None
+            if req_present:
+                if not isinstance(req_value, str) or not req_value.strip() or len(req_value) > 1000:
+                    return None
+                req = req_value
             else:
-                # #325 完整证据项不要求第三期扩展命题/范围字段；仍从调度器确认的材料独立核实原文与位置。
-                raw_role = raw.get("materialRole", raw.get("material_role", "report"))
-                role = raw_role if raw_role in R4_ATTEMPT_ROLE_MAP.values() else R4_ATTEMPT_ROLE_MAP.get(_blocking_material_role(raw))
-                if role not in R4_ATTEMPT_ROLE_MAP.values():
-                    continue
-                rel, text, sha, problem = _read_blocking_material(
-                    wd, stage, result, raw, _R4_ATTEMPT_ROLE_REVERSE[role])
-                start_line = raw.get("startLine", raw.get("start_line"))
-                end_line = raw.get("endLine", raw.get("end_line"))
-                quote = raw.get("quote") if isinstance(raw.get("quote"), str) else ""
-                flags = raw.get("verification")
-                flags_ok = isinstance(flags, dict) and all(
-                    flags.get(k) is True for k in ("quoteMatched", "rangeValid", "targetLocated", "digestValid"))
-                span_text = _span_text_for_lines(text, start_line, end_line) if text is not None else None
-                quote_digest = raw.get("quoteDigest", raw.get("quote_digest"))
-                target_digest = raw.get("targetDigest", raw.get("target_digest"))
-                req = raw.get("requirementSummary", raw.get("requirement_summary", raw.get("issue")))
-                if not (problem is None and text is not None and span_text is not None and quote.strip()
-                        and quote in span_text and flags_ok and len(quote) <= 4000
-                        and isinstance(quote_digest, str) and quote_digest == _sha256_text(quote)
-                        and isinstance(target_digest, str) and re.fullmatch(r"[0-9a-f]{64}", target_digest)):
-                    continue
-            if (not quote.strip() or len(quote) > 4000 or type(start_line) is not int or type(end_line) is not int
-                    or start_line < 1 or end_line < start_line or not isinstance(req, str) or not req.strip()
-                    or not isinstance(target_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", target_digest)):
-                continue
+                req = obs.get("proposition")
+                if not isinstance(req, str) or not req.strip() or len(req) > 1000:
+                    return None
             blocking_items.append({
                 "ordinal": ordinal, "seatIndex": row["seatIndex"], "seat": row["seat"], "phase": phase,
-                "materialRole": role, "startLine": start_line, "endLine": end_line, "quote": quote,
+                "materialRole": role_raw, "startLine": start_line, "endLine": end_line, "quote": quote,
                 "quoteDigest": _sha256_text(quote), "targetDigest": target_digest,
-                "requirementSummary": req[:1000], "origin": "stage",
+                "requirementSummary": req, "origin": "stage",
                 "verification": {"quoteMatched": True, "rangeValid": True, "targetLocated": True, "digestValid": True},
             })
-            ordinal += 1
             seen_keys.add(key)
         if not blocking_items or seen_keys != strong_keys or len(blocking_items) > 32:
             return None
-        # 交付与归档材料实际存在性核验
-        roots = [tuple(archive_parts)]
-        if archive_parts[-1] != "result":
-            roots.append(tuple(archive_parts) + ("result",))
-
-        def seat_file_count(phase_name, base):
-            n = 0
-            for index, row in enumerate(full_plan):
-                parts = (*base, COUNCIL_PHASE_FILES[phase_name],
-                         f"{index:02d}-{persona_slug(row.get('persona'))}.md")
-                try:
-                    safe_read(wd, *parts, errors="strict")
-                    n += 1
-                except Exception:
-                    continue
-            return n
-
-        def any_phase_complete(phase_name):
-            return any(seat_file_count(phase_name, base) == 5 for base in roots)
-        responses_ok = any_phase_complete("independent-advice")
-        critiques_ok = any_phase_complete("cross-critique")
-        revisions_present = any_phase_complete("revision-after-critique")
-        if not (responses_ok and critiques_ok) or (depth == "deep" and not revisions_present):
-            return None
-        synthesis_ok = False
-        summary_ok = False
-        for base in roots:
-            for synthesis_parts in [(*base, "synthesis.md"), (*base, "result", "synthesis.md")]:
-                try:
-                    safe_read(wd, *synthesis_parts, errors="strict")
-                    synthesis_ok = True
-                except Exception:
-                    pass
-            for summary_parts in [(*base, "result", "summary.json"), (*base, "summary.json")]:
-                try:
-                    json.loads(safe_read(wd, *summary_parts, errors="strict"))
-                    summary_ok = True
-                except Exception:
-                    pass
-        if not (synthesis_ok and summary_ok):
-            return None
+        revisions_present = depth == "deep"
         counts = {
             "seat_verdicts": len(seat_verdicts), "seat_origin_proofs": len(proofs),
             "strong_objections": len(strong_objections), "strong_unparsed": 0,
@@ -14473,7 +14903,7 @@ def build_r4_attempt_candidate(topic, wd, stage, result, verdict, raw_blocking, 
         evidence = {
             "stage": "r4", "stage_status": "done", "entered_r4": True, "blocked_before": "rev4",
             "preparation_failed": False,
-            "delivery": {"responses": True, "critiques": True, "revisions": bool(revisions_present),
+            "delivery": {"responses": True, "critiques": True, "revisions": revisions_present,
                          "synthesis": True, "summary_parsed": True, "seat_artifacts": 5},
             "verdict": v, "blocking": blocking_items, "counts": counts,
         }
@@ -14881,6 +15311,21 @@ def validate_council_evidence(evidence, call):
     return ordered, successful, retries
 
 
+class _RestoredCouncilControl:
+    """从私有取证断点恢复的只读派发身份；原文与票源证明在恢复时已复核。"""
+
+    def __init__(self, verdict, run_id, *, verify_depth=None, verify_exit_code=None, archive=None, stage="r4"):
+        self.verdict = verdict
+        self.run_id = run_id
+        self.verify_depth = verify_depth
+        self.verify_exit_code = verify_exit_code
+        self.archive = archive
+        self.stage = stage
+        self.calls = []
+        self.artifacts = {}
+        self.closed = True
+
+
 class CouncilDispatch:
     """锁定兼容席位输出和票源。summary 与运行参数来自受信任宿主，投票用于辅助判断。"""
 
@@ -15038,21 +15483,20 @@ class CouncilDispatch:
                 self.cli_failure(call_id, sid, phase, proc, None, "invalid_json")
             if isinstance(result, dict):
                 usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
-                cache = usage.get("cache_creation") if isinstance(usage.get("cache_creation"), dict) else {}
-                tokens = {"input": _nonneg_int(usage.get("input_tokens")), "output": _nonneg_int(usage.get("output_tokens")),
-                          "cache_read": _nonneg_int(usage.get("cache_read_input_tokens")),
-                          "cache_write_5m": _nonneg_int(cache.get("ephemeral_5m_input_tokens")),
-                          "cache_write_1h": _nonneg_int(cache.get("ephemeral_1h_input_tokens"))}
-                tokens["cache_write_unsplit"] = max(0, _nonneg_int(usage.get("cache_creation_input_tokens"))
-                                                    - tokens["cache_write_5m"] - tokens["cache_write_1h"])
+                parsed_tokens = validated_cli_usage(usage)
+                usage_reported = parsed_tokens is not None
+                tokens = parsed_tokens if usage_reported else {
+                    "input": 0, "output": 0, "cache_read": 0,
+                    "cache_write_5m": 0, "cache_write_1h": 0, "cache_write_unsplit": 0}
                 reported = result.get("total_cost_usd")
                 self.calls.append({
                     "provider": "claude", "kind": "seat", "seat": SEAT_LABELS.get(sid, sid),
                     "seat_id": sid, "phase": phase, "session_id": call_id, "model": row["model"],
-                    "routeId": row["routeId"], "tokens": tokens, "total_tokens": call_total_tokens("claude", tokens),
+                    "routeId": row["routeId"], "tokens": tokens,
+                    "total_tokens": call_total_tokens("claude", tokens) if usage_reported else 0,
                     "cost_usd": None, "cost_estimated": False,
                     "cli_reported_cost_usd": reported if type(reported) in (int, float) and math.isfinite(reported) and reported >= 0 else None,
-                    "usage_source": "worker-cli-result", "usage_reported": bool(usage), "upstream_billing": "unknown",
+                    "usage_source": "worker-cli-result", "usage_reported": usage_reported, "upstream_billing": "unknown",
                 })
             body = result.get("result") if isinstance(result, dict) else None
             if proc.returncode or not isinstance(result, dict) or result.get("type") != "result" or result.get("is_error") is not False or not isinstance(body, str) or not body.strip():
@@ -15761,13 +16205,112 @@ class Worker:
             raise RuntimeError("已采纳 Council 的私有断点格式无效")
         return data
 
+    def _r4_checkpoint_evidence(self, wd, result, verdict, raw_blocking, control):
+        try:
+            parts = _archive_parts(wd, "r4", result, verdict)
+            if not parts:
+                return None
+            manifest = _r4_formal_manifest(wd, parts, verdict, getattr(self, "model_config", None))
+            if manifest is None:
+                return None
+            raw_copy = json.loads(json.dumps(raw_blocking, ensure_ascii=False))
+            if not isinstance(raw_copy, list):
+                return None
+            control_info = None
+            if control is not None and getattr(control, "verdict", None) is verdict:
+                run_id = getattr(control, "run_id", None)
+                if not isinstance(run_id, str) or not 1 <= len(run_id) <= 200 or any(not 32 <= ord(c) < 127 for c in run_id):
+                    return None
+                plan = _strong_seat_plan(getattr(self, "model_config", None), verdict)
+                trusted_seats = []
+                for row in plan:
+                    trust = _seat_dispatch_trust(wd, parts, row, verdict, control)
+                    if trust.get("trust") == "trusted_dispatch":
+                        trusted_seats.append(row["seatIndex"])
+                control_info = {
+                    "runId": run_id,
+                    "verifyDepth": getattr(control, "verify_depth", None),
+                    "verifyExitCode": getattr(control, "verify_exit_code", None),
+                    "trustedSeats": trusted_seats,
+                }
+            return {
+                "version": 1, "topicKey": _topic_key(self.topic or {}), "stage": "r4",
+                "verdictSha256": _sha256_text(_canonical_json(verdict)),
+                "rawBlocking": raw_copy, "archiveParts": list(parts),
+                "archiveManifest": manifest["files"], "archiveDigest": manifest["digest"],
+                "control": control_info,
+            }
+        except Exception:
+            return None
+
+    def _restore_r4_checkpoint_evidence(self, wd, result, verdict, evidence):
+        if not isinstance(evidence, dict) or evidence.get("version") != 1 or evidence.get("stage") != "r4":
+            raise RuntimeError("已采纳第四轮取证断点格式无效")
+        if evidence.get("topicKey") != _topic_key(self.topic or {}):
+            raise RuntimeError("已采纳第四轮取证断点议题身份不一致")
+        if evidence.get("verdictSha256") != _sha256_text(_canonical_json(verdict)):
+            raise RuntimeError("已采纳第四轮原始判定摘要不一致")
+        raw_blocking = evidence.get("rawBlocking")
+        if not isinstance(raw_blocking, list):
+            raise RuntimeError("已采纳第四轮补记前阻塞项格式无效")
+        parts = _archive_parts(wd, "r4", result, verdict)
+        if not parts or list(parts) != evidence.get("archiveParts"):
+            raise RuntimeError("已采纳第四轮归档定位与断点不一致")
+        manifest = _r4_formal_manifest(wd, parts, verdict, getattr(self, "model_config", None))
+        if (manifest is None or manifest["files"] != evidence.get("archiveManifest")
+                or manifest["digest"] != evidence.get("archiveDigest")):
+            raise RuntimeError("已采纳第四轮正式归档清单已变化或缺失")
+        control_info = evidence.get("control")
+        restored_control = None
+        if control_info is not None:
+            if not isinstance(control_info, dict):
+                raise RuntimeError("已采纳第四轮控制器身份无效")
+            run_id = control_info.get("runId")
+            if not isinstance(run_id, str) or not 1 <= len(run_id) <= 200 or any(not 32 <= ord(c) < 127 for c in run_id):
+                raise RuntimeError("已采纳第四轮尝试身份无效")
+            depth = control_info.get("verifyDepth")
+            exit_code = control_info.get("verifyExitCode")
+            if depth is not None and depth not in ("standard", "deep"):
+                raise RuntimeError("已采纳第四轮核验深度无效")
+            if exit_code is not None and (type(exit_code) is not int or isinstance(exit_code, bool)):
+                raise RuntimeError("已采纳第四轮退出码无效")
+            trusted_seats = control_info.get("trustedSeats")
+            if not isinstance(trusted_seats, list) or any(type(x) is not int or isinstance(x, bool) for x in trusted_seats):
+                raise RuntimeError("已采纳第四轮可信席位记录无效")
+            restored_control = _RestoredCouncilControl(
+                verdict, run_id, verify_depth=depth, verify_exit_code=exit_code,
+                archive=wd.joinpath(*parts), stage="r4")
+            plan_by_index = {row["seatIndex"]: row for row in _strong_seat_plan(getattr(self, "model_config", None), verdict)}
+            for seat_index in trusted_seats:
+                row = plan_by_index.get(seat_index)
+                if row is None:
+                    raise RuntimeError("已采纳第四轮可信席位不在冻结强席计划中")
+                trust = _seat_dispatch_trust(wd, parts, row, verdict, restored_control)
+                if trust.get("trust") != "trusted_dispatch" or trust.get("attemptId") != run_id:
+                    raise RuntimeError("已采纳第四轮席位原文或票源证明已变化")
+        self._r4_raw_blocking = {"r4": json.loads(json.dumps(raw_blocking, ensure_ascii=False))}
+        self._r4_trusted_verdict = verdict
+        self._r4_dispatch_control = restored_control
+        self._r4_checkpoint_evidence_cached = json.loads(json.dumps(evidence, ensure_ascii=False))
+        self._r4_checkpoint_fresh = False
+
     def save_council_checkpoint(self, wd, stage, verdict):
         records = self.read_council_checkpoints()
-        records[stage] = {
+        existing = records.get(stage) if isinstance(records.get(stage), dict) else {}
+        entry = {
             "configSha256": hashlib.sha256(json.dumps(self.model_config, sort_keys=True, ensure_ascii=False).encode()).hexdigest(),
             "resultSha256": hashlib.sha256(safe_read(wd, "sota", "stages", f"{stage}.json").encode()).hexdigest(),
             "verdict": verdict,
         }
+        if stage == "r4":
+            evidence = getattr(self, "_r4_checkpoint_evidence_cached", None)
+            if getattr(self, "_r4_checkpoint_fresh", False):
+                evidence = getattr(self, "_r4_checkpoint_evidence_current", None)
+            elif evidence is None and isinstance(existing.get("evidence"), dict):
+                evidence = existing["evidence"]
+            if isinstance(evidence, dict):
+                entry["evidence"] = evidence
+        records[stage] = entry
         path = self.council_checkpoint_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         _write_private_json(path, records)
@@ -15888,6 +16431,11 @@ class Worker:
                     verdict = saved["verdict"]
                 if verdict.get("required_delivery_met") is not True or not (verdict.get("complete") is True or verdict.get("collected_only") is True):
                     raise RuntimeError("已采纳轮次的必需交付不完整")
+                if stage == "r4" and isinstance(saved, dict) and isinstance(saved.get("evidence"), dict):
+                    self._restore_r4_checkpoint_evidence(wd, result, verdict, saved["evidence"])
+                elif stage == "r4":
+                    self._r4_checkpoint_evidence_cached = None
+                    self._r4_checkpoint_fresh = False
                 self.update_objections_ledger(wd, stage, verdict.get("ordinary_objections") or [])
                 self.save_council_checkpoint(wd, stage, verdict)
                 self.trusted_verdicts[stage] = verdict
@@ -15902,6 +16450,13 @@ class Worker:
                 save_invalid_stages(self.topic, self.invalid)
                 self.quorum = {k: v for k, v in self.quorum.items() if k not in stages_from(stage)}
                 self.clear_council_checkpoints(stages_from(stage))
+                if "r4" in stages_from(stage):
+                    self._r4_raw_blocking = {}
+                    self._r4_trusted_verdict = None
+                    self._r4_dispatch_control = None
+                    self._r4_checkpoint_evidence_current = None
+                    self._r4_checkpoint_evidence_cached = None
+                    self._r4_checkpoint_fresh = False
                 self.report("info", f"{STAGE_NAME[stage]}断点无法核验，将从本轮重做：{exc}", internal=True)
                 break
         save_review_quorum(self.topic, self.quorum)
@@ -19018,8 +19573,12 @@ class Worker:
             involved_runners = {provider for (provider, model) in seat_models.keys()}
             supported_runners = set(collected.get("supported_runners") or ("claude", "codex"))
             is_council = STAGE_KIND.get(stage) == "council" or stage == "council"
-            for runner in ("agy", "opencode"):
-                if runner in involved_runners and not collected.get(runner) and (runner not in supported_runners or is_council):
+            for runner in ("codex", "agy", "opencode"):
+                if runner not in involved_runners:
+                    continue
+                has_runner_seat = any(isinstance(c, dict) and c.get("provider") == runner and c.get("kind") == "seat"
+                                      for c in calls)
+                if (runner not in supported_runners or is_council) and (not collected.get(runner) or not has_runner_seat):
                     missing_runners.append(runner)
             if missing_runners:
                 unsupported = [r for r in missing_runners if r not in supported_runners]
@@ -19858,7 +20417,7 @@ class Worker:
                 pass
 
     def _record_stage_execution(self, wd, stage, result):
-        """记录本次运行实际采纳的阶段及其工作稿摘要，供修订来源与到期判定绑定批次。"""
+        """记录本次运行实际采纳的阶段及其工作稿摘要，并私有持久化供重启核对批次。"""
         report_sha = None
         report_rel = result.get("report_file") if isinstance(result, dict) else None
         if isinstance(report_rel, str) and report_rel.strip():
@@ -19867,13 +20426,43 @@ class Worker:
             except Exception:
                 report_sha = None
         identity = r4_cycle_identity(self.topic or {}) or {}
-        self._completed_stages_this_run.add(stage)
-        self._stage_executions[stage] = {
+        if not isinstance(getattr(self, "_completed_stages_this_run", None), set):
+            self._completed_stages_this_run = set()
+        if not isinstance(getattr(self, "_stage_executions", None), dict):
+            self._stage_executions = {}
+        record = {
             "stage": stage, "startEventId": identity.get("startEventId"),
             "originResumeEventId": identity.get("originResumeEventId"),
             "dispatchResumeEventId": identity.get("dispatchResumeEventId"),
             "reportSha256": report_sha, "recordedAt": now_iso(),
         }
+        self._completed_stages_this_run.add(stage)
+        self._stage_executions[stage] = record
+        try:
+            persist_stage_execution(self.topic, record)
+        except Exception as exc:  # noqa: BLE001 — 私有记录失败不阻断讨论，旧 done 不单独计次
+            log(f"持久化阶段执行记录失败：{type(exc).__name__}")
+
+    def restore_stage_executions(self, topic=None, identity=None):
+        """按当前议题与批次从私有状态恢复实际采纳阶段记录；不匹配的旧记录不生效。"""
+        if not isinstance(getattr(self, "_stage_executions", None), dict):
+            self._stage_executions = {}
+        if not isinstance(getattr(self, "_completed_stages_this_run", None), set):
+            self._completed_stages_this_run = set()
+        source = topic if isinstance(topic, dict) else self.topic
+        if not isinstance(source, dict) or source.get("id") is None or not source.get("publicId"):
+            return
+        current_identity = identity if isinstance(identity, dict) else (r4_cycle_identity(source) or {})
+        wanted = (current_identity.get("startEventId"), current_identity.get("dispatchResumeEventId"),
+                  current_identity.get("originResumeEventId"))
+        latest = {}
+        for record in read_stage_execution_records(source):
+            if _stage_execution_batch(record) != wanted:
+                continue
+            latest[record["stage"]] = record
+        for stage, record in latest.items():
+            self._stage_executions[stage] = dict(record)
+            self._completed_stages_this_run.add(stage)
 
     def _finalize_active_stage_telemetry(self, reason):
         stage = getattr(self, "_active_usage_stage", None)
@@ -20061,10 +20650,7 @@ class Worker:
             if getattr(self, "lease_token", None) and getattr(self, "generation", None) is not None:
                 ok, stop = self._post_report_extra({"r4CycleResult": payload}, stage="r4")
                 response = getattr(self, "_last_report_response", None)
-                rejected = (isinstance(response, dict) and isinstance(response.get("tracking"), dict)
-                            and isinstance(response["tracking"].get("r4CycleResult"), dict)
-                            and response["tracking"]["r4CycleResult"].get("accepted") is False)
-                if not ok or rejected:
+                if not ok or not r4_cycle_result_ack_accepted(response, payload):
                     return payload
             else:
                 return payload
@@ -20075,24 +20661,36 @@ class Worker:
             log(f"上报第四轮周期结果失败（保留待终态补报，不阻塞讨论）：{type(exc).__name__}")
             return None
 
-    def _terminal_callback_extra(self, *, include_cycle=True, complete=False):
+    def _consume_cycle_extra(self, extra):
+        if not isinstance(extra, dict):
+            return
+        cycle = extra.get("r4CycleResult")
+        if isinstance(cycle, dict):
+            self._r4_cycle_reported = {"outcome": cycle.get("r4Outcome"), "subReason": cycle.get("r4SubReason")}
+            pending = getattr(self, "_r4_pending_cycle", None)
+            if isinstance(pending, dict) and pending == cycle:
+                self._r4_pending_cycle = None
+            blocked = getattr(self, "_r4_blocked_payload", None)
+            if isinstance(blocked, dict) and blocked == cycle:
+                self._r4_blocked_payload = None
+
+    def _terminal_callback_extra(self, *, include_cycle=True, complete=False, consume=True):
         extra = {}
         sync = self.terminal_strong_blockers_sync()
         if sync is not None:
             extra["strongBlockersSync"] = sync
         pending = getattr(self, "_r4_pending_cycle", None)
         blocked = getattr(self, "_r4_blocked_payload", None)
-        passed_for_confirmation = False
         if pending:
             extra["r4CycleResult"] = pending
-            self._r4_cycle_reported = {"outcome": pending.get("r4Outcome"), "subReason": pending.get("r4SubReason")}
-            self._r4_pending_cycle = None
-            passed_for_confirmation = pending.get("r4Outcome") == "passed"
+            if consume:
+                self._r4_cycle_reported = {"outcome": pending.get("r4Outcome"), "subReason": pending.get("r4SubReason")}
+                self._r4_pending_cycle = None
         elif include_cycle and blocked:
             extra["r4CycleResult"] = blocked
-            self._r4_cycle_reported = {"outcome": blocked.get("r4Outcome"), "subReason": blocked.get("r4SubReason")}
-            self._r4_blocked_payload = None
-            passed_for_confirmation = blocked.get("r4Outcome") == "passed"
+            if consume:
+                self._r4_cycle_reported = {"outcome": blocked.get("r4Outcome"), "subReason": blocked.get("r4SubReason")}
+                self._r4_blocked_payload = None
         elif include_cycle and getattr(self, "r4_cycle", None) and not getattr(self, "_r4_cycle_reported", None):
             sub_reason = getattr(self, "_r4_failure_sub_reason", None) or "r4_runtime_error"
             if sub_reason not in R4_CYCLE_TECHNICAL_REASONS:
@@ -20101,12 +20699,12 @@ class Worker:
                 telemetry = self._build_cycle_telemetry(self.r4_cycle)
                 extra["r4CycleResult"] = build_r4_cycle_result(
                     self.r4_cycle, "technical_failed", sub_reason, None, None, telemetry)
-                self._r4_cycle_reported = {"outcome": "technical_failed", "subReason": sub_reason}
+                if consume:
+                    self._r4_cycle_reported = {"outcome": "technical_failed", "subReason": sub_reason}
             except Exception:
                 pass
         reported = getattr(self, "_r4_cycle_reported", None)
-        if reported and reported.get("outcome") == "passed":
-            passed_for_confirmation = True
+        passed_for_confirmation = bool(reported and reported.get("outcome") == "passed")
         if complete and getattr(self, "r4_cycle", None):
             identity = self.r4_cycle
             extra["r4FinalConfirmation"] = {
@@ -20215,9 +20813,7 @@ class Worker:
 
     def _r4_formal_identity(self, wd, stage, verdict):
         try:
-            if not isinstance(verdict, dict) or not verdict:
-                return None, None
-            if not (verdict.get("complete") is True or verdict.get("collected_only") is True):
+            if stage != "r4" or not isinstance(verdict, dict) or not verdict:
                 return None, None
             if verdict.get("strong_unparsed"):
                 return None, None
@@ -20229,10 +20825,11 @@ class Worker:
             parts = _archive_parts(wd, stage, result, verdict)
             if not parts:
                 return None, None
-            digest = compute_archive_digest(wd, parts)
-            if not digest:
+            manifest = _r4_formal_manifest(wd, parts, verdict, getattr(self, "model_config", None))
+            if manifest is None:
                 return None, None
-            control = getattr(self, "council_dispatch", None)
+            digest = manifest["digest"]
+            control = getattr(self, "_r4_dispatch_control", None) or getattr(self, "council_dispatch", None)
             if control is not None and getattr(control, "verdict", None) is verdict and isinstance(getattr(control, "run_id", None), str):
                 attempt = control.run_id
             else:
@@ -20283,9 +20880,12 @@ class Worker:
         if stage == "r4":
             if not isinstance(getattr(self, "_r4_raw_blocking", None), dict):
                 self._r4_raw_blocking = {}
-            self._r4_raw_blocking["r4"] = raw_blocking
+            self._r4_raw_blocking["r4"] = json.loads(json.dumps(raw_blocking, ensure_ascii=False))
             self._r4_trusted_verdict = verdict
             self._r4_dispatch_control = control
+            self._r4_checkpoint_fresh = True
+            self._r4_checkpoint_evidence_cached = None
+            self._r4_checkpoint_evidence_current = self._r4_checkpoint_evidence(wd, result, verdict, raw_blocking, control)
         if verdict and isinstance(verdict.get("ordinary_objections"), list):
             self.update_objections_ledger(wd, stage, verdict["ordinary_objections"])
         quorum_ok = verdict_quorum_met(verdict)
@@ -20584,6 +21184,68 @@ class Worker:
         final = safe_read(wd, "sota", "final-review", str(review["seq"]), "final.md", errors="strict")
         return self.save_final_council(review, final, origin)
 
+    def _r4_resume_sidecar(self, marker):
+        return marker.with_name(marker.name[:-5] + ".execution.json") if marker.name.endswith(".json") else marker.with_suffix(".execution.json")
+
+    def _restore_prepared_revision_execution(self, wd, result, guidance, marker):
+        if not isinstance(result, dict) or result.get("status") != "done":
+            return
+        record = None
+        final_review = guidance.get("finalReview")
+        if final_review and isinstance(getattr(self, "final_council", None), dict):
+            candidate = self.final_council.get("resumeExecution")
+            if isinstance(candidate, dict):
+                record = candidate
+        if record is None:
+            try:
+                sidecar = _read_private_json(self._r4_resume_sidecar(marker))
+            except Exception:
+                sidecar = None
+            if (isinstance(sidecar, dict) and sidecar.get("version") == 1
+                    and sidecar.get("topicKey") == _topic_key(self.topic or {})
+                    and sidecar.get("guidanceId") == guidance.get("id")
+                    and isinstance(sidecar.get("execution"), dict)):
+                record = sidecar["execution"]
+        identity = r4_cycle_identity(self.topic or {}) or {}
+        wanted = (identity.get("startEventId"), identity.get("dispatchResumeEventId"),
+                  identity.get("originResumeEventId"))
+        if record is None:
+            for candidate in reversed(read_stage_execution_records(self.topic or {})):
+                if (candidate.get("stage") == RESUME_REVISION
+                        and _stage_execution_batch(candidate) == wanted):
+                    record = candidate
+                    break
+        if not isinstance(record, dict) or record.get("stage") != RESUME_REVISION:
+            return
+        report_sha = record.get("reportSha256")
+        if not (isinstance(report_sha, str) and re.fullmatch(r"[0-9a-f]{64}", report_sha)):
+            return
+        if _stage_execution_batch(record) != wanted:
+            return
+        report_rel = result.get("report_file")
+        if not isinstance(report_rel, str) or not report_rel.strip():
+            return
+        try:
+            actual_sha = _sha256_text(safe_read(wd, *split_rel(report_rel), errors="strict"))
+        except Exception:
+            return
+        if actual_sha != report_sha:
+            return
+        clean = {"stage": RESUME_REVISION, "startEventId": record.get("startEventId"),
+                 "originResumeEventId": record.get("originResumeEventId"),
+                 "dispatchResumeEventId": record.get("dispatchResumeEventId"),
+                 "reportSha256": report_sha, "recordedAt": record.get("recordedAt") if isinstance(record.get("recordedAt"), str) else now_iso()}
+        if not isinstance(getattr(self, "_stage_executions", None), dict):
+            self._stage_executions = {}
+        if not isinstance(getattr(self, "_completed_stages_this_run", None), set):
+            self._completed_stages_this_run = set()
+        self._stage_executions[RESUME_REVISION] = clean
+        self._completed_stages_this_run.add(RESUME_REVISION)
+        try:
+            persist_stage_execution(self.topic, clean)
+        except Exception:
+            pass
+
     def prepare_r4_resume(self, wd, guidance):
         if not (guidance.get("revise") or guidance.get("legacy")):
             return
@@ -20596,7 +21258,9 @@ class Worker:
         final_review = guidance.get("finalReview")
         already_prepared = (self.final_council.get("prepared") if final_review else prepared == guidance["id"])
         if already_prepared:
-            self.check_resume_revision(wd, load_result(wd, RESUME_REVISION) or {})
+            prepared_result = load_result(wd, RESUME_REVISION) or {}
+            self.check_resume_revision(wd, prepared_result)
+            self._restore_prepared_revision_execution(wd, prepared_result, guidance, marker)
             guidance["revise"] = True
             return
         if guidance.get("legacy"):
@@ -20622,10 +21286,22 @@ class Worker:
                         progress=self.progress(wd, failed=RESUME_REVISION))
             raise
         if final_review:
+            record = (getattr(self, "_stage_executions", None) or {}).get(RESUME_REVISION)
+            if isinstance(record, dict):
+                self.final_council["resumeExecution"] = record
             self.final_council.update(prepared=True, resumeQueuedAt=self.topic.get("queuedAt"))
             _write_private_json(self.final_council_path(), self.final_council)
         else:
             _write_private_json(marker, guidance["id"])
+            record = (getattr(self, "_stage_executions", None) or {}).get(RESUME_REVISION)
+            if isinstance(record, dict):
+                try:
+                    _write_private_json_atomic(self._r4_resume_sidecar(marker), {
+                        "version": 1, "topicKey": _topic_key(self.topic or {}),
+                        "guidanceId": guidance["id"], "execution": record,
+                    })
+                except Exception as exc:  # noqa: BLE001 — 准备标记已写，执行摘要缺失仅保守不计次
+                    log(f"写入第四轮准备执行摘要失败：{type(exc).__name__}")
 
     def prepare_strategy_switch(self, topic, guidance):
         """同一重排只失效一次，并在后续领取与重排保留已登记异议。"""
@@ -20666,10 +21342,14 @@ class Worker:
         self._r4_raw_blocking = {}
         self._r4_trusted_verdict = None
         self._r4_dispatch_control = None
+        self._r4_checkpoint_evidence_current = None
+        self._r4_checkpoint_evidence_cached = None
+        self._r4_checkpoint_fresh = False
         self._r4_attempt_payload = None
         self._r4_blocked_payload = None
         self._r4_failure_sub_reason = None
         self._last_report_response = None
+        self.restore_stage_executions(t, self.r4_cycle)
         self.reset_host_runtime()
         if t.get("kind") == "interpretation":
             self.interpretation = t.get("interpretation") or {}
@@ -20724,6 +21404,12 @@ class Worker:
             if "r4" not in self.quorum and stage_done(wd, "r4", self.invalid):
                 self.invalid |= stages_from("r4")
                 save_invalid_stages(t, self.invalid)
+                self._r4_raw_blocking = {}
+                self._r4_trusted_verdict = None
+                self._r4_dispatch_control = None
+                self._r4_checkpoint_evidence_current = None
+                self._r4_checkpoint_evidence_cached = None
+                self._r4_checkpoint_fresh = False
             rel = str(wd.relative_to(HOME))
             log(f"议题 {t['publicId']}《{t['title']}》，讨论目录 {rel}")
             self.report("info", f"讨论目录：{rel}", internal=True, workdir=rel, progress=self.progress(wd))
@@ -20750,21 +21436,23 @@ class Worker:
                                else (load_council_verdict(wd, last, (load_result(wd, last) or {}).get("archive_dir"))[0]
                                      if need_verdict else None)) if need_verdict else None
                     if not blocked and self.r4_cycle and not self._r4_cycle_reported and last == "r4":
+                        # 追踪/周期上报严格 fail-open：原复审放行门禁已通过时绝不因归档缺失或取证失败中断讨论。
                         if not isinstance(verdict, dict):
                             self._r4_failure_sub_reason = "archive_missing"
-                            raise RuntimeError("第四轮周期缺少可核验正式判定，按技术失败上报")
-                        if verdict.get("strong_unparsed"):
+                            log("第四轮周期缺少可核验正式判定，仅降级为追踪缺失，不改变已通过门禁")
+                        elif verdict.get("strong_unparsed"):
                             self._r4_failure_sub_reason = "strong_unparsed"
-                            raise RuntimeError("第四轮强席表决无法解析，按技术失败上报")
-                        if not (verdict.get("complete") is True or verdict.get("collected_only") is True):
+                            log("第四轮强席表决无法解析，仅降级为追踪缺失，不改变已通过门禁")
+                        elif not (verdict.get("complete") is True or verdict.get("collected_only") is True):
                             self._r4_failure_sub_reason = "r4_runtime_error"
-                            raise RuntimeError("第四轮研讨不完整，按技术失败上报")
-                        attempt_id, archive_digest = self._r4_formal_identity(wd, "r4", verdict)
-                        if not attempt_id or not archive_digest:
-                            self._r4_failure_sub_reason = "archive_missing"
-                            raise RuntimeError("第四轮正式归档缺失，按技术失败上报")
-                        if verdict.get("complete") is True and verdict.get("collected_only") is not True:
-                            self.report_r4_cycle_result("passed", "passed", attempt_id, archive_digest)
+                            log("第四轮研讨不完整，仅降级为追踪缺失，不改变已通过门禁")
+                        else:
+                            attempt_id, archive_digest = self._r4_formal_identity(wd, "r4", verdict)
+                            if not attempt_id or not archive_digest:
+                                self._r4_failure_sub_reason = "archive_missing"
+                                log("第四轮正式归档缺失或截断，仅降级为追踪缺失，不改变已通过门禁")
+                            elif verdict.get("complete") is True and verdict.get("collected_only") is not True:
+                                self.report_r4_cycle_result("passed", "passed", attempt_id, archive_digest)
                     if blocked:
                         # 上一次的复审结果不影响重新排队：最近一轮复审及之后各阶段记为失效、清除其法定人数记录，
                         # 重新排队后从该轮复审重新开始
@@ -20785,7 +21473,7 @@ class Worker:
                         save_review_quorum(t, self.quorum)
                         msg = f"{blocked}。重新排队后将从{STAGE_NAME[last]}重新开始"
                         if candidate is not None:
-                            extra = self._terminal_callback_extra(include_cycle=True)
+                            extra = self._terminal_callback_extra(include_cycle=True, consume=False)
                             body = {"message": msg[:2000], "reviewFailure": review_failure,
                                     "generation": self.generation, "leaseToken": self.lease_token,
                                     "r4Attempt": candidate, **extra}
@@ -20795,6 +21483,7 @@ class Worker:
                                        "body": body, "savedAt": now_iso()}
                             if self._save_r4_pending(pending):
                                 self._r4_attempt_payload = candidate
+                                self._consume_cycle_extra(extra)
                                 self._submit_r4_pending(pending)
                                 return
                         self.report("error", msg, stage=key, internal=True, progress=self.progress(wd, failed=key))
@@ -20841,11 +21530,13 @@ class Worker:
             for it in ledger.get("items", []):
                 if not self.objection_resolved(it, final_report_sha256):
                     raise RuntimeError(f"异议 {it.get('id')} 未针对当前终稿完成有效裁决核验，不能标记讨论完成")
+            complete_extra = self._terminal_callback_extra(include_cycle=False, complete=True, consume=False)
             api_retry("POST", f"/internal/worker/topics/{t['id']}/complete", {
                 "markdown": markdown, "title": final.get("title") or t["title"], "summary": final.get("abstract") or "",
                 "generation": self.generation, "leaseToken": self.lease_token,
-                **self._terminal_callback_extra(include_cycle=False, complete=True),
+                **complete_extra,
             })
+            self._consume_cycle_extra(complete_extra)
             log(f"议题 {t['publicId']} 讨论完成")
             self._clear_r4_pending()
             try:

@@ -59,8 +59,11 @@ class TrackingBase(unittest.TestCase):
         (self.wd / "report").mkdir(exist_ok=True)
         self.report_rel = self.fx["report"]["file"]
         (self.wd / self.report_rel).write_text(self.fx["report"]["text"], encoding="utf-8")
+        (self.wd / "sota" / "stages").mkdir(parents=True, exist_ok=True)
         for stage in ("r2", "r3", "r4", "rev2", "rev3", worker.RESUME_REVISION):
             (self.wd / "sota" / "stages").mkdir(parents=True, exist_ok=True)
+        for prior_stage in ("draft", "rev2", "rev3"):
+            self.mark_done(prior_stage, self.report_rel)
 
     def set_report(self, text):
         (self.wd / self.report_rel).write_text(text, encoding="utf-8")
@@ -77,17 +80,21 @@ class TrackingBase(unittest.TestCase):
                   "report_file": self.report_rel}
         archive = self.wd / "runs" / archive_name
         archive.mkdir(parents=True, exist_ok=True)
-        for phase in ("responses", "critiques", "revisions"):
-            (archive / phase).mkdir(exist_ok=True)
-        skeptic_phase = "critiques"
         seat_text = seat_text if seat_text is not None else self.fx["seatSource"]["skeptic"]
-        (archive / "responses" / "01-security-auditor.md").write_text(seat_text, encoding="utf-8")
-        (archive / "critiques" / "01-security-auditor.md").write_text(seat_text, encoding="utf-8")
         verdict = copy.deepcopy(self.fx["verdict"])
         if verdict_extra:
             verdict.update(verdict_extra)
         verdict["summary"] = f"runs/{archive_name}/result/summary.json"
         verdict["_source"] = f"runs/{archive_name}/verdict.json"
+        for phase in ("responses", "critiques", "revisions"):
+            (archive / phase).mkdir(exist_ok=True)
+            for row in verdict.get("seat_verdicts", []):
+                if not isinstance(row, dict):
+                    continue
+                persona = row.get("persona") or "seat"
+                content = seat_text if row.get("index") == 1 else "## 复核\n\nVERDICT: APPROVE\n"
+                (archive / phase / f"{row.get('index', 0):02d}-{persona}.md").write_text(content, encoding="utf-8")
+        (archive / "synthesis.md").write_text("# 合成综合稿\n", encoding="utf-8")
         (archive / "result").mkdir(exist_ok=True)
         (archive / "result" / "summary.json").write_text(json.dumps({"status": "completed"}), encoding="utf-8")
         responses_sha = sha_text(seat_text)
@@ -1029,6 +1036,7 @@ class AdvancedTrackingTests(TrackingBase):
         # 单句含逗号局部修订：真实行级 diff 映射允许延续，不再被逗号分句误拒
         comma_parent = "# 合成报告\n## 阈值规范\n产品默认阈值设为 80%。\n"
         comma_revised = "# 合成报告\n## 阈值规范\n产品默认阈值设为 80%，适用于生产部署。\n"
+        worker.strong_blocker_ledger_path(self.topic).unlink(missing_ok=True)
         self.set_report(comma_parent)
         r1, v1, c1 = self.build_round("r4-c1")
         l1 = self.run_tracker(r1, v1, c1, [block(3, "产品默认阈值设为 80%。")])
@@ -1546,7 +1554,8 @@ class AdvancedTelemetryAndSyncTests(TrackingBase):
         self.topic["autoR4"] = {"version": 1, "startEventId": 41, "resumeEventId": None,
                                 "configDigest": "b" * 64, "source": "first", "canSubmit": True}
         report_rel = "report/fixture.md"
-        (self.wd / report_rel).write_text("abc\n", encoding="utf-8")
+        (self.wd / report_rel).write_text("abc 默认阈值 80%\n", encoding="utf-8")
+        self.mark_done("rev3", report_rel)
         result = {"status": "done", "archive_dir": "runs/r4-1", "report_file": report_rel}
         archive = self.wd / "runs" / "r4-1"
         for d in ("responses", "critiques", "result"):
@@ -1562,26 +1571,572 @@ class AdvancedTelemetryAndSyncTests(TrackingBase):
         (archive / "result" / "summary.json").write_text(json.dumps({"status": "completed"}), encoding="utf-8")
         verdict = copy.deepcopy(fx["evidence"]["verdict"])
         verdict["summary"] = "runs/r4-1/result/summary.json"
+        verdict["synthesis"] = "# 私有综合稿不应外传\n"
+        (archive / "verdict.json").write_text(json.dumps(verdict, ensure_ascii=False), encoding="utf-8")
         control = SimpleNamespace(verdict=verdict, run_id=fx["attemptId"], archive=archive,
                                   verify_depth="standard", verify_exit_code=0)
-        raw = [{
+        base_raw = {
             "ordinal": 0, "seatIndex": 1, "seat": "skeptic", "phase": "critiques",
             "materialRole": "report", "startLine": 1, "endLine": 1, "quote": "abc",
-            "quoteDigest": sha_text("abc"), "targetDigest": "c" * 64,
+            "quoteDigest": sha_text("abc"),
+            "proposition": "修订 abc 对应命题", "scope": "适用范围：合成产品生产部署",
+            "target_object": "abc", "claim_dimension": "fact_evidence",
             "requirementSummary": "按合成正例修订报告中的可核实内容缺口", "origin": "stage",
             "verification": {"quoteMatched": True, "rangeValid": True, "targetLocated": True, "digestValid": True},
-        }]
+        }
         candidate = worker.build_r4_attempt_candidate(
-            self.topic, self.wd, "r4", result, verdict, raw, fx["frozenConfig"], control)
+            self.topic, self.wd, "r4", result, verdict, [dict(base_raw)], fx["frozenConfig"], control)
         self.assertIsNotNone(candidate)
         self.assertEqual(candidate["attemptId"], fx["attemptId"])
         self.assertEqual(candidate["startEventId"], 41)
         self.assertEqual(candidate["evidence"]["blocking"][0]["quoteDigest"], sha_text("abc"))
+        self.assertNotIn("synthesis", candidate["evidence"]["verdict"])
+        self.assertNotIn("summary", candidate["evidence"]["verdict"])
+        self.assertNotIn("私有综合稿", json.dumps(candidate, ensure_ascii=False))
+        # 混合有效与异常条目：不得过滤异常项后继续申请
+        anomalous = dict(base_raw, ordinal=1, startLine=99, endLine=99)
+        self.assertIsNone(worker.build_r4_attempt_candidate(
+            self.topic, self.wd, "r4", result, verdict, [dict(base_raw), anomalous], fx["frozenConfig"], control))
+        # 伪造目标摘要、模型自填校验布尔值、席位索引/名称冲突与名称子串命中均整组拒绝
+        forged = dict(base_raw, targetDigest="c" * 64)
+        self.assertIsNone(worker.build_r4_attempt_candidate(
+            self.topic, self.wd, "r4", result, verdict, [forged], fx["frozenConfig"], control))
+        lied = dict(base_raw, quote="不存在的引文")
+        self.assertIsNone(worker.build_r4_attempt_candidate(
+            self.topic, self.wd, "r4", result, verdict, [lied], fx["frozenConfig"], control))
+        seat_conflict = dict(base_raw, seat="verifier")
+        self.assertIsNone(worker.build_r4_attempt_candidate(
+            self.topic, self.wd, "r4", result, verdict, [seat_conflict], fx["frozenConfig"], control))
+        seat_substring = dict(base_raw, seat="skeptic-fake")
+        self.assertIsNone(worker.build_r4_attempt_candidate(
+            self.topic, self.wd, "r4", result, verdict, [seat_substring], fx["frozenConfig"], control))
         # 关键 claim 能力声明必须包含两期协议协商字段
         payload = worker.claim_request_payload({"council": {"ok": True}})
         self.assertEqual(payload["autoR4Protocol"], 1)
         self.assertEqual(payload["r4TrackingProtocol"], 1)
         self.assertEqual(payload["modelConfigProtocol"], 2)
+
+
+class ReviewBlockingRegressionTests(TrackingBase):
+    def bare_worker(self, *, model_config=None, topic=None):
+        w = worker.Worker.__new__(worker.Worker)
+        w.topic = topic if topic is not None else self.topic
+        w.model_config = model_config
+        w.council_dispatch = None
+        w.trusted_verdicts = {}
+        w.quorum = {}
+        w.invalid = set()
+        w.report = lambda *a, **k: None
+        w.generation, w.lease_token = None, None
+        w.stage = "r4"
+        w._r4_raw_blocking = {}
+        w._r4_trusted_verdict = None
+        w._r4_dispatch_control = None
+        w._r4_checkpoint_evidence_current = None
+        w._r4_checkpoint_evidence_cached = None
+        w._r4_checkpoint_fresh = False
+        w._r4_attempt_payload = None
+        w._r4_blocked_payload = None
+        w._r4_failure_sub_reason = None
+        w._r4_cycle_reported = None
+        w._r4_pending_cycle = None
+        w._r4_telemetry_gap = None
+        w._stage_executions = {}
+        w._completed_stages_this_run = set()
+        w.lock = threading.Lock()
+        w.proxy = SimpleNamespace(revoke_tokens_for_topic=lambda pid: None)
+        w.cancel = threading.Event()
+        w.state, w.message = "idle", ""
+        w.active_balance_file = None
+        w.active_opencode_balance_file = None
+        w.r4_cycle = worker.r4_cycle_identity(w.topic)
+        return w
+
+    def make_full_round(self, archive="r4-1", *, verdict_extra=None, stage="r4"):
+        extra = {"approving_origins": 3, "local_quorum_met": True,
+                 "problems": [], "degraded_seats": []}
+        if verdict_extra:
+            extra.update(verdict_extra)
+        return self.build_round(archive, verdict_extra=extra, stage=stage)
+
+    def test_checkpoint_persists_and_restores_r4_evidence_identity_and_manifest(self):
+        p2 = json.loads(AUTO_FIXTURE.read_text(encoding="utf-8"))["frozenConfig"]
+        topic = {**self.topic, "modelConfig": p2, "autoR4": {
+            "version": 1, "startEventId": 41, "resumeEventId": None, "configDigest": "b" * 64,
+            "source": "first", "canSubmit": True}}
+        result, verdict, control = self.make_full_round()
+        result_body = {"status": "done", "archive_dir": "runs/r4-1", "report_file": self.report_rel,
+                       "blocking": [dict(self.fx["blockingVerified"])]}
+        w = self.bare_worker(model_config=p2, topic=topic)
+        w.council_dispatch = control
+        w.check_review(self.wd, "r4", result_body)
+        result_file = self.wd / "sota" / "stages" / "r4.json"
+        result_file.write_text(json.dumps(result_body, ensure_ascii=False), encoding="utf-8")
+        w.save_council_checkpoint(self.wd, "r4", w.trusted_verdicts["r4"])
+        saved = w.read_council_checkpoints()["r4"]
+        self.assertIn("evidence", saved)
+        self.assertEqual(saved["evidence"]["rawBlocking"], [self.fx["blockingVerified"]])
+        self.assertEqual(saved["evidence"]["control"]["runId"], "r4-r4-1")
+        # 重启后从私有断点恢复原始判定、补记前阻塞项、控制器身份与归档清单，可生成 #325 候选
+        w2 = self.bare_worker(model_config=p2, topic=topic)
+        with patch.object(w2, "read_council_checkpoints", return_value=w.read_council_checkpoints()):
+            w2.restore_council_progress(self.wd)
+        self.assertIn("r4", w2.trusted_verdicts)
+        self.assertEqual(w2._r4_raw_blocking.get("r4"), [self.fx["blockingVerified"]])
+        restored_control = w2._r4_dispatch_control
+        self.assertIsNotNone(restored_control)
+        self.assertIs(restored_control.verdict, w2.trusted_verdicts["r4"])
+        self.assertEqual(restored_control.run_id, "r4-r4-1")
+        candidate = worker.build_r4_attempt_candidate(
+            topic, self.wd, "r4", result_body, w2.trusted_verdicts["r4"],
+            w2._r4_raw_blocking["r4"], p2, restored_control)
+        self.assertIsNotNone(candidate)
+        self.assertEqual(candidate["attemptId"], "r4-r4-1")
+        self.assertNotIn("synthesis", candidate["evidence"]["verdict"])
+        # 归档发生漂移时恢复必须判定断点不可信并回退重做而非沿用
+        (self.wd / "runs" / "r4-1" / "synthesis.md").write_text("# 被改写\n", encoding="utf-8")
+        w3 = self.bare_worker(model_config=p2, topic=topic)
+        w3.read_council_checkpoints = w.read_council_checkpoints
+        w3.restore_council_progress(self.wd)
+        self.assertNotIn("r4", w3.trusted_verdicts)
+        self.assertIn("r4", w3.invalid)
+
+    def test_formal_archive_identity_rejects_partial_truncated_and_missing_archive_fail_open(self):
+        p2 = json.loads(AUTO_FIXTURE.read_text(encoding="utf-8"))["frozenConfig"]
+        result, verdict, control = self.make_full_round()
+        w = self.bare_worker(model_config=p2, topic={**self.topic, "autoR4": {
+            "version": 1, "startEventId": 41, "originResumeEventId": 30,
+            "dispatchResumeEventId": 35, "autoNo": 1, "executionMode": "auto"}})
+        w.r4_cycle = worker.r4_cycle_identity(w.topic)
+        attempt, digest = w._r4_formal_identity(self.wd, "r4", verdict)
+        self.assertTrue(attempt and worker.re.fullmatch(r"[0-9a-f]{64}", digest))
+        # 只删除必需综合稿即视为部分归档，不得生成身份；调用方按追踪缺失降级
+        (self.wd / "runs" / "r4-1" / "synthesis.md").unlink()
+        self.assertEqual(w._r4_formal_identity(self.wd, "r4", verdict), (None, None))
+        self.assertIsNone(w._prepare_blocked_cycle_result(self.wd, "r4", verdict))
+        self.assertEqual(w._r4_failure_sub_reason, "archive_missing")
+        tech = w._terminal_callback_extra(include_cycle=True)
+        self.assertEqual(tech["r4CycleResult"]["r4Outcome"], "technical_failed")
+        self.assertEqual(tech["r4CycleResult"]["r4SubReason"], "archive_missing")
+        # 完整性校验：仅 synthesis.md 的部分归档不能生成正式身份
+        partial = self.wd / "runs" / "r4-partial"
+        partial.mkdir(parents=True)
+        (partial / "synthesis.md").write_text("# 只有综合稿\n", encoding="utf-8")
+        self.assertIsNone(worker._r4_formal_manifest(self.wd, ("runs", "r4-partial"), verdict, p2))
+        partial_verdict = {**verdict, "summary": "runs/r4-partial/result/summary.json"}
+        self.assertEqual(w._r4_formal_identity(self.wd, "r4", partial_verdict), (None, None))
+        # 读取截断/超限：超过 200 个文件或存在符号链接时拒绝并返回 None，不返回部分清单
+        big = self.wd / "runs" / "r4-big"
+        big.mkdir(parents=True)
+        for i in range(201):
+            (big / f"{i:03d}.txt").write_text("x", encoding="utf-8")
+        self.assertIsNone(worker.compute_archive_digest(self.wd, ("runs", "r4-big")))
+        (self.wd / "runs" / "r4-1" / "synthesis.md").write_text("# 恢复\n", encoding="utf-8")
+        (self.wd / "runs" / "r4-1" / "link.md").symlink_to(self.wd / "runs" / "r4-1" / "synthesis.md")
+        self.assertIsNone(worker.compute_archive_digest(self.wd, ("runs", "r4-1")))
+
+    def test_run_topic_restart_submits_candidate_from_restored_checkpoint(self):
+        p2 = json.loads(AUTO_FIXTURE.read_text(encoding="utf-8"))["frozenConfig"]
+        topic = {**self.topic, "kind": "discussion", "resubmits": 0, "modelConfig": p2,
+                 "maintenanceGeneration": 1, "autoR4": {
+                     "version": 1, "startEventId": 41, "originResumeEventId": 30,
+                     "dispatchResumeEventId": 35, "autoNo": 1, "executionMode": "auto",
+                     "resumeEventId": None, "configDigest": "b" * 64, "source": "first", "canSubmit": True}}
+        result, verdict, control = self.make_full_round()
+        blocking = dict(self.fx["blockingVerified"])
+        result_body = {"status": "done", "archive_dir": "runs/r4-1", "report_file": self.report_rel,
+                       "blocking": [blocking]}
+        w = self.bare_worker(model_config=p2, topic=topic)
+        w.council_dispatch = control
+        w.check_review(self.wd, "r4", result_body)
+        (self.wd / "sota" / "stages" / "r4.json").write_text(json.dumps(result_body, ensure_ascii=False), encoding="utf-8")
+        w.save_council_checkpoint(self.wd, "r4", w.trusted_verdicts["r4"])
+        for stage, data in (
+            ("r1", {"status": "done"}), ("draft", {"status": "done", "report_file": self.report_rel}),
+            ("r2", {"status": "done"}), ("rev2", {"status": "done", "report_file": self.report_rel}),
+            ("r3", {"status": "done"}),
+            ("rev3", {"status": "done", "report_file": self.report_rel, "need_next_round": True}),
+        ):
+            (self.wd / "sota" / "stages" / f"{stage}.json").write_text(json.dumps(data), encoding="utf-8")
+        w_pre = self.bare_worker(model_config=p2, topic=topic)
+        prior_verdict = {"complete": True, "collected_only": False, "required_delivery_met": True,
+                         "depth": "standard", "quorum_met": True, "strong_objections": [],
+                         "strong_unparsed": [], "seat_verdicts": [], "seat_origin_proofs": []}
+        for prior_stage in ("r1", "r2", "r3"):
+            w_pre.save_council_checkpoint(self.wd, prior_stage, prior_verdict)
+        worker.save_review_quorum(topic, {"r2": True, "r3": True, "r4": True})
+        w2 = self.bare_worker(model_config=p2, topic=topic)
+        w2.report = lambda *a, **k: None
+        w2.generation, w2.lease_token = 1, "lease-token"
+        fail_bodies = []
+        def fake_api(method, path, payload=None, timeout=30, deadline=None, cancelled=None):
+            if path.endswith("/fail"):
+                fail_bodies.append(payload)
+                return {"ok": True, "status": "queued", "attemptId": "old", "autoNo": 2, "resumeId": 50}
+            return {"active": True}
+        with patch.object(worker, "api", side_effect=fake_api), \
+                patch.object(worker, "api_retry", side_effect=lambda method, path, payload=None, **kw: fake_api(method, path, payload)), \
+                patch.object(worker, "seat_isolation_available", return_value=True):
+            w2.run_topic(topic, generation=1, lease_token="lease-token")
+        self.assertEqual(len(fail_bodies), 1, "重启后必须提交一次自动续修申请")
+        body = fail_bodies[0]
+        self.assertIsNotNone(body.get("r4Attempt"))
+        self.assertEqual(body["r4Attempt"]["attemptId"], "r4-r4-1")
+        self.assertEqual(body["r4Attempt"]["evidence"]["blocking"][0]["quote"], blocking["quote"])
+        self.assertNotIn("synthesis", body["r4Attempt"]["evidence"]["verdict"])
+        self.assertEqual(body["r4CycleResult"]["r4Outcome"], "blocked")
+        self.assertEqual(body["r4CycleResult"]["r4SubReason"], "strong_revise")
+
+    def test_run_topic_passed_r4_with_missing_archive_does_not_raise_tracking_error(self):
+        p2 = json.loads(AUTO_FIXTURE.read_text(encoding="utf-8"))["frozenConfig"]
+        topic = {**self.topic, "kind": "discussion", "resubmits": 0, "modelConfig": p2,
+                 "maintenanceGeneration": 1, "autoR4": {
+                     "version": 1, "startEventId": 41, "originResumeEventId": 30,
+                     "dispatchResumeEventId": 35, "autoNo": 1, "executionMode": "auto",
+                     "resumeEventId": None, "configDigest": "b" * 64, "source": "first", "canSubmit": True}}
+        passed_verdict = {
+            **copy.deepcopy(self.fx["verdict"]),
+            "strong_objections": [], "passable": True, "not_passable_reasons": [],
+            "seat_verdicts": [dict(s, final="APPROVE") if isinstance(s, dict) else s
+                              for s in self.fx["verdict"]["seat_verdicts"]],
+            "approving_origins": 3, "local_quorum_met": True,
+        }
+        for stage, data in (
+            ("r1", {"status": "done"}), ("draft", {"status": "done", "report_file": self.report_rel}),
+            ("r2", {"status": "done"}), ("rev2", {"status": "done", "report_file": self.report_rel}),
+            ("r3", {"status": "done"}),
+            ("rev3", {"status": "done", "report_file": self.report_rel, "need_next_round": True}),
+            ("r4", {"status": "done", "report_file": self.report_rel}),
+        ):
+            (self.wd / "sota" / "stages" / f"{stage}.json").write_text(json.dumps(data), encoding="utf-8")
+        worker.save_review_quorum(topic, {"r2": True, "r3": True, "r4": True})
+        w = self.bare_worker(model_config=p2, topic=topic)
+        w.generation, w.lease_token = 1, "lease-token"
+        w.report = lambda *a, **k: None
+        attempted = {}
+        def fake_restore(wd):
+            w.trusted_verdicts = {"r4": passed_verdict}
+            w._r4_dispatch_control = SimpleNamespace(verdict=passed_verdict, run_id="run-passed")
+            w._r4_raw_blocking = {"r4": []}
+            shutil.rmtree(self.wd / "runs", ignore_errors=True)
+        def stop_stage(wd, stage):
+            attempted["stage"] = stage
+            raise RuntimeError("stop-after-passed-gate")
+        fail_bodies = []
+        def fake_api(method, path, payload=None, timeout=30, deadline=None, cancelled=None):
+            if path.endswith("/fail"):
+                fail_bodies.append(payload)
+                return {"ok": True}
+            return {"active": True}
+        with patch.object(w, "restore_council_progress", side_effect=fake_restore), \
+                patch.object(w, "run_stage", side_effect=stop_stage), \
+                patch.object(worker, "api", side_effect=fake_api), \
+                patch.object(worker, "api_retry", side_effect=lambda method, path, payload=None, **kw: fake_api(method, path, payload)), \
+                patch.object(worker, "seat_isolation_available", return_value=True):
+            w.run_topic(topic, generation=1, lease_token="lease-token")
+        self.assertEqual(attempted.get("stage"), "rev4", "r4 已通过门禁时追踪归档缺失不得中断讨论")
+        self.assertTrue(fail_bodies)
+        self.assertIn("stop-after-passed-gate", fail_bodies[0].get("message", ""))
+        self.assertEqual(fail_bodies[0]["r4CycleResult"]["r4Outcome"], "technical_failed")
+        self.assertEqual(fail_bodies[0]["r4CycleResult"]["r4SubReason"], "archive_missing")
+
+    def test_span_lineage_rejects_adjacent_line_substitution_and_same_id_multi_claim(self):
+        parent_text = "# 合成报告\n## 阈值规范\n产品默认阈值设为 80%。\n最大允许阈值设为 95%。\n"
+        revised_text = "# 合成报告\n## 阈值规范\n产品默认阈值调整为 85%。\n最大允许阈值调整为 97%。\n"
+        self.set_report(parent_text)
+        def block(line, quote, **extra):
+            return {
+                "ordinal": 0, "seatIndex": 1, "seat": "skeptic", "phase": "critiques",
+                "materialRole": "report", "startLine": line, "endLine": line, "quote": quote,
+                "proposition": "默认阈值需复核", "scope": "适用范围：合成产品生产部署",
+                "target_object": "阈值", "claim_dimension": "threshold_spec", **extra,
+            }
+        r1, v1, c1 = self.make_full_round("r4-1")
+        l1 = self.run_tracker(r1, v1, c1, [block(3, "产品默认阈值设为 80%。")])
+        bid = l1["items"][0]["blockerId"]
+        self.set_report(revised_text)
+        r2, v2, c2 = self.make_full_round("r4-2")
+        l2 = self.run_tracker(r2, v2, c2, [block(4, "最大允许阈值调整为 97%。", continuation_id=bid)])
+        self.assertEqual(l2["items"][0]["history"], l1["items"][0]["history"])
+        conflict = next(it for it in l2["items"] if it["blockerId"] != bid)
+        self.assertEqual(conflict["linkStatus"], "conflict")
+        self.assertEqual(conflict["conflictReason"], "disjoint_claim_span_or_anchor")
+        # 正确行仍可唯一映射延续
+        r3, v3, c3 = self.make_full_round("r4-3")
+        l3 = self.run_tracker(r3, v3, c3, [block(3, "产品默认阈值调整为 85%。", continuation_id=bid)])
+        self.assertEqual(l3["items"][0]["linkStatus"], "continued")
+        # 同一编号条款包含两个独立论断：不同引文不得按同编号合并或重开
+        clause_text = ("# 合成报告\n## 条款\n"
+                       "条款 C-03 要求默认阈值不超过 80%。同时要求最大阈值不超过 95%。\n")
+        self.set_report(clause_text)
+        worker.strong_blocker_ledger_path(self.topic).unlink(missing_ok=True)
+        r4, v4, c4 = self.make_full_round("r4-4")
+        l4 = self.run_tracker(r4, v4, c4, [{
+            "ordinal": 0, "seatIndex": 1, "seat": "skeptic", "phase": "critiques",
+            "materialRole": "report", "startLine": 3, "endLine": 3,
+            "quote": "条款 C-03 要求默认阈值不超过 80%。",
+            "proposition": "默认阈值需复核", "scope": "适用范围：合成产品生产部署",
+            "target_object": "条款 C-03", "claim_dimension": "threshold_spec",
+            "claim_anchor_id": "C-03",
+        }])
+        cid = l4["items"][0]["blockerId"]
+        self.assertEqual(l4["items"][0]["evidenceQuality"], "verified")
+        r5, v5, c5 = self.make_full_round("r4-5")
+        l5 = self.run_tracker(r5, v5, c5, [{
+            "ordinal": 0, "seatIndex": 1, "seat": "skeptic", "phase": "critiques",
+            "materialRole": "report", "startLine": 3, "endLine": 3,
+            "quote": "同时要求最大阈值不超过 95%。",
+            "proposition": "最大阈值需复核", "scope": "适用范围：合成产品生产部署",
+            "target_object": "条款 C-03", "claim_dimension": "threshold_spec",
+            "claim_anchor_id": "C-03", "continuation_id": cid,
+        }])
+        self.assertEqual(l5["items"][0]["history"], l4["items"][0]["history"])
+        self.assertEqual(l5["items"][-1]["linkStatus"], "conflict")
+        self.assertEqual(l5["items"][-1]["conflictReason"], "disjoint_claim_span_or_anchor")
+        # 重开分支同样拒绝同编号下的另一论断
+        approve = {
+            "strong_objections": [], "passable": True, "not_passable_reasons": [],
+            "seat_verdicts": [dict(s, final="APPROVE") for s in self.fx["verdict"]["seat_verdicts"]],
+        }
+        r6, v6, c6 = self.make_full_round("r4-6", verdict_extra=approve)
+        l6 = self.run_tracker(r6, v6, c6, [])
+        self.assertEqual(l6["items"][0]["currentStatus"], "RESOLVED")
+        self.set_report(clause_text + "\n新增证据。\n")
+        r7, v7, c7 = self.make_full_round("r4-7")
+        l7 = self.run_tracker(r7, v7, c7, [{
+            "ordinal": 0, "seatIndex": 1, "seat": "skeptic", "phase": "critiques",
+            "materialRole": "report", "startLine": 3, "endLine": 3,
+            "quote": "同时要求最大阈值不超过 95%。",
+            "proposition": "最大阈值需复核", "scope": "适用范围：合成产品生产部署",
+            "target_object": "条款 C-03", "claim_dimension": "threshold_spec",
+            "claim_anchor_id": "C-03", "continuation_id": cid, "reopen_reason": "new_evidence",
+        }])
+        self.assertEqual(l7["items"][0]["currentStatus"], "RESOLVED")
+        self.assertEqual(l7["items"][0]["reopenCount"], 0)
+        self.assertEqual(l7["items"][-1]["linkStatus"], "conflict")
+
+    def test_material_whitelist_rejects_cross_round_role_research_and_missing_prior_report(self):
+        residual = self.wd / "sota" / "r4-body.md"
+        residual.write_text("# 旧稿\n条款 C-09 要求提供可复现证据。\n", encoding="utf-8")
+        body_block = {
+            "ordinal": 0, "seatIndex": 1, "seat": "skeptic", "phase": "critiques",
+            "materialRole": "body", "startLine": 2, "endLine": 2,
+            "quote": "条款 C-09 要求提供可复现证据。", "proposition": "缺少可复现证据",
+            "scope": "适用范围：合成产品生产部署", "target_object": "条款 C-09",
+            "claim_dimension": "fact_evidence",
+        }
+        r1, v1, c1 = self.make_full_round("r2-1", stage="r2")
+        l1 = self.run_tracker(r1, v1, c1, [dict(body_block)], stage="r2")
+        self.assertEqual(l1["items"][0]["evidenceQuality"], "brief_or_partial")
+        self.assertEqual(l1["items"][0]["linkStatus"], "missing_anchor")
+        self.assertEqual(l1["items"][0]["history"][0]["sourceFile"],
+                         "runs/r2-1/critiques/01-security-auditor.md")
+        # 当前阶段的合法角色文件可核验
+        stage_body = self.wd / "sota" / "r2-body.md"
+        stage_body.write_text("# 当前送审\n条款 C-09 要求提供可复现证据。\n", encoding="utf-8")
+        r2, v2, c2 = self.make_full_round("r2-2", stage="r2")
+        l2 = self.run_tracker(r2, v2, c2, [dict(body_block)], stage="r2")
+        self.assertEqual(l2["items"][-1]["evidenceQuality"], "verified")
+        # evidence 角色不得读取完整 research.md，report 角色不得回退到本轮宿主自填路径
+        research = self.wd / "sota" / "research.md"
+        research.write_text("# 研究\n条款 C-09 要求提供可复现证据。\n", encoding="utf-8")
+        evidence_block = dict(body_block, materialRole="evidence", location="sota/research.md:2")
+        r3, v3, c3 = self.make_full_round("r4-3")
+        l3 = self.run_tracker(r3, v3, c3, [evidence_block])
+        self.assertEqual(l3["items"][-1]["evidenceQuality"], "brief_or_partial")
+        sources_block = dict(body_block, materialRole="sources", location="sota/research.md:2")
+        r3b, v3b, c3b = self.make_full_round("r4-3b")
+        l3b = self.run_tracker(r3b, v3b, c3b, [sources_block])
+        self.assertEqual(l3b["items"][-1]["evidenceQuality"], "brief_or_partial")
+        (self.wd / "sota" / "stages" / "draft.json").unlink()
+        report_block = {k: v for k, v in self.fx["blockingVerified"].items() if k not in ("location",)}
+        r4, v4, c4 = self.make_full_round("r2-4", stage="r2")
+        l4 = self.run_tracker(r4, v4, c4, [report_block], stage="r2")
+        self.assertEqual(l4["items"][-1]["evidenceQuality"], "brief_or_partial")
+        self.assertEqual(l4["items"][-1]["history"][0]["sourceFile"],
+                         "runs/r2-4/critiques/01-security-auditor.md")
+        self.mark_done("draft", self.report_rel)
+        r5, v5, c5 = self.make_full_round("r2-5", stage="r2")
+        l5 = self.run_tracker(r5, v5, c5, [report_block], stage="r2")
+        self.assertEqual(l5["items"][-1]["evidenceQuality"], "verified")
+
+    def test_revision_execution_survives_restart_for_auto_and_manual_counting(self):
+        for mode, field in (("auto", "autoFailures"), ("manual_recovery", "manualFailures")):
+            worker.strong_blocker_ledger_path(self.topic).unlink(missing_ok=True)
+            self.set_report(self.fx["report"]["text"])
+            topic = {**self.topic, "autoR4": {
+                "version": 1, "startEventId": 11, "originResumeEventId": 5,
+                "dispatchResumeEventId": 5, "autoNo": 1, "executionMode": mode}}
+            r1, v1, c1 = self.make_full_round("r4-p1")
+            ledger = self.run_tracker(r1, v1, c1, [self.fx["blockingVerified"]])
+            bid = ledger["items"][0]["blockerId"]
+            self.set_report(self.fx["report"]["revisedText"])
+            self.mark_done(worker.RESUME_REVISION, self.report_rel)
+            w = self.bare_worker(topic=topic)
+            w._record_stage_execution(self.wd, worker.RESUME_REVISION,
+                                      {"status": "done", "report_file": self.report_rel})
+            self.assertTrue(worker.stage_execution_state_path(topic).is_file())
+            # 重启后的新进程实例仅从私有状态恢复执行记录
+            w2 = self.bare_worker(topic=topic)
+            w2.restore_stage_executions(topic)
+            self.assertIn(worker.RESUME_REVISION, w2._stage_executions)
+            context = {**(worker.r4_cycle_identity(topic) or {}),
+                       "stageExecutions": dict(w2._stage_executions),
+                       "completedStages": sorted(w2._completed_stages_this_run)}
+            revised_quote = "条款 C-01 要求提供可复现的一手来源、版本日期与采集范围。"
+            r2, v2, c2 = self.make_full_round("r4-p2")
+            l2 = self.run_tracker(r2, v2, c2, [dict(self.fx["blockingVerified"], continuation_id=bid,
+                                                    quote=revised_quote)],
+                                  revision_context=context)
+            self.assertEqual(l2["items"][0]["linkStatus"], "continued")
+            self.assertEqual(l2["items"][0][field], 1, mode)
+            self.assertEqual(l2["items"][0]["consecutiveFailures"], 1, mode)
+        # 仅有旧 done 文件、没有实际执行记录时不计次
+        worker.strong_blocker_ledger_path(self.topic).unlink(missing_ok=True)
+        self.set_report(self.fx["report"]["text"])
+        r3, v3, c3 = self.make_full_round("r4-old-1")
+        l3 = self.run_tracker(r3, v3, c3, [self.fx["blockingVerified"]])
+        bid3 = l3["items"][0]["blockerId"]
+        self.set_report(self.fx["report"]["revisedText"])
+        self.mark_done(worker.RESUME_REVISION, self.report_rel)
+        w3 = self.bare_worker(topic={"id": 9, "publicId": "other", "autoR4": {
+            "version": 1, "startEventId": 11, "originResumeEventId": 5,
+            "dispatchResumeEventId": 5, "autoNo": 1, "executionMode": "auto"}})
+        w3.topic["autoR4"]["startEventId"] = 99
+        context3 = {**worker.r4_cycle_identity(w3.topic), "stageExecutions": {}, "completedStages": []}
+        r4, v4, c4 = self.make_full_round("r4-old-2")
+        l4 = self.run_tracker(r4, v4, c4, [dict(self.fx["blockingVerified"], continuation_id=bid3,
+                                                quote="条款 C-01 要求提供可复现的一手来源、版本日期与采集范围。")],
+                              revision_context=context3)
+        self.assertEqual(l4["items"][0]["autoFailures"], 0)
+
+    def test_standard_revision_restart_counts_and_resume_sidecar_restores(self):
+        r1, v1, c1 = self.make_full_round("r2-1", stage="r2")
+        ledger = self.run_tracker(r1, v1, c1, [self.fx["blockingVerified"]], stage="r2")
+        bid = ledger["items"][0]["blockerId"]
+        self.set_report(self.fx["report"]["revisedText"])
+        self.mark_done("rev2", self.report_rel)
+        w = self.bare_worker(topic=self.topic)
+        w._record_stage_execution(self.wd, "rev2", {"status": "done", "report_file": self.report_rel})
+        w2 = self.bare_worker(topic=self.topic)
+        w2.restore_stage_executions(self.topic)
+        self.assertIn("rev2", w2._stage_executions)
+        context = {"stageExecutions": dict(w2._stage_executions),
+                   "completedStages": sorted(w2._completed_stages_this_run)}
+        r2, v2, c2 = self.make_full_round("r3-1", stage="r3")
+        l2 = self.run_tracker(r2, v2, c2, [dict(self.fx["blockingVerified"], continuation_id=bid,
+                                                quote="条款 C-01 要求提供可复现的一手来源、版本日期与采集范围。")],
+                              stage="r3", revision_context=context)
+        self.assertEqual(l2["items"][0]["standardFailures"], 1)
+        self.assertEqual(l2["items"][0]["consecutiveFailures"], 1)
+        # resume-r4 准备标记 + 私有执行摘要可在重启后重建唯一修订依据
+        topic = {**self.topic, "autoR4": {
+            "version": 1, "startEventId": 21, "originResumeEventId": 15,
+            "dispatchResumeEventId": 15, "autoNo": 1, "executionMode": "auto"}}
+        for name in ("r4-body.md", "r4-evidence.md", "r4-brief.md"):
+            (self.wd / "sota" / name).write_text("材料\n", encoding="utf-8")
+        self.mark_done("rev3", self.report_rel)
+        self.mark_done(worker.RESUME_REVISION, self.report_rel)
+        w3 = self.bare_worker(topic=topic)
+        w3._record_stage_execution(self.wd, worker.RESUME_REVISION,
+                                   {"status": "done", "report_file": self.report_rel})
+        marker = self.state / f"r4-resume-{hashlib.sha256(worker._topic_key(topic).encode()).hexdigest()}.json"
+        marker.write_text("7", encoding="utf-8")
+        record = w3._stage_executions[worker.RESUME_REVISION]
+        worker._write_private_json_atomic(w3._r4_resume_sidecar(marker), {
+            "version": 1, "topicKey": worker._topic_key(topic), "guidanceId": 7, "execution": record})
+        w4 = self.bare_worker(topic=topic)
+        w4.prepare_r4_resume(self.wd, {"revise": True, "id": 7})
+        self.assertIn(worker.RESUME_REVISION, w4._stage_executions)
+        self.assertEqual(w4._stage_executions[worker.RESUME_REVISION]["reportSha256"],
+                         record["reportSha256"])
+
+    def test_cycle_result_requires_explicit_acceptance_and_unconfirmed_replays(self):
+        topic = {"id": 21, "publicId": "cycle", "autoR4": {
+            "version": 1, "startEventId": 100, "originResumeEventId": 50,
+            "dispatchResumeEventId": 60, "autoNo": 1, "executionMode": "auto"}}
+        w = self.bare_worker(topic=topic)
+        w.r4_cycle = worker.r4_cycle_identity(topic)
+        w.generation, w.lease_token = 1, "lease"
+        for response in (
+            {"active": True},
+            {"active": True, "trackingVersion": 1, "tracking": {"version": 1}},
+            {"active": True, "trackingVersion": 1, "tracking": {"version": 1, "r4CycleResult": {"accepted": False}}},
+            {"active": True, "trackingVersion": 2, "tracking": {"version": 2, "r4CycleResult": {"accepted": True}}},
+            {"active": True, "trackingVersion": 1, "tracking": {"version": 1,
+             "r4CycleResult": {"accepted": True, "startEventId": 999}}},
+        ):
+            with patch.object(worker, "api", return_value=response):
+                w.report_r4_cycle_result("passed", "passed", "run-1", "a" * 64)
+            self.assertIsNotNone(w._r4_pending_cycle, response)
+            self.assertIsNone(w._r4_cycle_reported, response)
+        # 终审失败必须携带未确认的原始有效结果；完成时不得把未确认结果标为已确认
+        fail_extra = w._terminal_callback_extra(include_cycle=True, consume=False)
+        self.assertEqual(fail_extra["r4CycleResult"]["r4Outcome"], "passed")
+        w._r4_pending_cycle = worker.build_r4_cycle_result(
+            w.r4_cycle, "passed", "passed", "run-1", "a" * 64, None)
+        w._r4_cycle_reported = None
+        complete_extra = w._terminal_callback_extra(include_cycle=False, complete=True, consume=False)
+        self.assertEqual(complete_extra["r4CycleResult"]["r4Outcome"], "passed")
+        self.assertFalse(complete_extra["r4FinalConfirmation"]["confirmed"])
+        self.assertEqual(complete_extra["r4FinalConfirmation"]["r4Outcome"], "unknown")
+        with patch.object(worker, "api", return_value={
+                "active": True, "trackingVersion": 1,
+                "tracking": {"version": 1, "r4CycleResult": {
+                    "accepted": True, "startEventId": 100, "originResumeEventId": 50, "autoNo": 1}}}):
+            w.report_r4_cycle_result("passed", "passed", "run-1", "a" * 64)
+        self.assertEqual(w._r4_cycle_reported["outcome"], "passed")
+        self.assertIsNone(w._r4_pending_cycle)
+        accepted_extra = w._terminal_callback_extra(include_cycle=False, complete=True)
+        self.assertTrue(accepted_extra["r4FinalConfirmation"]["confirmed"])
+        self.assertEqual(accepted_extra["r4FinalConfirmation"]["r4Outcome"], "passed")
+
+    def test_cli_usage_partial_fields_and_missing_codex_runner_are_null(self):
+        self.assertIsNone(worker.validated_cli_usage({"output_tokens": 5}))
+        self.assertIsNone(worker.validated_cli_usage({"input_tokens": 5, "output_tokens": "5"}))
+        self.assertIsNone(worker.validated_cli_usage({"input_tokens": 5}))
+        parsed = worker.validated_cli_usage({"input_tokens": 5, "output_tokens": 2, "cache_read_input_tokens": 3})
+        self.assertEqual(worker.call_total_tokens("claude", parsed), 10)
+        call = {"provider": "claude", "kind": "seat", "seat_id": "skeptic", "phase": "critiques",
+                "session_id": "c1", "total_tokens": 0, "usage_source": "worker-cli-result",
+                "usage_reported": False, "upstream_requests": 2, "upstream_successes": 2,
+                "upstream_retry_statuses": []}
+        evidence = [{"correlationId": "a", "requestSequence": 1, "status": 200, "modelVerified": True,
+                     "actualModel": "m", "expectedModel": "m"},
+                    {"correlationId": "b", "requestSequence": 2, "status": 200, "modelVerified": True,
+                     "actualModel": "m", "expectedModel": "m"}]
+        stage = worker.evaluate_stage_telemetry(
+            {"calls": [{"provider": "claude", "kind": "host", "messages": 1, "total_tokens": 100}, call],
+             "collect_error": None, "collect_warnings": [], "incomplete_attribution": False,
+             "missing_runners": []},
+            council_evidence={("skeptic", "critiques"): evidence}, duration_ms=1)
+        self.assertIsNone(stage["tokens"]["value"])
+        self.assertIn("compat_usage_unreported", stage["tokens"]["reasons"])
+        self.assertEqual(stage["modelCalls"]["value"], 3)
+        # 实际包含原生 Codex 席位但采集结果缺席时不得据其余已归属调用计算完整调用次数
+        fx = self.fx
+        w = worker.Worker.__new__(worker.Worker)
+        w.topic = self.topic
+        w.model_config = fx["protocol1Config"]
+        w.host_session = None
+        w.agent_pids = set()
+        fake_collected = {
+            "claude": [{"session_id": "h1", "cwd": str(self.wd), "project": "", "first_at": "", "last_at": "",
+                        "subagent_messages": 0, "marker_seen": False,
+                        "models": [{"model": "claude-sonnet-5-5", "tier": "", "messages": 1,
+                                    "input": 10, "output": 5, "cache_read": 0, "cache_write_5m": 0,
+                                    "cache_write_1h": 0, "cache_write_unsplit": 0}]}],
+            "codex": [], "agy": [], "opencode": [],
+            "supported_runners": ["claude", "codex", "agy"], "claude_duplicates": 0, "errors": [],
+        }
+        with patch.object(w, "collect_usage", return_value=(fake_collected, None)):
+            rec = w.seat_usage_record(str(self.wd), "r1", "r1-1", "2026-11-02T00:00:00Z",
+                                      "2026-11-02T00:01:00Z", None, None, {}, 0, [])
+        self.assertIn("codex", rec.get("missing_runners") or [])
+        self.assertTrue(rec.get("incomplete_attribution"))
+        stage2 = worker.evaluate_stage_telemetry(rec, duration_ms=1)
+        self.assertIsNone(stage2["modelCalls"]["value"])
+        self.assertIn("missing_runners", stage2["modelCalls"]["reasons"])
 
 
 class PrivateStoragePermissionsTests(unittest.TestCase):
