@@ -1,0 +1,227 @@
+{
+  "description": "第三期双端共用合成样例：确定性锚点/闭环、锁定提交与讨论组契约、可核实投入（Claude 消息计数与兼容席位逐请求 evidence）、脱敏同步。所有数据均为合成。",
+  "commit": "5b228194e990cb848513e4eb55d771062977d825",
+  "protocol1Config": {
+    "id": "fixture-p1",
+    "protocol": 1,
+    "rows": [
+      { "id": "primary-chair", "provider": "claude", "model": "claude-sonnet-5-5", "effort": "high" },
+      { "id": "skeptic", "provider": "codex", "model": "gpt-6.1-sol", "effort": "high" },
+      { "id": "advisor", "provider": "agy", "model": "gemini-3.8-flash-high", "effort": "high" },
+      { "id": "verifier", "provider": "claude", "model": "claude-opus-5-5", "effort": "high" },
+      { "id": "secondary-chair", "provider": "codex", "model": "gpt-6-sol", "effort": "medium" },
+      { "id": "final-review", "provider": "codex", "model": "gpt-6.1-sol", "effort": "high" }
+    ]
+  },
+  "report": {
+    "file": "report/fixture-v0.1-r1.md",
+    "text": "# 合成报告\n\n## 阈值规范\n\n系统默认阈值是 80%。最大允许阈值是 95%。\n\n## 证据章节\n\n条款 C-01 要求提供可复现的一手来源和版本日期。\n\n## 独立条款\n\n条款 C-02：缓存失效策略必须说明一致性与回退边界。\n",
+    "revisedText": "# 合成报告\n\n## 阈值规范\n\n系统默认阈值调整为 85%。最大允许阈值仍是 95%。\n\n## 证据章节\n\n条款 C-01 要求提供可复现的一手来源、版本日期与采集范围。\n\n## 独立条款\n\n条款 C-02：缓存失效策略必须说明一致性与回退边界。\n"
+  },
+  "seatSource": {
+    "skeptic": "## 复核意见\n\n- report/fixture-v0.1-r1.md:5 条款 C-01 缺少版本日期\n\nBLOCKER_RESOLVED: BLOCKER_PLACEHOLDER\n\nVERDICT: REVISE\n",
+    "skepticRevised": "## 复核意见\n\n- report/fixture-v0.1-r1.md:5 条款 C-01 仍有范围缺口\n\nBLOCKER_RESOLVED: BLOCKER_PLACEHOLDER\n\nVERDICT: REVISE\n"
+  },
+  "blockingVerified": {
+    "ordinal": 0,
+    "seatIndex": 1,
+    "seat": "skeptic",
+    "phase": "critiques",
+    "materialRole": "report",
+    "startLine": 9,
+    "endLine": 9,
+    "quote": "条款 C-01 要求提供可复现的一手来源和版本日期。",
+    "proposition": "条款 C-01 的证据必须能复现并标注版本日期",
+    "scope": "适用范围：合成产品生产部署",
+    "target_object": "条款 C-01",
+    "claim_dimension": "fact_evidence",
+    "claim_anchor_id": "C-01"
+  },
+  "blockingDifferent": {
+    "ordinal": 1,
+    "seatIndex": 1,
+    "seat": "skeptic",
+    "phase": "critiques",
+    "materialRole": "report",
+    "startLine": 13,
+    "endLine": 13,
+    "quote": "条款 C-02：缓存失效策略必须说明一致性与回退边界。",
+    "proposition": "缓存失效策略缺少一致性说明",
+    "scope": "适用范围：合成产品生产部署",
+    "target_object": "缓存失效策略",
+    "claim_dimension": "architecture_boundary",
+    "claim_anchor_id": "C-02"
+  },
+  "blockingSameScopeDifferentClaim": {
+    "ordinal": 0,
+    "seatIndex": 1,
+    "seat": "skeptic",
+    "phase": "critiques",
+    "materialRole": "report",
+    "startLine": 5,
+    "endLine": 5,
+    "quote": "最大允许阈值是 95%。",
+    "proposition": "最大允许阈值上限偏高",
+    "scope": "适用范围：合成产品生产部署",
+    "target_object": "最大允许阈值",
+    "claim_dimension": "threshold_spec"
+  },
+  "blockingParentThreshold": {
+    "ordinal": 0,
+    "seatIndex": 1,
+    "seat": "skeptic",
+    "phase": "critiques",
+    "materialRole": "report",
+    "startLine": 5,
+    "endLine": 5,
+    "quote": "系统默认阈值是 80%。",
+    "proposition": "默认阈值设置不合理",
+    "scope": "适用范围：合成产品生产部署",
+    "target_object": "默认阈值",
+    "claim_dimension": "threshold_spec"
+  },
+  "blockingSameParagraphOtherClaim": {
+    "ordinal": 0,
+    "seatIndex": 1,
+    "seat": "skeptic",
+    "phase": "critiques",
+    "materialRole": "report",
+    "startLine": 5,
+    "endLine": 5,
+    "quote": "最大允许阈值是 95%。",
+    "proposition": "最大允许阈值同样需要下调",
+    "scope": "适用范围：合成产品生产部署",
+    "target_object": "默认阈值",
+    "claim_dimension": "threshold_spec"
+  },
+  "ordinaryBlocking": {
+    "seatIndex": 3,
+    "seat": "verifier",
+    "phase": "critiques",
+    "issue": "普通核验席问题不应进入强席阻塞项账本",
+    "location": "report/fixture-v0.1-r1.md:7"
+  },
+  "verdict": {
+    "depth": "standard",
+    "complete": true,
+    "quorum_met": true,
+    "collected_only": false,
+    "required_delivery_met": true,
+    "passable": false,
+    "not_passable_reasons": ["强席位最终表决为异议"],
+    "voting_mode": null,
+    "voting_contract_problems": [],
+    "strong_objections": [
+      { "index": 1, "seat": "skeptic", "phase": "critiques", "verdict": "REVISE" }
+    ],
+    "strong_unparsed": [],
+    "ordinary_objections": [],
+    "seat_verdicts": [
+      { "index": 0, "seat": "chair", "persona": "strategy-analyst", "policy": "non_voting", "final_phase": "critiques", "final": "APPROVE" },
+      { "index": 1, "seat": "skeptic", "persona": "security-auditor", "policy": "strong", "final_phase": "critiques", "final": "REVISE" },
+      { "index": 2, "seat": "advisor", "persona": "context-manager", "policy": "ordinary_optional", "final_phase": "critiques", "final": "APPROVE" },
+      { "index": 3, "seat": "verifier", "persona": "code-reviewer", "policy": "ordinary_required", "final_phase": "critiques", "final": "APPROVE" },
+      { "index": 4, "seat": "chair", "persona": "research-synthesizer", "policy": "non_voting", "final_phase": "critiques", "final": "APPROVE" }
+    ],
+    "seat_origin_proofs": [
+      { "seatId": "primary-chair", "verified": true, "artifactSha256": { "independent-advice": "", "cross-critique": "" } },
+      { "seatId": "skeptic", "verified": true, "artifactSha256": { "independent-advice": "", "cross-critique": "" } },
+      { "seatId": "advisor", "verified": true, "artifactSha256": { "independent-advice": "", "cross-critique": "" } },
+      { "seatId": "verifier", "verified": true, "artifactSha256": { "independent-advice": "", "cross-critique": "" } },
+      { "seatId": "secondary-chair", "verified": true, "artifactSha256": { "independent-advice": "", "cross-critique": "" } }
+    ]
+  },
+  "telemetry": {
+    "claudeStage": {
+      "calls": [
+        { "provider": "claude", "kind": "host", "session_id": "h1", "model": "claude-sonnet-5-5", "messages": 3, "total_tokens": 300 },
+        { "provider": "claude", "kind": "seat", "seat": "核验席", "session_id": "s1", "model": "claude-opus-5-5", "messages": 2, "total_tokens": 200 },
+        { "provider": "claude", "kind": "discussion", "session_id": "d1", "model": "claude-sonnet-5-5", "messages": 1, "total_tokens": 50 },
+        { "provider": "claude", "kind": "unbound", "session_id": "u1", "model": "claude-sonnet-5-5", "messages": 9, "total_tokens": 9999 },
+        { "provider": "claude", "kind": "other", "session_id": "o1", "model": "claude-sonnet-5-5", "messages": 8, "total_tokens": 8888 }
+      ],
+      "collect_error": null,
+      "collect_warnings": [],
+      "incomplete_attribution": false,
+      "missing_runners": []
+    },
+    "compatStage": {
+      "calls": [
+        { "provider": "claude", "kind": "host", "session_id": "h1", "model": "deepseek-chat", "messages": 1, "total_tokens": 100 },
+        {
+          "provider": "claude", "kind": "seat", "seat": "质疑席", "seat_id": "skeptic", "phase": "critiques",
+          "session_id": "c1", "model": "deepseek-r1", "total_tokens": 500,
+          "usage_source": "worker-cli-result", "usage_reported": true, "canonicalOriginKey": "deepseek:deepseek",
+          "upstream_requests": 4, "upstream_successes": 3, "upstream_retry_statuses": [503]
+        }
+      ],
+      "collect_error": null,
+      "collect_warnings": [],
+      "incomplete_attribution": false,
+      "missing_runners": []
+    },
+    "compatEvidence": [
+      { "correlationId": "c1", "requestSequence": 1, "status": 200, "seat": "skeptic", "modelVerified": true, "actualModel": "deepseek-v4-pro", "expectedModel": "deepseek-v4-pro", "canonicalOriginKey": "deepseek:deepseek" },
+      { "correlationId": "c2", "requestSequence": 2, "status": 503, "seat": "skeptic" },
+      { "correlationId": "c3", "requestSequence": 3, "status": 200, "seat": "skeptic", "modelVerified": true, "actualModel": "deepseek-v4-pro", "expectedModel": "deepseek-v4-pro", "canonicalOriginKey": "deepseek:deepseek" },
+      { "correlationId": "c4", "requestSequence": 4, "status": 200, "seat": "skeptic", "modelVerified": true, "actualModel": "deepseek-v4-pro", "expectedModel": "deepseek-v4-pro", "canonicalOriginKey": "deepseek:deepseek" }
+    ],
+    "compatUnreported": {
+      "calls": [
+        { "provider": "claude", "kind": "host", "session_id": "h1", "model": "deepseek-chat", "messages": 1, "total_tokens": 10 },
+        {
+          "provider": "claude", "kind": "seat", "seat": "质疑席", "seat_id": "skeptic", "phase": "critiques",
+          "session_id": "c1", "model": "deepseek-r1", "total_tokens": 0,
+          "usage_source": "worker-cli-result", "usage_reported": false, "canonicalOriginKey": "deepseek:deepseek",
+          "upstream_requests": 2, "upstream_successes": 2, "upstream_retry_statuses": []
+        }
+      ],
+      "collect_error": null,
+      "collect_warnings": [],
+      "incomplete_attribution": false,
+      "missing_runners": []
+    },
+    "compatEvidenceTwo": [
+      { "correlationId": "x1", "requestSequence": 1, "status": 200, "seat": "skeptic", "modelVerified": true, "actualModel": "deepseek-v4-pro", "expectedModel": "deepseek-v4-pro", "canonicalOriginKey": "deepseek:deepseek" },
+      { "correlationId": "x2", "requestSequence": 2, "status": 200, "seat": "skeptic", "modelVerified": true, "actualModel": "deepseek-v4-pro", "expectedModel": "deepseek-v4-pro", "canonicalOriginKey": "deepseek:deepseek" }
+    ],
+    "codexStage": {
+      "calls": [
+        { "provider": "claude", "kind": "host", "session_id": "h1", "messages": 1, "total_tokens": 100 },
+        { "provider": "codex", "kind": "seat", "seat": "质疑席", "session_id": "x1", "total_tokens": 200, "partial": false }
+      ],
+      "collect_error": null,
+      "collect_warnings": [],
+      "incomplete_attribution": false,
+      "missing_runners": []
+    },
+    "partialStage": {
+      "calls": [
+        { "provider": "claude", "kind": "host", "session_id": "h1", "messages": 1, "total_tokens": 100 },
+        { "provider": "codex", "kind": "seat", "session_id": "x1", "total_tokens": 200, "partial": true }
+      ],
+      "collect_error": null,
+      "collect_warnings": [],
+      "incomplete_attribution": false,
+      "missing_runners": []
+    },
+    "warningStage": {
+      "calls": [
+        { "provider": "claude", "kind": "host", "session_id": "h1", "messages": 1, "total_tokens": 100 }
+      ],
+      "collect_error": null,
+      "collect_warnings": ["部分文件未读取"],
+      "incomplete_attribution": false,
+      "missing_runners": []
+    },
+    "missingRunnerStage": {
+      "calls": [
+        { "provider": "claude", "kind": "host", "session_id": "h1", "messages": 1, "total_tokens": 100 }
+      ],
+      "collect_error": null,
+      "collect_warnings": [],
+      "incomplete_attribution": true,
+      "missing_runners": ["agy"]
+    }
+  }
+}

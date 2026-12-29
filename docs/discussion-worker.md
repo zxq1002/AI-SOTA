@@ -1,6 +1,6 @@
 # 议题申请与讨论执行器
 
-> 版本 v1.88.0 · 更新日期 2026-12-29 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.89.0 · 更新日期 2026-12-29 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 > 文档修订日期：2026-12-29；上行为项目版本日期。
 
 读者在站点提交议题，经邮箱校验与管理员审批后排队，由服务器上的讨论执行器按讨论组项目规约逐个完成多轮讨论；终稿经敏感信息审核后上架。端到端时序见[架构与流程 §2.2](architecture.md#22-议题讨论到上架)。
@@ -373,8 +373,21 @@ python3 /opt/ai-sota-discuss/worker.py --lock-clauses TOPIC_ID PUBLIC_ID PREVIOU
 
 每议题最多六条，渲染后合计不超过 4 KiB。执行器保存版本、确认人、确认时间与摘要。同一次排队冻结一个版本。正文和实际内联送审副本保留 `<!-- LOCKED_CLAUSE:<id> -->` 与 `<!-- /LOCKED_CLAUSE:<id> -->` 之间的完整内容，保护它们免于改写和截断。终审完整读取含同版条文的必读来源，跨章节口径仍由复核判断。条文参与既有 32 KiB 派发预算。
 
+## 10. 强席阻塞项追踪与可核实投入（三期执行器侧，worker v1.22.0）
+
+执行器在调度器私有目录 `STATE_DIR/strong-blockers/` 维护按 `_topic_key(topic)` 哈希隔离的只追加账本（目录 `0o700`、文件 `0o600`、逐级 `O_NOFOLLOW` 原子替换）。账本记录强席阻塞项的稳定 `SB-r2|r3|r4-<8hex>` 标识、首次轮次、席位与原文定位、命题/范围/目标键、稿件与材料摘要、修订依据、复核结论、连续失败计数及重开原因；历史条目带前后哈希链，每次读取校验，发现损坏、篡改或写入失败时把原文件原子改名为 `<hash>.corrupt.<ts>.json` 留证并降级为追踪缺失，绝不影响讨论、原复审门禁或二期自动续修主状态机。普通核验异议仍只存于 `STATE_DIR/objections/`；强席阻塞项永不写入 `objections.json`。
+
+强席身份只取冻结席位策略中的 `votingPolicy == 'strong'`（Protocol 1 回退 `skeptic`/`verifier`），普通核验席不进入该账本。`check_review()` 在调用 `missing_strong_objections()` 补记前保留原始 `blocking` 快照，再分级落账：`verified`（定位、引文、目标与维度经调度器独立核对）、`brief_or_partial`（旧式简略项，标记待核实并绑定正式归档原文）、`worker_supplemented`（执行器漏报补记，明确不作为正式证据）。只有经 `CouncilDispatch.verify()` 且 `seat_origin_proofs` 的 `artifactSha256` 与正式归档末阶段原文一致的 `trusted_dispatch` 席位可触发延续、闭环、计次与重开；纯原生或未经可信派发的归档（`untrusted_workspace`）只追加待核实观测，即使工作区 `verdict.json` 声称 `APPROVE` 也不得自动闭环或污染重开率。
+
+跨轮关联仅按显式 `continuation_id` 与程序核实的确定性锚点建立：同议题、同席位与索引、同 `scopeKey`/`targetObjectKey`/`claimDimension`，且满足唯一稳定条款/证据标识逐字共有或 `spanLineage` 跨版本定位溯源；不做模糊相似度合并，同段多个独立论断无法唯一映射时按冲突独立建项并标 `needsVerification=true`，模型 `merge_with`/`dismiss` 建议一律忽略。可信 `APPROVE` 可确定性闭环既有未闭环项；非 `APPROVE` 仅接受可信原文围栏外的 `BLOCKER_RESOLVED: <blockerId>` 机器行并校验一对一绑定、无跨项错引、无矛盾声明、稿件/材料摘要已变化且同席无待核实新项，否则保持原状态并记录 `unverified_omission`/`invalid_closure_binding`。首次提出不计失败；同一未闭环项仅在确定性延续、真实修订且摘要变化、有效正式复审确认仍未解决时按自动/人工/常规修订来源加一；已闭环项带新证据与固定原因码（`new_evidence`/`post_fix_regression`）可重开且连续失败归零，历史完整保留。后续修订/复审阶段提示词只读注入未闭环项参考清单，并提示 32 KiB 送审预算不变。
+
+投入采集写入 `STATE_DIR/r4-telemetry/<sha256(_topic_key)>.json`，按 `(startEventId, originResumeEventId, autoNo)` 隔离并以 `stageAttemptTag` 去重累计 `resume-r4` 与追加 `r4` 阶段。Token 仅汇总 `seats.json` 中 `kind in ('host','seat','discussion')` 的非重叠 `total_tokens`（排除 `unbound`/`other`；兼容宿主无本地 Claude 会话且与 `seats.json` 不重叠时核对 `host.json` `model_usage`），要求快照开启、`seats.json` 存在、无采集错误/警告、`incomplete_attribution` 与 `missing_runners` 为空、无 `partial` 调用且所有 `worker-cli-result` 调用 `usage_reported=true`；`usage_reported=false` 即使 Token 为零也记 `null`。模型调用次数统一为可核实的 HTTP 200 上游推理请求数：Claude 取按 `(message.id, requestId)` 去重后的 `models[].messages` 求和；兼容席位取调度器核验的 `CouncilDispatch.artifacts` 逐请求 `evidence` 按 `correlationId` 去重并与 `upstream_requests`/`upstream_successes`/`upstream_retry_statuses` 交叉核验（失败重试不计调用并单列），不使用会话数或 `len(calls)`；Codex/agy/opencode 等无精确请求计数的 Runner 一律记 `null`。执行耗时为子进程实测非负毫秒，缺失记 `null`。各项独立判定完整性，任何缺失都不折算为零。
+
+需要上报阻塞项摘要或周期结果时，执行器复用既有 `/report`、`/fail`、`/complete` 可选字段：`strongBlockersSync` 单条严格白名单仅含稳定 ID、首/末轮次、席位、状态、关联/证据标记与计数/摘要，不含正文、引文、路径或未知字段；单批最多 24 条且不超过 24 KiB，最多 10 批；在有效租约内、核心 `/fail` 或 `/complete` 之前按批有序预同步，5xx/网络失败最多重试 1 次，4xx、`active=false` 或取消立即停止剩余批次并继续核心回调（终态显式携带 `syncIncomplete` 与原因）。`r4CycleResult` 区分 `passed`/`blocked`/`technical_failed` 与固定子原因，有效结果必须带 `attemptId` 与 64 位 `archiveDigest`，技术失败不得携带已确认尝试；站点侧附表、事务隔离与后台统计由后续代码片接入。当前锁定讨论组提交 `5b228194e990cb848513e4eb55d771062977d825` 与 `verdict-*.json` 契约样本不变，无数据库迁移、新依赖或控制面改动。
+
 ## 本文更新历史
 
+- 2026-12-29 · v1.89.0：新增三期执行器侧私有强席阻塞项账本、可信派发与可写归档分级、确定性锚点/显式闭环/失败计次与重开、只读参考提示、可核实投入采集（Claude 去重消息数、兼容席位逐请求 evidence、严格 null 缺失口径）及脱敏有界分批同步；损坏账本隔离与 fail-open 故障隔离（执行器 1.22.0，Issue #326）。
 - 2026-12-29 · v1.88.0：新增第四轮有限自动续修（二期站点侧，Issue #325，执行器本片不变）：站点 `DISCUSS_AUTO_R4_TOPICS` 单议题灰度、`topic_r4_attempts` 终身两次预算与回执附录表、claim `autoR4Protocol` 协商与旧 Worker/快照缺失边界、fail 事务内来源核对与结构化证据复核、原子释放租约/续做登记/队尾重排/审计、通知守卫、人工重排来源继承及关闭/回退说明。
 - 2026-12-28 · v1.87.0：讨论组研讨阶段接入站内公开报告资产上下文（一期，Issue #322，执行器 1.21.0）：站点 3 条只读内部路由与按稳定报告 ID 排除原报告；`r1` 宿主回环代理 `/_site_reports/*`、`--site-reports` 命令与钩子校验、独立 4/4/4 配额、会话缓存与超时降级；不可信边界、`sota/site-reports/<sha256>.md` 只读快照（`0o440`）与私有登记、终审登记核验及证据层级护栏；无迁移与新依赖。
 - 2026-12-28 · v1.86.0：升级讨论组受控互联网检索底座（Issue #332，执行器 1.20.0）：修复 `--research` 非规范命令静默剥权与入口纠错，四家标准库搜索适配（Serper/Brave/Tavily/Exa）与 `RESEARCH_SEARCH_ORDER`、摘要清洗、有界串行回退、进程内冷却、会话查询去重与空结果补查语义，双层共享预算、25 秒硬截止与取消中断，直连优先抓取与研究正文门槛、新统一 256 KiB UTF-8 快照及旧快照兼容，四把搜索 Key 凭据隔离与脱敏受控检索统计。
