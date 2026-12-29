@@ -129,7 +129,7 @@ flowchart LR
 
 生命周期：审批 `manual` 后冻结本次正文/字节数/摘要；选择 `none` 或快捷审批清空旧私有记录；失败/取消后重新排队（`POST /admin/topics/:id/requeue`，同样挂载 `rejectMultipart`）显式携带预研字段一律返回 400 `PRE_RESEARCH_IMMUTABLE`，未携参时保持原快照不变；入队后被拒并由提交人修改重提（`resubmit()`）在同一事务内清除 `topic_pre_research`、`topic_model_configs`、`workdir`/`started_at`/`finished_at`/`progress`/`result_*` 并重置 `pre_research_mode = 'none'`、递增 `resubmits`，使再次审批从 `r1` 重新开始且不复用旧底稿或断点，`topic_revisions` 与提交人页面不含底稿；删除议题由外键级联并在 `remove()`/`withdraw()`/`purgeRejected()`/`purgeUnverified()` 中显式清理。后台详情页对已审批常规议题展示只读面板：模式、UTF-8 字节数、SHA-256、经站点扫描器默认 `mask`/`block` 脱敏并截取前 300 个 Unicode 码点的纯文本预览（自定义规则异常时回退仅内置规则），以及默认折叠的原文 `<details><pre>`（统一 HTML 转义，不走 Markdown 渲染）；除管理员详情页外，前台列表与详情、公开 API、报告发布、邮件、动态与错误日志均不输出原文。
 
-Worker 接口隔离：`/internal/worker/claim` 与 `GET /internal/worker/topics/:id` 共用的 `brief()` 仅新增 `preResearchMode`（`none`/`manual`）与 `resubmits`，**不含正文或预览**；仅 `claim` 在 `topics.claim()` 同一事务内对 `kind = discussion` 且 `pre_research_mode = manual` 的议题读取私有表并复核字节数与摘要，响应 `topic.preResearch` 为 `{ mode: 'manual', content, bytes, sha256 }`（缺记录或不一致直接 409 回滚领取）；`none` 或非讨论议题不返回 `preResearch` 字段。本站点版本与既有 Worker v1.19.0+ 的领取校验/只读路径/不可信边界契约配合使用，两片合并后统一发布。
+Worker 接口隔离：`/internal/worker/claim` 与 `GET /internal/worker/topics/:id` 共用的 `brief()` 仅新增 `preResearchMode`（`none`/`manual`）与 `resubmits`，**不含正文或预览**；仅 `claim` 在 `topics.claim()` 同一事务内对 `kind = discussion` 且 `pre_research_mode = manual` 的议题读取私有表并复核字节数与摘要，响应 `topic.preResearch` 为 `{ mode: 'manual', content, bytes, sha256 }`；缺记录或不一致时在同一事务内将该异常议题明确中断为 `failed`、写入不含正文的内部说明并删除其执行租约，随后继续领取后续正常议题（不阻塞队列）；`none` 或非讨论议题不返回 `preResearch` 字段。本站点版本与既有 Worker v1.19.0+ 的领取校验/只读路径/不可信边界契约配合使用，两片合并后统一发布。
 
 **首轮与修订阶段受控互联网检索及来源快照（可选）**
 

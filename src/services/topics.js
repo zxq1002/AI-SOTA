@@ -2172,6 +2172,36 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
         return null;
       };
 
+      let preResearch = null;
+      const claimPreResearch = (t) => {
+        if (t.kind !== 'discussion' || t.pre_research_mode !== 'manual') return { ok: true, value: null };
+        const row = db.get('SELECT content, bytes, sha256 FROM topic_pre_research WHERE topic_id = :id', { id: t.id });
+        if (!row || Buffer.byteLength(String(row.content), 'utf8') !== row.bytes || sha256(String(row.content)) !== row.sha256) {
+          return { ok: false };
+        }
+        return { ok: true, value: { mode: 'manual', content: row.content, bytes: row.bytes, sha256: row.sha256 } };
+      };
+      const abortBrokenPreResearchTopic = (t) => {
+        transition(t.id, ['discussing', 'queued'], 'failed', { finished_at: now() }, '人工预研材料异常，讨论中断，等待管理员处理');
+        event(t.id, {
+          kind: 'error', internal: true,
+          message: '人工预研材料记录缺失或完整性校验失败，议题已中断，未交付执行器',
+        });
+        db.run('DELETE FROM topic_execution_leases WHERE topic_id = :id', { id: t.id });
+      };
+
+      for (let selectionAttempt = 0; selectionAttempt < 1000; selectionAttempt += 1) {
+        chosen = null;
+        isFresh = false;
+        isResumed = false;
+        chosenConfig = null;
+        chosenDigest = null;
+        isValidation = false;
+        autoStartEventId = null;
+        autoResumeEventId = null;
+        autoFreshStart = false;
+        preResearch = null;
+
       if (gate.mode === 'validation') {
         if (!gate.allowlist || gate.allowlist.length === 0) return null;
         const active = db.get("SELECT * FROM topics WHERE status = 'discussing' ORDER BY started_at LIMIT 1");
@@ -2399,6 +2429,17 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
         }
       }
 
+        if (!chosen) return null;
+        const pre = claimPreResearch(chosen);
+        if (!pre.ok) {
+          abortBrokenPreResearchTopic(chosen);
+          chosen = null;
+          continue;
+        }
+        preResearch = pre.value;
+        break;
+      }
+
       if (!chosen) return null;
 
       if (isValidation) {
@@ -2427,17 +2468,6 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
         resumeEventId: autoResumeEventId, configDigest: chosenDigest, leaseToken,
         generation: gate.maintenanceGeneration, isValidation, workerSupports: newAuto, tracking: newTracking,
       });
-
-      // 仅讨论议题 manual 模式在领取事务内读取私有材料；缺失或落库字节/摘要不一致即回滚领取，Fail-Closed。
-      let preResearch = null;
-      if (chosen.kind === 'discussion' && chosen.pre_research_mode === 'manual') {
-        const row = db.get('SELECT content, bytes, sha256 FROM topic_pre_research WHERE topic_id = :id', { id: chosen.id });
-        if (!row) throw new UserError('议题人工预研材料记录缺失，请人工处理', 409);
-        if (Buffer.byteLength(String(row.content), 'utf8') !== row.bytes || sha256(String(row.content)) !== row.sha256) {
-          throw new UserError('议题人工预研材料校验失败，请人工处理', 409);
-        }
-        preResearch = { mode: 'manual', content: row.content, bytes: row.bytes, sha256: row.sha256 };
-      }
 
       const claimedTopic = autoR4 ? { ...chosen, autoR4 } : { ...chosen };
       if (preResearch) claimedTopic.preResearch = preResearch;

@@ -6,6 +6,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
 import { openDb } from '../src/db.js';
 import { buildApp } from '../src/app.js';
 import { UserError } from '../src/services/store.js';
@@ -33,12 +34,16 @@ async function makeApp({ mailer, extra = {}, capturePush = false } = {}) {
   const db = openDb(':memory:');
   const sent = [];
   const pushed = [];
+  const logs = [];
   const m = mailer === null ? null : (mailer || { send: async (msg) => { sent.push(msg); } });
   const p = capturePush ? { send: async (msg) => { pushed.push(msg); return { serial: 'ok' }; } } : null;
-  const app = buildApp({ config: { ...base, ...extra }, db, mailer: m, pusher: p });
+  const app = buildApp({
+    config: { ...base, ...extra }, db, mailer: m, pusher: p,
+    logger: { level: 'trace', stream: { write: (line) => logs.push(String(line)) } },
+  });
   await app.ready();
   apps.push({ app, db });
-  return { app, db, sent, pushed };
+  return { app, db, sent, pushed, logs };
 }
 
 after(async () => {
@@ -453,32 +458,67 @@ test('生命周期：manual 冻结、claim/轮询隔离、requeue 拒绝携参�
   assert.equal(claim2.json().topic.preResearch.content, normalized);
 });
 
-test('领取 Fail-Closed：manual 私有记录缺失或摘要不一致时拒绝领取并回滚状态', async () => {
+test('领取 Fail-Closed：manual 私有记录缺失或摘要不一致时明确中断异常议题并释放执行资格，不阻塞后续队列', async () => {
   const { app, db, sent } = await makeApp();
   const admin = await adminCookie(app);
   const cookies = { rs_sess: admin.cookie };
-  const { id, pid } = await createPendingDiscussion(app, db, sent, { title: '领取校验议题' });
-  const content = '# 领取校验底稿\n\n不可变内容。\n';
-  let res = await approveManual(app, id, admin.csrf, cookies, content);
+  const claimOnce = async () => {
+    const res = await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: workerHeaders });
+    assert.equal(res.statusCode, 200, res.body);
+    return res.json();
+  };
+  const assertInterrupted = (badId, marker) => {
+    const bad = db.get('SELECT * FROM topics WHERE id = :id', { id: badId });
+    assert.equal(bad.status, 'failed');
+    assert.equal(db.get('SELECT COUNT(*) AS n FROM topic_execution_leases WHERE topic_id = :id', { id: badId }).n, 0);
+    const events = db.all('SELECT message FROM topic_events WHERE topic_id = :id', { id: badId }).map((e) => e.message || '').join('\n');
+    assert.match(events, /人工预研材料记录缺失或完整性校验失败/);
+    assert.ok(!events.includes(marker));
+  };
+
+  // 场景一：queued 中的 manual 私有记录缺失，异常议题被中断，同一领取请求继续返回后面的正常议题
+  const badA = await createPendingDiscussion(app, db, sent, { title: '领取校验缺失议题', email: 'bad-a@example.com' });
+  const markerA = 'PRERESEARCH_MISSING_MARKER_334';
+  let res = await approveManual(app, badA.id, admin.csrf, cookies, `# ${markerA}\n\n不可变内容。\n`);
   assert.equal(res.statusCode, 303);
+  db.run('DELETE FROM topic_pre_research WHERE topic_id = :id', { id: badA.id });
+  const goodA = await createPendingDiscussion(app, db, sent, { title: '后续正常议题 A', email: 'good-a@example.com' });
+  res = await post(app, `/admin/topics/${goodA.id}/approve`, { _csrf: admin.csrf }, cookies);
+  assert.equal(res.statusCode, 303);
+  const claimA = await claimOnce();
+  assert.equal(claimA.topic.id, goodA.id, '异常议题不得阻塞后续正常议题领取');
+  assert.equal(claimA.topic.preResearchMode, 'none');
+  assertInterrupted(badA.id, markerA);
+  app.topics.cancel(goodA.id, 'admin');
 
-  // 私有记录缺失：claim 返回 409，议题保持 queued，不进入 discussing
-  db.run('DELETE FROM topic_pre_research WHERE topic_id = :id', { id });
-  res = await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: workerHeaders });
-  assert.equal(res.statusCode, 409);
-  assert.equal(topicRow(db, pid).status, 'queued');
-  assert.equal(db.get('SELECT COUNT(*) AS n FROM topic_execution_leases WHERE topic_id = :id', { id }).n, 0);
+  // 场景二：queued 中 manual 摘要不一致，同样中断异常议题并领取后续正常议题
+  const badB = await createPendingDiscussion(app, db, sent, { title: '领取校验摘要议题', email: 'bad-b@example.com' });
+  const markerB = 'PRERESEARCH_MISMATCH_MARKER_334';
+  res = await approveManual(app, badB.id, admin.csrf, cookies, `# ${markerB}\n\n不可变内容。\n`);
+  assert.equal(res.statusCode, 303);
+  db.run('UPDATE topic_pre_research SET sha256 = :sha WHERE topic_id = :id', { id: badB.id, sha: '0'.repeat(64) });
+  const goodB = await createPendingDiscussion(app, db, sent, { title: '后续正常议题 B', email: 'good-b@example.com' });
+  res = await post(app, `/admin/topics/${goodB.id}/approve`, { _csrf: admin.csrf }, cookies);
+  assert.equal(res.statusCode, 303);
+  const claimB = await claimOnce();
+  assert.equal(claimB.topic.id, goodB.id, '摘要不一致的异常议题不得阻塞队列');
+  assertInterrupted(badB.id, markerB);
+  app.topics.cancel(goodB.id, 'admin');
 
-  // 摘要与正文不一致：同样 Fail-Closed 回滚
-  const normalized = normalizePreResearchText(content);
-  db.run(`INSERT INTO topic_pre_research(topic_id, content, bytes, sha256, updated_at)
-    VALUES(:id, :content, :bytes, :sha, '2026-12-29T00:00:00.000Z')`, {
-    id, content: normalized, bytes: Buffer.byteLength(normalized, 'utf8'), sha: '0'.repeat(64),
-  });
-  res = await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: workerHeaders });
-  assert.equal(res.statusCode, 409);
-  assert.equal(topicRow(db, pid).status, 'queued');
-  assert.equal(db.get('SELECT COUNT(*) AS n FROM topic_execution_leases WHERE topic_id = :id', { id }).n, 0);
+  // 场景三：已在 discussing 的议题私有记录运行期丢失，重领时中断并释放旧租约，继续领取后续正常议题
+  const badC = await createPendingDiscussion(app, db, sent, { title: '领取校验续做议题', email: 'bad-c@example.com' });
+  const markerC = 'PRERESEARCH_ACTIVE_MARKER_334';
+  res = await approveManual(app, badC.id, admin.csrf, cookies, `# ${markerC}\n\n不可变内容。\n`);
+  assert.equal(res.statusCode, 303);
+  const firstClaim = await claimOnce();
+  assert.equal(firstClaim.topic.id, badC.id);
+  db.run('DELETE FROM topic_pre_research WHERE topic_id = :id', { id: badC.id });
+  const goodC = await createPendingDiscussion(app, db, sent, { title: '后续正常议题 C', email: 'good-c@example.com' });
+  res = await post(app, `/admin/topics/${goodC.id}/approve`, { _csrf: admin.csrf }, cookies);
+  assert.equal(res.statusCode, 303);
+  const claimC = await claimOnce();
+  assert.equal(claimC.topic.id, goodC.id, 'discussing 中的异常议题不得阻塞新议题');
+  assertInterrupted(badC.id, markerC);
 });
 
 test('清理路径：remove / withdraw / purgeRejected / purgeUnverified 均删除私有材料', async () => {
@@ -611,16 +651,74 @@ test('生命周期：拒绝重提清除材料/模型快照/目录绑定/进度�
 
 // ---------- 隐私边界与安全转义 ----------
 
-test('隐私边界：管理员安全展示、最小审计、公开页面/邮件/发布/动态/日志零泄露', async () => {
-  const { app, db, sent, pushed } = await makeApp({ capturePush: true });
+test('隐私边界：管理员安全展示、最小审计、公开页面/邮件/发布/动态与日志零泄露', async () => {
+  const { app, db, sent, pushed, logs } = await makeApp({ capturePush: true });
   const admin = await adminCookie(app);
   const cookies = { rs_sess: admin.cookie };
   const { id, pid, grant } = await createPendingDiscussion(app, db, sent, { title: '隐私边界议题', email: 'privacy@example.com' });
   const marker = 'PRERESEARCH_SECRET_MARKER_334';
-  const content = `# ${marker}\n\n疑似凭据：AKIAABCDEFGHIJKLMNOP\n<script>alert(1)</script><img src=x onerror=alert(1)>\n`;
-  let res = await approveManual(app, id, admin.csrf, cookies, content);
+  const secret = 'AKIAABCDEFGHIJKLMNOP';
+  const content = `# ${marker}\n\n疑似凭据：${secret}\n<script>alert(1)</script><img src=x onerror=alert(1)>\n`;
+  const flush = async () => {
+    await new Promise((ok) => setImmediate(ok));
+    await new Promise((ok) => setImmediate(ok));
+  };
+  const assertLogsClean = (where) => {
+    const text = logs.join('\n');
+    assert.ok(!text.includes(marker), `${where}：错误日志不得包含原文标记`);
+    assert.ok(!text.includes(secret), `${where}：错误日志不得包含疑似凭据`);
+  };
+  const assertEventsClean = (where) => {
+    const text = db.all('SELECT message FROM topic_events WHERE topic_id = :id', { id }).map((e) => e.message || '').join('\n');
+    assert.ok(!text.includes(marker), `${where}：议题动态不得包含原文标记`);
+    assert.ok(!text.includes(secret), `${where}：议题动态不得包含疑似凭据`);
+  };
+
+  // 携带唯一标记的 4xx 审批失败：不改变状态、不留材料、不发邮件、不写日志
+  let res = await approveManual(app, id, admin.csrf, cookies, content, { preResearchMode: 'foo' });
+  assert.equal(res.statusCode, 400);
+  assert.equal(topicRow(db, pid).status, 'pending');
+  assert.equal(preCount(db, id), 0);
+  assert.equal(db.get("SELECT COUNT(*) AS n FROM audit WHERE action = 'topic.approve'").n, 0);
+  assert.ok(!res.cookies.some((c) => c.name === 'rs_flash'));
+  await flush();
+  assert.equal(sent.some((m) => /议题已通过审批/.test(m.subject)), false);
+  assertLogsClean('4xx 审批失败');
+
+  // 携带唯一标记的 413 审批失败：不回显超限正文
+  res = await approveManual(app, id, admin.csrf, cookies, `${marker}\n${'a'.repeat(PRE_RESEARCH_MAX_BYTES)}`);
+  assert.equal(res.statusCode, 413);
+  assert.equal(topicRow(db, pid).status, 'pending');
+  assert.equal(preCount(db, id), 0);
+  assert.ok(!res.body.includes(marker), '413 响应不得回显超限正文');
+  assert.ok(!res.cookies.some((c) => c.name === 'rs_flash'));
+  await flush();
+  assertLogsClean('413 审批失败');
+
+  // 事务写入失败（审计写入异常）携带标记：整事务回滚、无材料残留、错误日志被捕获且不含正文
+  db.run("CREATE TRIGGER fail_approve_audit BEFORE INSERT ON audit WHEN NEW.action = 'topic.approve' BEGIN SELECT RAISE(ABORT, 'simulated audit write failure'); END");
+  const logsBeforeTxFailure = logs.length;
+  try {
+    res = await approveManual(app, id, admin.csrf, cookies, content);
+  } finally {
+    db.run('DROP TRIGGER fail_approve_audit');
+  }
+  assert.equal(res.statusCode, 500);
+  assert.equal(topicRow(db, pid).status, 'pending');
+  assert.equal(preCount(db, id), 0);
+  assert.equal(db.get("SELECT COUNT(*) AS n FROM audit WHERE action = 'topic.approve'").n, 0);
+  await flush();
+  const txFailureLogs = logs.slice(logsBeforeTxFailure).join('\n');
+  assert.match(txFailureLogs, /simulated audit write failure/, '测试日志器应捕获事务写入失败');
+  assertLogsClean('事务写入失败');
+  assert.equal(sent.some((m) => /议题已通过审批/.test(m.subject)), false);
+  assertEventsClean('事务写入失败后');
+
+  // 成功审批
+  res = await approveManual(app, id, admin.csrf, cookies, content);
   assert.equal(res.statusCode, 303);
-  await new Promise((ok) => setImmediate(ok));
+  await flush();
+  assert.ok(sent.some((m) => /议题已通过审批/.test(m.subject)), '应发送审批通过通知');
 
   // 管理员详情页：预览脱敏、原文转义并默认折叠
   const detail = await app.inject({ url: `/admin/topics/${id}`, cookies });
@@ -634,15 +732,14 @@ test('隐私边界：管理员安全展示、最小审计、公开页面/邮件/
   const adminList = await app.inject({ url: '/admin/topics', cookies });
   assert.ok(!adminList.body.includes(marker));
 
-  // 审计、事件只记最小元数据，不含原文/标记/疑似敏感值
+  // 审计只记最小元数据，不含原文/标记/疑似敏感值
   const audits = db.all("SELECT action, detail FROM audit");
-  for (const row of audits) assert.ok(!JSON.stringify(row).includes(marker) && !String(row.detail || '').includes('AKIAABCDEFGHIJKLMNOP'));
+  for (const row of audits) assert.ok(!JSON.stringify(row).includes(marker) && !String(row.detail || '').includes(secret));
   const approveAudit = JSON.parse(db.get("SELECT detail FROM audit WHERE action = 'topic.approve' ORDER BY id DESC LIMIT 1").detail);
   assert.equal(approveAudit.preResearchMode, 'manual');
   assert.equal(typeof approveAudit.preResearchBytes, 'number');
   assert.equal(typeof approveAudit.preResearchSha256, 'string');
-  const events = db.all('SELECT message FROM topic_events WHERE topic_id = :id', { id }).map((e) => e.message).join('\n');
-  assert.ok(!events.includes(marker));
+  assert.ok(!('preResearchContent' in approveAudit));
   const revisions = db.all('SELECT * FROM topic_revisions WHERE topic_id = :id', { id });
   assert.ok(!JSON.stringify(revisions).includes(marker));
 
@@ -650,18 +747,46 @@ test('隐私边界：管理员安全展示、最小审计、公开页面/邮件/
   for (const [url, optCookies] of [['/topics', undefined], [`/topics/${pid}`, undefined], [`/topics/${pid}`, { [grant.name]: grant.value }]]) {
     const page = await app.inject({ url, cookies: optCookies });
     assert.ok(!page.body.includes(marker), url);
-    assert.ok(!page.body.includes('AKIAABCDEFGHIJKLMNOP'), url);
+    assert.ok(!page.body.includes(secret), url);
   }
 
-  // 邮件与 PushPlus：审批、完成、上架全部不含原文
+  // 开始讨论通知
   const claim = (await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: workerHeaders })).json();
+  assert.equal(claim.topic.id, id);
+  await flush();
+  assert.ok(sent.some((m) => /议题开始讨论/.test(m.subject)), '应发送开始讨论通知');
+
+  // 讨论中断通知
+  res = await app.inject({
+    method: 'POST', url: `/internal/worker/topics/${id}/fail`, headers: workerHeaders,
+    payload: { message: '阶段失败', generation: claim.maintenanceGeneration, leaseToken: claim.leaseToken },
+  });
+  assert.equal(res.statusCode, 200);
+  assert.equal(topicRow(db, pid).status, 'failed');
+  await flush();
+  assert.ok(sent.some((m) => /议题讨论中断/.test(m.subject)), '应发送中断通知');
+  assertLogsClean('讨论中断');
+  assertEventsClean('讨论中断');
+
+  // 重新排队并恢复讨论通知
+  res = await post(app, `/admin/topics/${id}/requeue`, { _csrf: admin.csrf }, cookies);
+  assert.equal(res.statusCode, 303);
+  const claim2 = (await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: workerHeaders })).json();
+  assert.equal(claim2.topic.id, id);
+  await flush();
+  assert.ok(sent.some((m) => /议题已恢复讨论/.test(m.subject)), '应发送恢复讨论通知');
+  assertLogsClean('恢复讨论');
+
+  // 完成通知
   const markdown = '# 隐私边界报告\n\n> 版本：v1.0 | 更新日期：2026-12-29\n\n## 结论\n\n普通终稿正文。\n';
   res = await app.inject({
     method: 'POST', url: `/internal/worker/topics/${id}/complete`, headers: workerHeaders,
-    payload: { markdown, title: '隐私边界报告', summary: '摘要', generation: claim.maintenanceGeneration, leaseToken: claim.leaseToken },
+    payload: { markdown, title: '隐私边界报告', summary: '摘要', generation: claim2.maintenanceGeneration, leaseToken: claim2.leaseToken },
   });
   assert.equal(res.statusCode, 200);
-  await new Promise((ok) => setImmediate(ok));
+  await flush();
+  assert.ok(sent.some((m) => /议题讨论完成/.test(m.subject)), '应发送完成通知');
+  assertLogsClean('讨论完成');
 
   // 发布到待审稿并上架为公开报告
   res = await post(app, `/admin/topics/${id}/publish`, { _csrf: admin.csrf }, cookies);
@@ -686,14 +811,34 @@ test('隐私边界：管理员安全展示、最小审计、公开页面/邮件/
   const publicReport = await app.inject({ url: '/r/pre-research-privacy' });
   assert.equal(publicReport.statusCode, 200);
   assert.ok(!publicReport.body.includes(marker));
-  assert.ok(!publicReport.body.includes('AKIAABCDEFGHIJKLMNOP'));
-  await new Promise((ok) => setImmediate(ok));
+  assert.ok(!publicReport.body.includes(secret));
+  await flush();
+  assert.ok(sent.some((m) => /报告已公开发布/.test(m.subject)), '应发送报告发布通知');
+
+  // 通知全部执行后核对邮件、PushPlus、事件、审计与日志
   const allMails = sent.map((m) => `${m.subject}\n${m.text}`).join('\n');
   assert.ok(!allMails.includes(marker));
-  assert.ok(!allMails.includes('AKIAABCDEFGHIJKLMNOP'));
+  assert.ok(!allMails.includes(secret));
+  assert.ok(pushed.length > 0, '应捕获管理员 PushPlus 通知');
   const allPushes = pushed.map((m) => `${m.title}\n${m.content}`).join('\n');
   assert.ok(!allPushes.includes(marker));
-  assert.ok(!allPushes.includes('AKIAABCDEFGHIJKLMNOP'));
+  assert.ok(!allPushes.includes(secret));
+  assert.ok(logs.length > 0, '测试日志器应捕获错误日志');
+  assertLogsClean('全流程结束');
+  assertEventsClean('全流程结束');
+  const finalAudits = db.all('SELECT action, detail FROM audit');
+  for (const row of finalAudits) {
+    assert.ok(!JSON.stringify(row).includes(marker));
+    assert.ok(!String(row.detail || '').includes(secret));
+  }
+  const allEvents = db.all('SELECT message FROM topic_events WHERE topic_id = :id', { id }).map((e) => e.message || '').join('\n');
+  assert.ok(!allEvents.includes(marker));
+  assert.ok(!allEvents.includes(secret));
+
+  // 管理员详情页仍可查看原文（仅管理员入口）
+  const finalDetail = await app.inject({ url: `/admin/topics/${id}`, cookies });
+  assert.equal(finalDetail.statusCode, 200);
+  assert.ok(finalDetail.body.includes(marker));
 });
 
 test('后台交互静态契约：本地 UTF-8 读入、规范化字节计数与互斥模式切换', () => {
@@ -708,6 +853,121 @@ test('后台交互静态契约：本地 UTF-8 读入、规范化字节计数与�
   const html = readFileSync(join(ROOT, 'src/views/admin-topics.js'), 'utf8');
   assert.match(html, /preResearchFields/);
   assert.match(html, /preResearchSummaryPanel/);
+});
+
+test('后台交互：迟到的预研文件读取不改变模式或覆盖更新内容，手动编辑取消旧读取', () => {
+  const script = readFileSync(join(ROOT, 'public/js/admin.js'), 'utf8');
+  function listenable(extra = {}) {
+    return {
+      listeners: {},
+      addEventListener(type, fn) { this.listeners[type] = fn; },
+      ...extra,
+    };
+  }
+  const radios = [
+    listenable({ value: 'none', checked: true }),
+    listenable({ value: 'manual', checked: false }),
+  ];
+  const manualBox = listenable({ hidden: true });
+  const textarea = listenable({ value: '', disabled: true });
+  const fileInput = listenable({ files: [], value: '', disabled: true });
+  const counter = listenable({ textContent: '', className: '' });
+  const errorNode = listenable({ textContent: '' });
+  const form = {
+    getAttribute(name) { return name === 'data-max-bytes' ? String(PRE_RESEARCH_MAX_BYTES) : null; },
+    querySelectorAll(selector) {
+      if (selector === 'input[name="preResearchMode"]') return radios;
+      return [];
+    },
+    querySelector(selector) {
+      if (selector === 'input[name="preResearchMode"]:checked') return radios.find((r) => r.checked) || null;
+      if (selector === 'input[name="preResearchMode"][value="manual"]') return radios.find((r) => r.value === 'manual') || null;
+      if (selector === '[data-pre-research-manual]') return manualBox;
+      if (selector === '[data-pre-research-content]') return textarea;
+      if (selector === '[data-pre-research-file]') return fileInput;
+      if (selector === '[data-pre-research-count]') return counter;
+      if (selector === '[data-pre-research-error]') return errorNode;
+      return null;
+    },
+  };
+  const document = {
+    querySelectorAll(selector) { return selector === '[data-pre-research-form]' ? [form] : []; },
+    querySelector() { return null; },
+    getElementById() { return null; },
+    addEventListener() {},
+    createElement() { return listenable(); },
+    createTextNode(text) { return listenable({ textContent: text }); },
+  };
+  const readers = [];
+  function FakeFileReader() {
+    this.result = null;
+    this.aborted = false;
+    this.onload = null;
+    this.onerror = null;
+    readers.push(this);
+  }
+  FakeFileReader.prototype.readAsArrayBuffer = function readAsArrayBuffer(file) { this.file = file; };
+  FakeFileReader.prototype.abort = function abort() { this.aborted = true; };
+  runInNewContext(script, {
+    document, window: {}, console, TextDecoder, TextEncoder, Uint8Array,
+    FileReader: FakeFileReader, setTimeout: () => 0, clearTimeout: () => {},
+    AbortController, Event: function Event() {}, fetch: () => Promise.resolve(),
+  });
+  const setMode = (value) => {
+    radios.forEach((r) => { r.checked = r.value === value; });
+    const radio = radios.find((r) => r.value === value);
+    radio.listeners.change({ target: radio });
+  };
+  const chooseFile = (name) => {
+    fileInput.files = [{ name }];
+    fileInput.value = name;
+    fileInput.listeners.change({ target: fileInput });
+    return readers[readers.length - 1];
+  };
+  const finish = (reader, text) => {
+    const bytes = new TextEncoder().encode(text);
+    reader.result = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    reader.onload && reader.onload();
+  };
+
+  // 读取完成前切回 none：迟到回调不得恢复 manual 或把材料填回表单。
+  setMode('manual');
+  assert.equal(manualBox.hidden, false);
+  assert.equal(textarea.disabled, false);
+  const staleModeReader = chooseFile('stale-mode.md');
+  setMode('none');
+  assert.equal(staleModeReader.aborted, true);
+  assert.equal(radios.find((r) => r.value === 'none').checked, true);
+  assert.equal(radios.find((r) => r.value === 'manual').checked, false);
+  assert.equal(manualBox.hidden, true);
+  assert.equal(textarea.disabled, true);
+  finish(staleModeReader, '# 迟到材料\n');
+  assert.equal(radios.find((r) => r.value === 'none').checked, true);
+  assert.equal(radios.find((r) => r.value === 'manual').checked, false);
+  assert.equal(manualBox.hidden, true);
+  assert.equal(textarea.disabled, true);
+  assert.equal(textarea.value, '');
+  setMode('manual');
+  assert.equal(textarea.value, '');
+
+  // 连续选择两份文件、后选先完成、先选迟到完成：只能保留最新选择的内容。
+  const firstReader = chooseFile('first.md');
+  const secondReader = chooseFile('second.md');
+  assert.equal(firstReader.aborted, true);
+  finish(secondReader, '# 最新文件\n');
+  assert.equal(textarea.value, '# 最新文件\n');
+  finish(firstReader, '# 旧文件不应覆盖\n');
+  assert.equal(textarea.value, '# 最新文件\n');
+  assert.equal(errorNode.textContent, '');
+
+  // 读取挂起期间手动编辑：旧文件读取被作废，不覆盖手动输入的文本。
+  const editedReader = chooseFile('edited.md');
+  textarea.value = '手动编辑内容';
+  textarea.listeners.input({ target: textarea });
+  assert.equal(editedReader.aborted, true);
+  finish(editedReader, '# 文件内容不应覆盖手动编辑\n');
+  assert.equal(textarea.value, '手动编辑内容');
+  assert.match(counter.textContent, /当前约 \d+ 字节/);
 });
 
 test('后台脱敏预览：自定义规则编译异常时回退内置规则且详情页不 500', async () => {
