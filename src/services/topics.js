@@ -2495,21 +2495,50 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
     return res;
   }
 
-  function reviewBlockedEvent(topicId, reviewFailure) {
-    if (!(reviewFailure?.stage === 'r4' || reviewFailure?.stage === 'r3')) return;
-    const finalReview = reviewFailureFinalReview(reviewFailure);
-    const strong = Array.isArray(reviewFailure.strongObjections) ? reviewFailure.strongObjections.filter(
+  function attemptSourceFinalReview(attempt) {
+    if (!isPlainObject(attempt)) return false;
+    const sources = [];
+    if (hasOwn(attempt, 'source')) sources.push(attempt.source);
+    for (const key of ['evidence', 'facts']) {
+      const container = attempt[key];
+      if (isPlainObject(container) && hasOwn(container, 'source')) sources.push(container.source);
+    }
+    const flagIsTrue = (raw, names) => {
+      const f = fieldAlias(raw, names);
+      return f.present && !f.conflict && f.value === true;
+    };
+    return sources.some((raw) => {
+      if (!isPlainObject(raw)) return false;
+      if (flagIsTrue(raw, ['previousFinalQueuedAt', 'hasPreviousFinalQueuedAt'])) return true;
+      if (flagIsTrue(raw, ['finalReview'])) return true;
+      if (flagIsTrue(raw, ['finalCouncilHit', 'final_council_hit'])) return true;
+      const topReview = fieldAlias(raw, ['reviewSource']);
+      if (!topReview.conflict && topReview.value === 'final-review') return true;
+      if (isPlainObject(raw.review)) {
+        const nestedReview = fieldAlias(raw.review, ['source']);
+        if (!nestedReview.conflict && nestedReview.value === 'final-review') return true;
+      }
+      return false;
+    });
+  }
+
+  function reviewBlockedEvent(topicId, reviewFailure, { sourceFinalReview = false, fallbackStage = null } = {}) {
+    const failureStage = reviewFailure?.stage === 'r4' || reviewFailure?.stage === 'r3' ? reviewFailure.stage : null;
+    if (!failureStage && !(sourceFinalReview && fallbackStage)) return;
+    const stage = failureStage || fallbackStage;
+    const finalReview = reviewFailureFinalReview(reviewFailure) || sourceFinalReview;
+    const strong = Array.isArray(reviewFailure?.strongObjections) ? reviewFailure.strongObjections.filter(
       (o) => ['verifier', 'skeptic'].includes(o?.seat) && ['REVISE', 'REJECT', 'BLOCK'].includes(o?.verdict)
     ).slice(0, 5).map(({ seat, verdict }) => ({ seat, verdict })) : [];
-    const issues = Array.isArray(reviewFailure.issues)
+    const issues = Array.isArray(reviewFailure?.issues)
       ? reviewFailure.issues.filter((x) => typeof x === 'string').slice(0, 5).map((x) => x.slice(0, 240))
       : [];
-    const count = reviewFailure.approvingOrigins;
-    event(topicId, { kind: 'review-blocked', stage: reviewFailure.stage, internal: true, message: JSON.stringify({
-      stage: reviewFailure.stage,
+    const count = reviewFailure?.approvingOrigins;
+    event(topicId, { kind: 'review-blocked', stage, internal: true, message: JSON.stringify({
+      stage,
       ...(finalReview ? { source: 'final-review' } : {}),
       approvingOrigins: Number.isInteger(count) && count >= 0 && count <= 5 ? count : null,
-      strongObjections: strong, issues, substantive: reviewFailure.substantive === true,
+      strongObjections: strong, issues, substantive: reviewFailure?.substantive === true,
     }) });
   }
 
@@ -2771,7 +2800,9 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
 
       const failed = transition(cur.id, ['discussing'], 'failed', { finished_at: now() }, '讨论中断，等待管理员处理');
       if (message) event(cur.id, { kind: 'error', message, internal: true });
-      reviewBlockedEvent(cur.id, reviewFailure);
+      reviewBlockedEvent(cur.id, reviewFailure, {
+        sourceFinalReview: attemptSourceFinalReview(shell), fallbackStage: 'r4',
+      });
       const settledFailed = db.run(`UPDATE topic_r4_attempts SET
           attempt_id = :aid, archive_digest = :ad, result_digest = :rd, outcome = 'failed',
           reason = :reason, settled_at = :now, updated_at = :now

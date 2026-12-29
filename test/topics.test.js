@@ -2847,6 +2847,71 @@ test('第四轮自动续修：终审退回信号经失败、重排与重领后�
   }
 });
 
+test('第四轮自动续修：r4Attempt.source 终审信号持久化为 review-blocked 并在重排/重领后持续排除', async () => {
+  const cases = [
+    ['finalReview', (a) => { a.source.finalReview = true; }],
+    ['finalCouncilHit', (a) => { a.source.finalCouncilHit = true; }],
+    ['final_council_hit 别名', (a) => { delete a.source.finalCouncilHit; a.source.final_council_hit = true; }],
+    ['previousFinalQueuedAt', (a) => { a.source.previousFinalQueuedAt = true; }],
+    ['hasPreviousFinalQueuedAt 别名', (a) => { delete a.source.previousFinalQueuedAt; a.source.hasPreviousFinalQueuedAt = true; }],
+    ['reviewSource=final-review', (a) => { a.source.reviewSource = 'final-review'; }],
+    ['嵌套 review.source=final-review', (a) => {
+      delete a.source.reviewSource;
+      a.source.review = { source: 'final-review' };
+    }],
+    ['evidence.source.finalReview', (a) => {
+      a.evidence.source = { ...structuredClone(r4Fixture.source), finalReview: true };
+    }],
+    ['evidence.source.finalCouncilHit', (a) => {
+      a.evidence.source = { ...structuredClone(r4Fixture.source), finalCouncilHit: true };
+    }],
+  ];
+  const pids = cases.map((_, i) => `p-attempt-final-${i}`);
+  const { app, db } = await makeAutoApp(pids);
+  for (let index = 0; index < cases.length; index += 1) {
+    const [name, mutate] = cases[index];
+    const id = seedQueuedTopic(db, { publicId: pids[index] });
+    const first = await claimAuto(app);
+    assert.equal(first.topic.id, id, name);
+    const attempt = attemptPayload(first, {
+      attemptId: `attempt-final-${index}`,
+      archiveDigest: (index + 1).toString(16).padStart(64, 'a'),
+    });
+    mutate(attempt);
+    const failed = await failAttempt(app, first, attempt);
+    assert.equal(failed.statusCode, 200, `${name}: ${failed.body}`);
+    assert.equal(failed.json().status, 'failed', name);
+    assert.equal(failed.json().reason, 'source', name);
+    const blocked = db.get("SELECT message FROM topic_events WHERE topic_id=:id AND kind='review-blocked' ORDER BY id DESC LIMIT 1", { id });
+    assert.equal(JSON.parse(blocked.message).source, 'final-review', name);
+
+    app.topics.requeue(id, 'admin', '');
+    const resumed = await claimAuto(app);
+    assert.equal(resumed.topic.id, id, name);
+    assert.equal(resumed.topic.autoR4.source, 'final-review', name);
+    assert.equal(resumed.topic.autoR4.canSubmit, false, name);
+    assert.ok(resumed.topic.resumeGuidance.previousFinalQueuedAt, name);
+
+    // 讨论中重领（轮换租约）仍不得恢复自动资格
+    const reclaimed = await claimAuto(app);
+    assert.equal(reclaimed.topic.id, id, name);
+    assert.equal(reclaimed.topic.autoR4.source, 'final-review', name);
+    assert.equal(reclaimed.topic.autoR4.canSubmit, false, name);
+
+    const techFail = await app.inject({
+      method: 'POST', url: `/internal/worker/topics/${id}/fail`, headers: worker,
+      payload: { generation: reclaimed.maintenanceGeneration, leaseToken: reclaimed.leaseToken, message: '技术重试失败' },
+    });
+    assert.equal(techFail.statusCode, 200, `${name}: ${techFail.body}`);
+    app.topics.requeue(id, 'admin', '');
+    const again = await claimAuto(app);
+    assert.equal(again.topic.id, id, name);
+    assert.equal(again.topic.autoR4.source, 'final-review', name);
+    assert.equal(again.topic.autoR4.canSubmit, false, name);
+    db.run("UPDATE topics SET status='completed' WHERE id=:id", { id });
+  }
+});
+
 test('第四轮自动续修事务回滚、维护期别名与兼容协商', async () => {
   const db = openDb(':memory:');
   seedR4ModelConfig(db);
