@@ -582,6 +582,74 @@ test('端到端：报告再次审议把完整快照交给各阶段，通过后�
   assert.equal(s.db.get('SELECT COUNT(*) AS n FROM reports').n, 1);
 });
 
+test('端到端：报告再审议人工预研经真实领取、轮询、失败重排与执行器续做保持原报告输入', { skip: !hasPython && '未安装 python3', timeout: 60000 }, async (t) => {
+  const s = await setup('report-review-pre-research', t);
+  s.app.topics.cancel(s.topicId, 'test');
+  const raw = '# 再审议原报告\n\n> 版本：v2.3\n\n原报告正文 REPORT_ORIGINAL_361。';
+  const seed = s.app.store.createDraft({ raw, sourceName: '再审议原报告-v2.3.md', overrides: { target: 'new' }, actor: 'test' });
+  const r = s.app.store.commitDraft(seed.id, { publish: true }, 'test').report;
+  const content = `# 再审议预研底稿 PRERESEARCH_RR_E2E_361\n\n<script>alert(1)</script>\n候选方案、反例与一手来源线索。\n${'补充材料。\n'.repeat(2000)}`;
+  const expectedFile = join(s.home, 'expected-rr-pre.md');
+  writeFileSync(expectedFile, content);
+  const topic = s.app.topics.createReportReview({
+    reportId: r.id, versionId: r.current_version_id, reportBodyMaxWords: 1000,
+    body: '核实原报告', preResearchMode: 'manual', preResearchContent: content,
+  }, 'test');
+  const row = s.db.get('SELECT * FROM topics WHERE id = :id', { id: topic.id });
+  assert.equal(row.pre_research_mode, 'manual');
+  const identity = createHash('sha256').update(`${row.id}:${row.public_id}`).digest('hex');
+  const stateDir = join(s.home, 'state');
+  const modelDir = join(s.home, 'models');
+  const pinned = join(realpathSync(s.home), 'models', 'pre-research', identity, 'input', 'pre-research.md');
+  const workerHeaders = { authorization: 'Bearer wt-e2e' };
+
+  // 真实领取响应携带完整预研对象，轮询只含模式且不泄露正文或预览。
+  const claimRes = await s.app.inject({ method: 'POST', url: '/internal/worker/claim', headers: workerHeaders });
+  assert.equal(claimRes.statusCode, 200, claimRes.rawPayload);
+  const claim = claimRes.json();
+  assert.equal(claim.topic.id, topic.id);
+  assert.equal(claim.topic.kind, 'report_review');
+  assert.equal(claim.topic.preResearchMode, 'manual');
+  assert.equal(claim.topic.preResearch.content, content);
+  assert.equal(claim.topic.preResearch.bytes, Buffer.byteLength(content, 'utf8'));
+  assert.equal(claim.topic.preResearch.sha256, createHash('sha256').update(content, 'utf8').digest('hex'));
+  assert.match(claim.topic.review.markdown, /REPORT_ORIGINAL_361/);
+  const poll = await s.app.inject({ url: `/internal/worker/topics/${topic.id}`, headers: workerHeaders });
+  assert.equal(poll.statusCode, 200);
+  assert.equal(poll.json().topic.preResearchMode, 'manual');
+  assert.ok(!('preResearch' in poll.json().topic));
+  assert.ok(!poll.body.includes('PRERESEARCH_RR_E2E_361'));
+
+  // 带租约失败上报后无参重排，预研摘要与私有快照不变。
+  let res = await s.app.inject({ method: 'POST', url: `/internal/worker/topics/${topic.id}/fail`, headers: workerHeaders,
+    payload: { message: '测试中断', generation: claim.maintenanceGeneration, leaseToken: claim.leaseToken } });
+  assert.equal(res.statusCode, 200);
+  assert.equal(s.app.topics.get(topic.id).status, 'failed');
+  s.app.topics.requeue(topic.id, 'test');
+  assert.equal(s.app.topics.get(topic.id).status, 'queued');
+  assert.equal(s.app.topics.get(topic.id).pre_research_mode, 'manual');
+  assert.equal(s.db.get('SELECT sha256 FROM topic_pre_research WHERE topic_id = :id', { id: topic.id }).sha256, claim.topic.preResearch.sha256);
+
+  const w = startWorker(s, {
+    WORKER_STATE_DIR: stateDir,
+    WORKER_MODEL_CONFIG_DIR: modelDir,
+    WORKER_USAGE_SNAPSHOTS: '0',
+    FAKE_REVIEW_CONTENT: raw,
+    FAKE_PRE_RESEARCH_EXPECT: expectedFile,
+    FAKE_PRE_RESEARCH_PINNED: pinned,
+    FAKE_PRE_RESEARCH_MARKER: 'PRERESEARCH_RR_E2E_361',
+  });
+  const done = await waitFor(() => s.db.get("SELECT * FROM topics WHERE id = :id AND status = 'completed'", { id: topic.id }), 55000);
+  assert.ok(done, `再审议预研端到端未完成：\n${w.output()}`);
+  assert.equal(readFileSync(join(s.discussHome, done.workdir, 'input', 'report.md'), 'utf8'), raw);
+  assert.equal(readFileSync(join(s.discussHome, done.workdir, 'input', 'pre-research.md'), 'utf8'), content);
+  assert.ok(!readFileSync(join(s.discussHome, done.workdir, 'input', 'report.md'), 'utf8').includes('PRERESEARCH_RR_E2E_361'));
+  assert.match(done.result_md, /版本：v2.4/);
+  assert.ok(!done.result_md.includes('PRERESEARCH_RR_E2E_361'));
+  assert.equal(s.app.store.getReport(r.id).cur_seq, 1, '完成后仍需人工审核更新原报告');
+  assert.ok(await waitFor(() => !existsSync(pinned), 10000), '完成后清理会话期只读预研目录');
+});
+
 test('端到端：领取议题、按阶段推进、第 4 轮按需跳过、上传终稿', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async (t) => {
   const s = await setup('ok', t);
   const w = startWorker(s);

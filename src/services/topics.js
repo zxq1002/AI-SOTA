@@ -5,7 +5,7 @@ import { now } from '../db.js';
 import { UserError } from './store.js';
 import { sha256, hashPassword, verifyPassword } from '../lib/auth.js';
 import { normEmail } from '../lib/mailer.js';
-import { readVersionState, headOf, reviewInputValid } from '../lib/version-state.js';
+import { readVersionState, headOf, parseVersionState, sameVersionState, reviewInputValid } from '../lib/version-state.js';
 import { computeConfigDigest, RUNNER_TYPES, inferOrigin } from './discussion-models.js';
 import { readDiscussionMaintenanceGate } from '../lib/discussion-maintenance.js';
 import { countReportBodyWords, validReportBodyMaxWords, REPORT_BODY_DEFAULT, REPORT_BODY_USER_MAX, REPORT_BODY_ADMIN_MAX } from '../lib/report-length.js';
@@ -1379,13 +1379,25 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
   // 再审议的输入是报告的最新版本：有暂存版本时为暂存版本（标题等报告信息取随它保存的值），否则为当前版本。
   // source_state 记录开始时的完整版本状态，应用结果前核对未变。
   // 报告类型通过站内报告关联取得原议题类型并预选；无关联或原值缺失时默认 research，管理员可显式覆盖。
-  function createReportReview({ reportId, versionId, body, reportBodyMaxWords, reportType }, actor) {
+  function saveManualPreResearch(topicId, pre) {
+    db.run(`INSERT INTO topic_pre_research(topic_id, content, bytes, sha256, updated_at)
+      VALUES(:id, :content, :bytes, :sha256, :t)
+      ON CONFLICT(topic_id) DO UPDATE SET content = excluded.content, bytes = excluded.bytes,
+        sha256 = excluded.sha256, updated_at = excluded.updated_at`, {
+      id: topicId, content: pre.content, bytes: pre.bytes, sha256: pre.sha256, t: now(),
+    });
+  }
+
+  function createReportReview({ reportId, versionId, versionState, body, reportBodyMaxWords, reportType, preResearchMode, preResearchContent }, actor) {
     return db.tx(() => {
       const r = db.get('SELECT * FROM reports WHERE id = :id', { id: Number(reportId) || 0 });
       if (!r) throw new UserError('报告不存在', 404);
       const state = readVersionState(db, r.id);
       const head = headOf(state);
       if (!head || head !== Number(versionId)) throw new UserError('报告版本已变更，请刷新后重新提交审议', 409);
+      if (versionState !== undefined && !sameVersionState(parseVersionState(versionState), state)) {
+        throw new UserError('报告版本已变更，请刷新后重新提交审议', 409);
+      }
       const v = db.get('SELECT * FROM versions WHERE id = :id', { id: head });
       if (!v) throw new UserError('报告没有可审议的当前版本', 409);
       const staged = (() => { try { return v.staged ? JSON.parse(v.staged_meta || '{}') || {} : {}; } catch { return {}; } })();
@@ -1400,17 +1412,28 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
       const maxWords = reportBodyLimit(reportBodyMaxWords === undefined ? originalWords : reportBodyMaxWords);
       // 报告类型按最新关联记录回溯预选（含前次再审议修正过的类型）；无关联或原值缺失时默认 research，管理员可显式覆盖
       const rtype = validReportType(reportType) ?? inheritedReportType(r.id) ?? REPORT_TYPE_DEFAULT;
+      // 预研校验先于所有写入，仅允许再审议入口冻结 report_review 类型材料；失败不留下任务、事件、审计或私有记录。
+      const pre = validatePreResearchInput(
+        { kind: 'report_review', preResearchMode, preResearchContent },
+        { allowedKinds: ['report_review'] },
+      );
       const t = now();
       const pid = randomBytes(9).toString('base64url');
       const snapshot = { title, seq: v.seq, label: v.label, docDate: v.doc_date, markdown: v.content };
       const id = Number(db.run(`INSERT INTO topics(public_id, title, body, email, status, access_hash, kind,
-        source_report_id, source_version_id, source_snapshot, source_state, created_at, updated_at, reviewed_at, queued_at, report_body_max_words, report_type)
-        VALUES(:pid, :title, :body, '', 'queued', :ah, 'report_review', :rid, :vid, :snapshot, :state, :t, :t, :t, :t, :maxWords, :rtype)`, {
+        source_report_id, source_version_id, source_snapshot, source_state, created_at, updated_at, reviewed_at, queued_at, report_body_max_words, report_type, pre_research_mode)
+        VALUES(:pid, :title, :body, '', 'queued', :ah, 'report_review', :rid, :vid, :snapshot, :state, :t, :t, :t, :t, :maxWords, :rtype, :preMode)`, {
         pid, title: `再次审议：${title}`.slice(0, 200), body: b.text || '重新核实报告的事实、来源与结论，按讨论组规约修订并复审。',
         ah: sha256(randomBytes(32)), rid: r.id, vid: v.id, snapshot: JSON.stringify(snapshot), state: JSON.stringify(state), t, maxWords, rtype,
+        preMode: pre.mode,
       }).lastInsertRowid);
+      if (pre.mode === 'manual') saveManualPreResearch(id, pre);
       event(id, { kind: 'status', message: `管理员已提交报告${v.staged ? '暂存版本' : ''} r${v.seq}${v.label ? `（${v.label}）` : ''} 再次审议，进入待讨论队列` });
-      audit(actor, 'report.review', r.slug, { topic: pid, version: v.seq, reportBodyMaxWords: maxWords, originalBodyWords: originalWords, reportType: rtype });
+      audit(actor, 'report.review', r.slug, {
+        topic: pid, version: v.seq, reportBodyMaxWords: maxWords, originalBodyWords: originalWords, reportType: rtype,
+        preResearchMode: pre.mode,
+        ...(pre.mode === 'manual' ? { preResearchBytes: pre.bytes, preResearchSha256: pre.sha256 } : {}),
+      });
       return get(id);
     });
   }
@@ -1622,16 +1645,8 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
         ...(isDiscussion ? { pre_research_mode: mode } : {}),
       }, '管理员已通过审批，进入待讨论队列');
       if (isDiscussion) {
-        if (mode === 'manual') {
-          db.run(`INSERT INTO topic_pre_research(topic_id, content, bytes, sha256, updated_at)
-            VALUES(:id, :content, :bytes, :sha256, :t)
-            ON CONFLICT(topic_id) DO UPDATE SET content = excluded.content, bytes = excluded.bytes,
-              sha256 = excluded.sha256, updated_at = excluded.updated_at`, {
-            id: t.id, content: pre.content, bytes: pre.bytes, sha256: pre.sha256, t: now(),
-          });
-        } else {
-          db.run('DELETE FROM topic_pre_research WHERE topic_id = :id', { id: t.id });
-        }
+        if (mode === 'manual') saveManualPreResearch(t.id, pre);
+        else db.run('DELETE FROM topic_pre_research WHERE topic_id = :id', { id: t.id });
       }
       audit(actor, 'topic.approve', t.public_id, {
         title: t.title, reportBodyMaxWords: maxWords, reportType: rtype,
@@ -1648,7 +1663,7 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
   function getPreResearch(topicId) {
     const id = Number(topicId) || 0;
     const t = get(id);
-    if (!t || t.kind !== 'discussion' || t.pre_research_mode !== 'manual') return null;
+    if (!t || !['discussion', 'report_review'].includes(t.kind) || t.pre_research_mode !== 'manual') return null;
     const row = db.get('SELECT content, bytes, sha256, updated_at FROM topic_pre_research WHERE topic_id = :id', { id });
     if (!row) return null;
     return { mode: 'manual', content: row.content, bytes: row.bytes, sha256: row.sha256, updatedAt: row.updated_at };
@@ -2174,9 +2189,19 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
 
       let preResearch = null;
       const claimPreResearch = (t) => {
-        if (t.kind !== 'discussion' || t.pre_research_mode !== 'manual') return { ok: true, value: null };
+        if (!['discussion', 'report_review'].includes(t.kind) || t.pre_research_mode !== 'manual') return { ok: true, value: null };
         const row = db.get('SELECT content, bytes, sha256 FROM topic_pre_research WHERE topic_id = :id', { id: t.id });
-        if (!row || Buffer.byteLength(String(row.content), 'utf8') !== row.bytes || sha256(String(row.content)) !== row.sha256) {
+        if (!row || typeof row.content !== 'string') return { ok: false };
+        try {
+          const validated = validatePreResearchInput(
+            { kind: t.kind, preResearchMode: 'manual', preResearchContent: row.content },
+            { allowedKinds: [t.kind] },
+          );
+          if (validated.mode !== 'manual' || validated.content !== row.content
+              || validated.bytes !== row.bytes || validated.sha256 !== row.sha256) {
+            return { ok: false };
+          }
+        } catch {
           return { ok: false };
         }
         return { ok: true, value: { mode: 'manual', content: row.content, bytes: row.bytes, sha256: row.sha256 } };

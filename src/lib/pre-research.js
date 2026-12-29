@@ -48,15 +48,16 @@ export function preResearchByteLength(value) {
 }
 
 /**
- * 校验审批携带的预研参数。
- * - 非讨论议题显式携带任一字段（值不为 undefined）即拒绝 400；
- * - 讨论议题缺省或 none 时忽略残留正文，返回 { mode: 'none' }；
+ * 校验入口携带的预研参数。
+ * - allowedKinds 仅由服务端调用位置指定，默认仅允许常规讨论；未获允许的类型显式携带任一字段（值不为 undefined）即拒绝 400；
+ * - 未携参或显式 none 时忽略残留正文，返回 { mode: 'none' }；
  * - manual 返回按最终持久化 UTF-8 正文计算的 content / bytes / sha256。
  */
-export function validatePreResearchInput({ kind, preResearchMode, preResearchContent } = {}) {
+export function validatePreResearchInput({ kind, preResearchMode, preResearchContent } = {}, { allowedKinds = ['discussion'] } = {}) {
   const modeProvided = preResearchMode !== undefined;
   const contentProvided = preResearchContent !== undefined;
-  if (kind !== 'discussion') {
+  const allowed = Array.isArray(allowedKinds) && allowedKinds.length ? allowedKinds : ['discussion'];
+  if (!allowed.includes(kind)) {
     if (modeProvided || contentProvided) {
       throw preResearchError('仅常规讨论议题支持预研材料设置', 400, 'PRE_RESEARCH_NOT_ALLOWED');
     }

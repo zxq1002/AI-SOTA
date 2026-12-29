@@ -79,7 +79,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.22.0"
+VERSION = "1.23.0"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -7234,15 +7234,21 @@ def pre_research_mode(t):
 
 def validate_claimed_pre_research(t):
     """校验 Worker 领取载荷中的预研模式与人工底稿；缺失字段兼容旧站点（none）。
-    仅常规讨论议题可携预研材料；非讨论任务携带任何模式或正文载荷均 Fail-Closed。"""
+    常规讨论与报告再审议可按契约携带人工底稿；其他任务携带任何模式或非 null 载荷均 Fail-Closed。"""
     if not isinstance(t, dict):
         raise RuntimeError("议题领取数据无效")
     mode = pre_research_mode(t)
-    if t.get("kind") not in (None, "", "discussion"):
+    kind = t.get("kind")
+    if kind not in (None, "", "discussion", "report_review"):
         if mode != "none" or t.get("preResearch") is not None:
-            raise RuntimeError("仅常规讨论议题支持人工预研材料，非讨论任务不得携带预研载荷")
+            raise RuntimeError("仅常规讨论与报告再审议议题支持人工预研材料，其他任务不得携带预研载荷")
         return None
-    if mode == "none":
+    if kind == "report_review":
+        if mode == "none":
+            if t.get("preResearch") is not None:
+                raise RuntimeError("报告再审议未启用人工预研材料，领取载荷不得携带预研数据")
+            return None
+    elif mode == "none":
         return None
     payload = t.get("preResearch")
     if not isinstance(payload, dict):

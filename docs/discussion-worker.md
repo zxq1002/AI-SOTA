@@ -1,7 +1,7 @@
 # 议题申请与讨论执行器
 
-> 版本 v1.91.0 · 更新日期 2026-12-29 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
-> 文档修订日期：2026-12-29；上行为项目版本日期。
+> 版本 v1.92.0 · 更新日期 2026-12-30 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 文档修订日期：2026-12-30；上行为项目版本日期。
 
 读者在站点提交议题，经邮箱校验与管理员审批后排队，由服务器上的讨论执行器按讨论组项目规约逐个完成多轮讨论；终稿经敏感信息审核后上架。端到端时序见[架构与流程 §2.2](architecture.md#22-议题讨论到上架)。
 
@@ -28,6 +28,8 @@ flowchart LR
 ### 报告再次审议
 
 后台 `/admin` 的报告列表与详情支持“再次提交审议”。管理员提交报告的最新版本（有暂存版本时为暂存版本，否则为当前版本）及可选的审议要求，站点在事务中保存完整 Markdown、报告标题、文档版本与站内版本的输入快照，创建新的 `report_review` 任务直接排队。每次再次审议保留独立记录，不复用之前的完成任务或讨论目录；快照来自已入库的报告内容，不使用上传原文。
+
+再次提交审议表单可选互斥的「预研设置」：默认 `none`，选择 `manual` 后展开 Markdown 文本域与浏览器本地 `.md`/`.txt` 严格 UTF-8 读入（仅读入文本填入表单，不上传文件），展示外发隐私提示与规范化实时字节计数，不提供自动预研模式。`POST /admin/reports/:id/review` 挂载 `rejectMultipart`（415），表单仅透传显式存在的预研字段；`topics.createReportReview()` 在创建新 `report_review` 任务的同一 `db.tx()` 内校验并冻结到既有 v32 `pre_research_mode` 与 `topic_pre_research`（无新增迁移）：缺省或 `none` 忽略残留正文且不写私有记录，`manual` 沿用去除开头 BOM、CRLF/孤立 CR 规范为 LF、拒绝 NUL/非法控制字符、非空非纯空白、128 KiB 最终 UTF-8 字节上限（413）与 SHA-256 摘要，校验或写入失败整事务回滚，不创建任务、事件、审计或私有材料。`report.review` 审计保留原有字段，仅追加 `preResearchMode` 及人工模式的 `preResearchBytes`/`preResearchSha256`，不含原文。表单同时携带既有版本状态 `current/staged/token` 做乐观并发比对，预研校验失败以 400/413 直接重渲染安全转义错误并保留有限表单状态（超大正文不回显、不写 Flash Cookie 或错误日志）；若纠错期间报告版本已变更则显示过期提示并要求刷新，不自动改绑新版本。只有 `createReportReview()` 允许创建 `report_review` 预研材料；`approve()` 仍仅允许常规讨论携参，`report_review`、`interpretation` 或未知类型经审批入口显式携参仍返回 400。`requeue()` 显式携带任何预研参数一律返回 400 `PRE_RESEARCH_IMMUTABLE`，未携参沿用原任务快照与摘要；`report_review` 取消后重新提交会新建任务并默认 `none`，不继承旧材料，旧材料保留至原任务删除时显式及外键级联清理。
 
 再审议与读者议题共用执行器和既有通过门槛；输入原报告写入讨论目录的 `input/report.md`，每个阶段均要求基于原报告核实和修订，保留原标题与历史，正式版本在原版本号上按修订幅度只升一位（见 §3 站点附加规约），终审复核相对原报告的修订差异。原报告和审议要求都按不可信数据处理。快照缺失时拒绝执行。所有再审议任务只在后台可见，包括公开报告的再审议；前台列表、详情、访问码与找回邮件接口均不暴露此类任务，不发送提交人邮件，提交与执行不依赖 SMTP 或 `PUBLIC_URL`；完成或中断后按后台通知设置提醒管理员。讨论执行器须已配置；离线时排队等待恢复。
 
@@ -111,9 +113,9 @@ flowchart LR
 
 争议按命题最多两轮定向补证，充分即停，记录来源、适用范围和缺口。轮次是研究指引，不从调用次数推断。纯逻辑任务无需凑链接。明确仅据指定材料时按任务指令限制研究范围，仍使用外部模型，不保证网络隔离或材料不外传。
 
-**人工预研底稿输入契约（worker v1.19.0）**
+**人工预研底稿输入契约（worker v1.23.0；v1.19.0 起常规讨论、v1.23.0 起报告再审议）**
 
-站点在后台审批常规讨论议题时可附带人工预研底稿（`preResearchMode` 仅 `none`/`manual`；`manual` 正文上限 128 KiB，按持久化 UTF-8 字节与 SHA-256 冻结）。执行器仅在 `/internal/worker/claim` 领取或重新领取时读取 `preResearchMode` 与 `preResearch`（`content`/`bytes`/`sha256`/`mode`），详情轮询接口只保留轻量元数据；缺字段兼容旧站点默认 `none`。未知模式、非讨论任务（`report_review`/`interpretation` 等，在任务分流前统一校验）携带任何模式或正文载荷、或 `manual` 正文缺失、空白、含 NUL/非法控制字符、字节数或摘要不符时立即经既有失败上报路径中断，绝不创建 `input/pre-research.md` 或静默降级为 `none`。`none` 模式不生成、不引用旧材料，提示词与改造前逐字节一致，并清理该议题历史与当前重提代次的私有记录、`MODEL_CONFIG_DIR/pre-research/<identity>/` 目录、无引用 blob 及工作目录残留副本。
+站点在后台审批常规讨论议题（`approve()`，仅 `discussion`）及后台再次提交报告审议（`createReportReview()`，仅 `report_review`）时可附带人工预研底稿（`preResearchMode` 仅 `none`/`manual`；`manual` 正文上限 128 KiB，按持久化 UTF-8 字节与 SHA-256 冻结）。执行器仅在 `/internal/worker/claim` 领取或重新领取时读取 `preResearchMode` 与 `preResearch`（`content`/`bytes`/`sha256`/`mode`），详情轮询接口只保留轻量元数据；缺字段兼容旧站点默认 `none`。领取校验按任务类型区分：常规讨论与历史缺省 `kind` 保持既有兼容分支；`report_review` 仅在顶层 `preResearchMode = manual` 且 `preResearch` 通过既有校验时接收底稿，模式缺失/`none` 且载荷缺失或为 `null` 时按 `none` 执行且提示词逐字节不变，模式缺失/`none` 但载荷非 `null`（包括空对象、空串、`false`）时执行前中断；未知模式或 `manual` 载荷缺失/无效/内层模式冲突同样中断。`interpretation` 与未知类型仍拒绝任何人工模式或非 `null` 载荷（在任务分流前校验，翻译解读独立入口同样校验）。`manual` 正文须为非空白、无 NUL/非法控制字符、可编码 UTF-8 的字符串；字节数须为真整数（排除布尔）且与重新编码实际长度一致，要 1～128 KiB，摘要须为 64 位小写 SHA-256；Worker 不规范化、修剪或修补输入。异常领取载荷经既有带租约/代次失败上报路径仅上报固定原因，不回显材料，不创建 `input/pre-research.md`，不静默降级为 `none`。`none` 模式不生成、不引用旧材料，提示词与改造前逐字节一致，并清理该议题历史与当前重提代次的私有记录、`MODEL_CONFIG_DIR/pre-research/<identity>/` 目录、无引用 blob 及工作目录残留副本。
 
 `manual` 模式把已校验正文写入调度器私有 `STATE_DIR/pre-research/` 的内容寻址 blob 与索引（`pre-research.json`），并复用 `MODEL_CONFIG_DIR`（`/var/lib/ai-sota-models`）建立会话期不可替换只读入口 `<MODEL_CONFIG_DIR>/pre-research/<topic_identity>/input/pre-research.md`（`<topic_identity> = sha256(_topic_key)`；父目录 `pre-research/` 为 `0o2710` 禁止模型组列目录枚举，下级 `<topic_identity>/` 与 `input/` 为 `0o2750`，文件 `0o440` 普通单链接文件）。多用户模式下先校验 `MODEL_CONFIG_DIR` 祖先不可被模型用户替换、属主为调度器且权限/属组正确；工作目录同时维护只读副本 `debates/<wd>/input/pre-research.md`（`0o440`），将 `wd` 设为 `0o3770`（sticky + setgid）、`input/` 设为 `0o2750`，并在初始化、每阶段启动前及阶段结束后采纳产物前核验 `debates`/`wd`/`input` 三级目录 `(st_dev, st_ino)` 身份与属主/权限。工作副本缺失、权限或摘要漂移时从私有权威副本原子恢复并记录后台内部动态；权威副本缺失/损坏、FIFO/符号链接/硬链接、属主或权限异常、目录项被替换均立即中断，不回退到 `HOME/debates` 或降级为 `none`。议题完成时清理全部代次私有记录、会话期只读目录与无引用 blob，工作目录副本沿用既有讨论目录归档清理策略；每次领取/完成维护顺带按 `LOG_RETENTION_SEC` 被动淘汰过期记录与孤儿目录/blob。
 
@@ -121,15 +123,19 @@ flowchart LR
 
 执行器按 `resubmits` 隔离目录匹配、私有检查点、固定条文、终审快照与异议账本（`_topic_key` 非 0 代使用 `id:publicId:rN`，异议文件 `publicId-rN.json`）；新版拒绝重提清空 `workdir` 后重新审批必新建执行目录从 `r1` 起，不复用旧代产物。升级前已重提且仍绑定旧执行目录的存量议题在重新领取时一次性崩溃安全迁移旧键私有状态：`locked-clauses` 旧目录逐版本校验后经 `.migrate-<new_hash>.*` 暂存 `fsync` 原子发布，目标已存在时逐文件核验并原子无覆盖补齐（内容一致复用，冲突保留新旧数据并 Fail-Closed 中断、不标记也不删旧目录）；`council-checkpoints` 仅将命中已校验旧摘要的务虚 `locked_clauses_sha256` 精准转换为同版本新摘要，未命中值不改写；全部应迁移版本与私有状态确认完整后先原子写入调度器私有迁移进度标记（记录目标摘要、条文摘要映射与断点摘要），再原子补写 `sota/topic.json` 的 `"resubmits"` 并幂等清理旧键，清理全部完成后清除标记。无私有标记的同代重领按正常续做处理，不再把旧代残留误当迁移续完；有标记的崩溃续完只核验目标自身完整性与标记映射，并容忍旧条文目录已被部分删除，仍拒绝真实内容冲突与目标缺失。`_publish_json_no_clobber` 在发布成功但临时硬链接未删除时中断可于重试安全清理同 inode 临时链接，未知硬链接与内容冲突继续 Fail-Closed。固定条文与命令行说明见 §9。
 
-**人工预研材料站点审批入口与生命周期（站点 v1.91.0）**
+**人工预研材料站点入口与生命周期（站点 v1.92.0）**
 
-常规讨论议题处于待审批时，管理员可在后台详情页的互斥「预研设置」中选择不启用（`none`，默认）或人工预研材料（`manual`）。`manual` 支持直接粘贴或由浏览器本地以 `TextDecoder('utf-8', { fatal: true })` 读入 `.md`/`.txt` 文本并填入文本框（不提交文件上传），页内展示外发隐私提示与规范化实时 UTF-8 字节计数（上限 128 KiB = 131,072 字节）。表单仅在显式存在预研字段时透传，列表快捷「通过」与旧请求沿用 `none` 并引导需附材料的用户进入详情页。
+常规讨论议题处于待审批时，管理员可在后台详情页的互斥「预研设置」中选择不启用（`none`，默认）或人工预研材料（`manual`）；报告再次提交审议页面复用同一组件与浏览器交互，默认 `none` 且不读取上次审议底稿。`manual` 支持直接粘贴或由浏览器本地以 `TextDecoder('utf-8', { fatal: true })` 读入 `.md`/`.txt` 文本并填入文本框（不提交文件上传），页内展示外发隐私提示与规范化实时 UTF-8 字节计数（上限 128 KiB = 131,072 字节）。审批表单仅在显式存在预研字段时透传，列表快捷「通过」与旧请求沿用 `none` 并引导需附材料的用户进入详情页；再次提交审议同样仅透传显式字段，并通过表单隐藏的版本状态防止纠错期间自动改绑新版本。
 
-`POST /admin/topics/:id/approve` 挂载 `rejectMultipart`（multipart 返回 415），并在 `topics.approve()` 同一事务内完成校验、状态迁移与私有保存：非讨论议题显式携参（含 `interpretation`/`report_review`）返回 400 `PRE_RESEARCH_NOT_ALLOWED`；未知/非字符串模式返回 400 `PRE_RESEARCH_INVALID_MODE`；`manual` 须为合法 Unicode 字符串，去除开头 BOM、将 CRLF/孤立 CR 规范为 LF 后拒绝 NUL 与非法控制字符（400）、空/纯空白（400），按最终持久化 UTF-8 字节计算不超过 131,072 字节（超限 413），并计算 64 位小写 SHA-256；`none` 忽略残留正文并清空旧私有记录。校验或写入失败整事务回滚且不发通过邮件，路由捕获 `PRE_RESEARCH_*` 错误以对应 400/413 直接重渲染详情页（在审批表单上方显示安全转义错误，保留合理范围内表单状态，不写 Flash Cookie、不记录带正文日志，超大正文不回显）。正文、字节数与摘要仅存私有表 `topic_pre_research`（v32），`topics.pre_research_mode` 仅存轻量模式；审计 `topic.approve` 只记录 `preResearchMode` 与 `manual` 时的 `preResearchBytes`/`preResearchSha256`，不含原文。
+`POST /admin/topics/:id/approve` 与 `POST /admin/reports/:id/review` 均挂载 `rejectMultipart`（multipart 返回 415）。审批只允许 `discussion`，非讨论议题显式携参（含 `interpretation`/`report_review`）返回 400 `PRE_RESEARCH_NOT_ALLOWED`；再次审议仅允许 `createReportReview()` 内部固定的 `report_review`。两者共用校验规则：未知/非字符串模式返回 400 `PRE_RESEARCH_INVALID_MODE`；`manual` 须为合法 Unicode 字符串，去除开头 BOM、将 CRLF/孤立 CR 规范为 LF 后拒绝 NUL 与非法控制字符（400）、空/纯空白（400），按最终持久化 UTF-8 字节计算不超过 131,072 字节（超限 413），并计算 64 位小写 SHA-256；`none` 或缺失模式忽略残留正文（审批清空旧私有记录，再审议不写私有记录）。审批与再审议创建均在同一事务内完成校验与私有保存，校验或写入失败整事务回滚且不发通过邮件、不建任务或审计；路由捕获 `PRE_RESEARCH_*` 错误以对应 400/413 直接重渲染页面（显示安全转义错误，保留合理范围内表单状态，不写 Flash Cookie、不记录带正文日志，超大正文不回显）。正文、字节数与摘要仅存私有表 `topic_pre_research`（v32），`topics.pre_research_mode` 仅存轻量模式；审计 `topic.approve` 与 `report.review` 只记录 `preResearchMode` 与 `manual` 时的 `preResearchBytes`/`preResearchSha256`，不含原文。
 
-生命周期：审批 `manual` 后冻结本次正文/字节数/摘要；选择 `none` 或快捷审批清空旧私有记录；失败/取消后重新排队（`POST /admin/topics/:id/requeue`，同样挂载 `rejectMultipart`）显式携带预研字段一律返回 400 `PRE_RESEARCH_IMMUTABLE`，未携参时保持原快照不变；入队后被拒并由提交人修改重提（`resubmit()`）在同一事务内清除 `topic_pre_research`、`topic_model_configs`、`workdir`/`started_at`/`finished_at`/`progress`/`result_*` 并重置 `pre_research_mode = 'none'`、递增 `resubmits`，使再次审批从 `r1` 重新开始且不复用旧底稿或断点，`topic_revisions` 与提交人页面不含底稿；删除议题由外键级联并在 `remove()`/`withdraw()`/`purgeRejected()`/`purgeUnverified()` 中显式清理。后台详情页对已审批常规议题展示只读面板：模式、UTF-8 字节数、SHA-256、经站点扫描器默认 `mask`/`block` 脱敏并截取前 300 个 Unicode 码点的纯文本预览（自定义规则异常时回退仅内置规则），以及默认折叠的原文 `<details><pre>`（统一 HTML 转义，不走 Markdown 渲染）；除管理员详情页外，前台列表与详情、公开 API、报告发布、邮件、动态与错误日志均不输出原文。
+生命周期：审批或再审议 `manual` 后冻结本次正文/字节数/摘要；审批选择 `none` 或快捷审批清空旧私有记录；失败/取消后重新排队（`POST /admin/topics/:id/requeue`，同样挂载 `rejectMultipart`）显式携带预研字段一律返回 400 `PRE_RESEARCH_IMMUTABLE`，未携参时保持原快照不变；入队后被拒并由提交人修改重提（`resubmit()`，仅常规讨论）在同一事务内清除 `topic_pre_research`、`topic_model_configs`、`workdir`/`started_at`/`finished_at`/`progress`/`result_*` 并重置 `pre_research_mode = 'none'`、递增 `resubmits`，使再次审批从 `r1` 重新开始且不复用旧底稿或断点，`topic_revisions` 与提交人页面不含底稿；`report_review` 不存在拒绝重提流程，其 `resubmits` 保持 0，取消后重新提交会创建新任务并默认 `none`，不继承旧材料，旧材料保留至原任务删除。删除议题由外键级联并在 `remove()`/`withdraw()`/`purgeRejected()`/`purgeUnverified()` 中显式清理。后台详情页对已审批常规议题与再审议任务展示只读面板：模式、UTF-8 字节数、SHA-256、经站点扫描器默认 `mask`/`block` 脱敏并截取前 300 个 Unicode 码点的纯文本预览（自定义规则异常时回退仅内置规则），以及默认折叠的原文 `<details><pre>`（统一 HTML 转义，不走 Markdown 渲染）；除管理员详情页外，前台列表与详情、公开 API、报告发布、邮件、动态与错误日志均不输出原文。
 
-Worker 接口隔离：`/internal/worker/claim` 与 `GET /internal/worker/topics/:id` 共用的 `brief()` 仅新增 `preResearchMode`（`none`/`manual`）与 `resubmits`，**不含正文或预览**；仅 `claim` 在 `topics.claim()` 同一事务内对 `kind = discussion` 且 `pre_research_mode = manual` 的议题读取私有表并复核字节数与摘要，响应 `topic.preResearch` 为 `{ mode: 'manual', content, bytes, sha256 }`；缺记录或不一致时在同一事务内将该异常议题明确中断为 `failed`、写入不含正文的内部说明并删除其执行租约，随后继续领取后续正常议题（不阻塞队列）；`none` 或非讨论议题不返回 `preResearch` 字段。本站点版本与既有 Worker v1.19.0+ 的领取校验/只读路径/不可信边界契约配合使用，两片合并后统一发布。
+Worker 接口隔离：`/internal/worker/claim` 与 `GET /internal/worker/topics/:id` 共用的 `brief()` 仅包含 `preResearchMode`（`none`/`manual`）与 `resubmits`，**不含正文或预览**；仅 `claim` 在 `topics.claim()` 同一事务内对 `kind IN ('discussion', 'report_review')` 且 `pre_research_mode = manual` 的议题读取私有表并复核正文合法性、字节数与摘要，响应 `topic.preResearch` 为 `{ mode: 'manual', content, bytes, sha256 }`；缺记录或不一致时在同一事务内将该异常议题明确中断为 `failed`、写入不含正文的内部说明并删除其执行租约，随后继续领取后续正常议题（不阻塞队列）；`none` 或其他任务类型不返回 `preResearch` 字段。
+
+**部署顺序与回退处置（Issue #361）**
+
+先升级讨论执行器至 1.23.0 并核对心跳版本与运行状态，再发布含再次审议预研表单的站点（或同一发布单元同时上线并确认开放入口前旧进程已退出领取）；不新增版本协商或启动开关。混用行为：旧站点 + 新执行器时无材料任务正常，存量/新增 `manual` 再审议因旧站点不下发正文被新执行器按既有人工载荷缺失路径中断；新站点 + 1.22.0 时无材料任务正常，`report_review` 人工材料即使载荷完整仍被旧执行器按旧类型限制拒绝并中断；两端旧版无材料正常，但已冻结的再审议材料无法处理；两端兼容时完整校验并执行。回退任一组件前先停止新增 `manual` 再审议，盘点 `kind = report_review` 且 `pre_research_mode = manual` 的排队中、执行中、已中断或取消待重排任务（含已完成待写回是否需续做），优先在兼容组合下等待完成；无法等待时用既有维护流程暂停领取，必要时取消并保留原任务与私有材料，确认旧进程无法抢领后再回退。回退保持数据库 v32，不删表、不降级、不清空模式或材料；恢复兼容组合前不得领取或重排这些任务，恢复时再次核对执行器版本、站点下发能力、原报告状态与私有摘要；版本已变化时按原冲突处理由管理员重新确认后新建，禁止自动改绑或无材料降级。
 
 **首轮与修订阶段受控互联网检索及来源快照（可选）**
 
@@ -403,6 +409,7 @@ python3 /opt/ai-sota-discuss/worker.py --lock-clauses TOPIC_ID PUBLIC_ID PREVIOU
 
 ## 本文更新历史
 
+- 2026-12-30 · v1.92.0：报告再次提交审议支持附带人工预研材料（Issue #361，执行器 1.23.0）：再审议表单互斥预研设置（默认 `none`/可选 `manual`、本地文本读入与实时字节计数）、服务端入口类型隔离与 `createReportReview()` 同事务冻结/回滚、`versionState` 乐观并发与 400/413 安全回显、`getPreResearch()`/`claimPreResearch()`/详情面板扩展至 `report_review`、Worker 放行合法 `report_review` `manual` 载荷并拒绝缺失/`none` 下的非 `null` 载荷、生命周期/隐私/端到端回归；补充混用矩阵、部署顺序与回退处置说明。
 - 2026-12-29 · v1.91.0：补齐人工预研材料站点侧（Issue #334 第二片）：v32 私有表与模式列、审批校验/事务冻结/最小审计/4xx 重渲染与表单回显边界、`manual` 128 KiB 与字符规范化、`none`/快捷审批清理、重提同步清理执行态与模型快照、`requeue` 冻结拒绝、删除/过期清理、后台互斥设置与脱敏预览/安全转义原文、列表快捷审批引导、`claim`/轮询通道隔离与 `preResearch` 复核下发。
 - 2026-12-29 · v1.90.0：新增三期执行器侧私有强席阻塞项账本、可信派发与可写归档分级、确定性锚点/显式闭环/失败计次与重开、只读参考提示、可核实投入采集（Claude 去重消息数、兼容席位逐请求 evidence、严格 null 缺失口径）及脱敏有界分批同步；损坏账本隔离与 fail-open 故障隔离（执行器 1.22.0，Issue #326）；三轮评审加固归档根/运行目录区分、派发材料快照绑定、完整引文双向限定语核验、同句并列论断与换序拒绝、待提交落盘顺序与重领补齐、周期结果完整身份回执、人工重排批次隔离及私有权限断言。
 - 2026-12-29 · v1.88.0：新增第四轮有限自动续修（二期站点侧，Issue #325，执行器本片不变）：站点 `DISCUSS_AUTO_R4_TOPICS` 单议题灰度、`topic_r4_attempts` 终身两次预算与回执附录表、claim `autoR4Protocol` 协商与旧 Worker/快照缺失边界、fail 事务内来源核对与结构化证据复核、原子释放租约/续做登记/队尾重排/审计、通知守卫、人工重排来源继承及关闭/回退说明。

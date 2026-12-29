@@ -1,6 +1,6 @@
 // 议题路由：前台申请与查看、后台审批与上架、讨论执行器内部接口
 import { UserError } from '../services/store.js';
-import { TOPIC_STATUS, TOPIC_TITLE_MAX, TOPIC_BODY_MAX, PUBLIC_STATUSES, rejectDeadline, canResubmit, canWithdraw } from '../services/topics.js';
+import { TOPIC_STATUS, TOPIC_TITLE_MAX, TOPIC_BODY_MAX, PUBLIC_STATUSES, REPORT_TYPES, rejectDeadline, canResubmit, canWithdraw } from '../services/topics.js';
 import { createRateLimiter, createThrottle, clientKey, safeEqual, sha256 } from '../lib/auth.js';
 import { renderMarkdown } from '../lib/markdown.js';
 import * as tv from '../views/topics.js';
@@ -10,8 +10,8 @@ import { pendingApprovalPush, topicResultNotice, PushPlusError } from '../lib/pu
 import { readNotifySettings, saveNotifySettings } from '../lib/admin-notify.js';
 import { trustedSiteOrigin } from '../lib/site-url.js';
 import { TOPIC_ITEM_ID_MAX } from '../lib/briefing-items.js';
-import { reviewInputValid } from '../lib/version-state.js';
-import { countReportBodyWords } from '../lib/report-length.js';
+import { readVersionState, headOf, parseVersionState, sameVersionState, reviewInputValid } from '../lib/version-state.js';
+import { countReportBodyWords, validReportBodyMaxWords, REPORT_BODY_ADMIN_MAX } from '../lib/report-length.js';
 import { preprocessBilingualForReview } from '../lib/bilingual-fences.js';
 import { isPublicHttpsUrl } from '../lib/source-url.js';
 import { getInterpretationFormatSpec, publishInterpretationReport, validateInterpretationOutput } from '../services/report-publish.js';
@@ -610,23 +610,84 @@ export function createTopicRoutes(d) {
       }
     });
 
+    const hasField = (body, key) => !!body && Object.prototype.hasOwnProperty.call(body, key) && body[key] !== undefined;
+
+    // 预研校验失败回显：只保留限长且合法的表单状态，超大/非字符串正文不回显。
+    const echoReportReviewForm = (body) => {
+      const rawBody = typeof body.body === 'string' ? body.body : '';
+      const bodyText = Array.from(rawBody.slice(0, TOPIC_BODY_MAX * 2)).slice(0, TOPIC_BODY_MAX).join('');
+      const rawType = typeof body.reportType === 'string' ? body.reportType.trim() : '';
+      const reportTypeValue = rawType && Object.hasOwn(REPORT_TYPES, rawType) ? rawType : undefined;
+      const rawLength = body.reportBodyMaxWords;
+      const reportLengthValue = validReportBodyMaxWords(rawLength, REPORT_BODY_ADMIN_MAX) ? String(rawLength).trim() : undefined;
+      const rawMode = typeof body.preResearchMode === 'string' ? body.preResearchMode : undefined;
+      const preResearchMode = rawMode === undefined || rawMode === 'none' ? 'none' : 'manual';
+      const rawContent = body.preResearchContent;
+      const contentEchoable = typeof rawContent === 'string' && Buffer.byteLength(rawContent, 'utf8') <= PRE_RESEARCH_ECHO_MAX_BYTES;
+      return {
+        body: bodyText, reportType: reportTypeValue, reportBodyMaxWords: reportLengthValue,
+        preResearchMode, preResearchContent: contentEchoable ? rawContent : '',
+        preResearchContentOmitted: rawContent !== undefined && !contentEchoable,
+      };
+    };
+
     admin.get('/admin/reports/:id/review', async (req, reply) => {
       const report = store.getReport(req.params.id);
       if (!report) return notFound(reply, req);
-      const version = store.getVersionById(report.staged_version_id || report.current_version_id);
+      const state = readVersionState(store.db, report.id);
+      const head = headOf(state);
+      const version = head ? store.getVersionById(head) : null;
       return sendHtml(reply, atv.reportReviewPage({ report, review: topics.latestReviews([report.id]).get(report.id),
         originalBodyWords: countReportBodyWords(version?.content), reportType: topics.inheritedReportType(report.id), worker: workerStatus(),
-        maintenanceMode: topics.getMaintenanceGate().mode, ...ctx(req, reply) }));
+        maintenanceMode: topics.getMaintenanceGate().mode,
+        targetVersion: version ? { id: version.id, seq: version.seq, label: version.label, staged: Boolean(version.staged) } : null,
+        versionState: state ? JSON.stringify(state) : null,
+        ...ctx(req, reply) }));
     });
 
-    admin.post('/admin/reports/:id/review', async (req, reply) => {
+    admin.post('/admin/reports/:id/review', { preHandler: rejectMultipart }, async (req, reply) => {
       const mErr = topics.isMaintenanceBlocked('review');
       if (mErr) throw new UserError(mErr, 503);
       if (!config.workerToken) throw new UserError('讨论执行器尚未配置，请启用后再提交审议', 409);
-      const b = req.body || {};
-      const t = topics.createReportReview({ reportId: req.params.id, versionId: b.version, body: b.body, reportBodyMaxWords: b.reportBodyMaxWords, reportType: b.reportType }, actor(req));
-      setFlash(reply, 'ok', '已提交再次审议；通过后可审核终稿并更新原报告版本');
-      return back(reply, `/admin/topics/${t.id}`);
+      const b = req.body && typeof req.body === 'object' ? req.body : {};
+      const args = { reportId: req.params.id, versionId: b.version, body: b.body, reportBodyMaxWords: b.reportBodyMaxWords, reportType: b.reportType };
+      if (hasField(b, 'versionState')) args.versionState = b.versionState;
+      if (hasField(b, 'preResearchMode')) args.preResearchMode = b.preResearchMode;
+      if (hasField(b, 'preResearchContent')) args.preResearchContent = b.preResearchContent;
+      try {
+        const t = topics.createReportReview(args, actor(req));
+        setFlash(reply, 'ok', '已提交再次审议；通过后可审核终稿并更新原报告版本');
+        return back(reply, `/admin/topics/${t.id}`);
+      } catch (error) {
+        if (!(error instanceof UserError) || typeof error.code !== 'string' || !error.code.startsWith('PRE_RESEARCH_')) throw error;
+        // 预研校验错误直接 400/413 重渲染；不写 Flash Cookie、不记录错误正文、不重定向。
+        const status = [400, 413].includes(error.status) ? error.status : 400;
+        const report = store.getReport(req.params.id);
+        if (!report) return notFound(reply, req);
+        const currentState = readVersionState(store.db, report.id);
+        const submittedVersionState = hasField(b, 'versionState') ? b.versionState : undefined;
+        const versionExpired = submittedVersionState !== undefined
+          ? !sameVersionState(parseVersionState(submittedVersionState), currentState)
+          : headOf(currentState) !== Number(b.version);
+        const submittedVersionId = Number.isSafeInteger(Number(b.version)) ? Number(b.version) : null;
+        const targetVersion = submittedVersionId ? store.getVersionById(submittedVersionId) : null;
+        const reportedVersionId = targetVersion?.id ?? (typeof b.version === 'string' ? b.version : '');
+        return sendHtml(reply, atv.reportReviewPage({
+          report, review: topics.latestReviews([report.id]).get(report.id),
+          originalBodyWords: countReportBodyWords(targetVersion?.content),
+          reportType: topics.inheritedReportType(report.id), worker: workerStatus(),
+          maintenanceMode: topics.getMaintenanceGate().mode,
+          targetVersion: targetVersion ? {
+            id: targetVersion.id, seq: targetVersion.seq, label: targetVersion.label, staged: Boolean(targetVersion.staged),
+          } : null,
+          versionId: reportedVersionId,
+          versionState: submittedVersionState,
+          preResearchError: error.message,
+          versionExpired,
+          formValues: echoReportReviewForm(b),
+          ...ctx(req, reply, { consumeFlash: false }),
+        }), status);
+      }
     });
 
     admin.get('/admin/topics', async (req, reply) => {
@@ -668,13 +729,11 @@ export function createTopicRoutes(d) {
       return back(reply, '/admin/settings#notify');
     });
 
-    const hasField = (body, key) => !!body && Object.prototype.hasOwnProperty.call(body, key) && body[key] !== undefined;
-
     const topicDetailPage = (req, reply, t, overrides = {}, status = 200) => {
       const detail = withReport(t);
       const draft = store.listDrafts().find((x) => Number(x.meta.topicId) === detail.id && x.meta.topicPublicId === detail.public_id) || null;
       const resultHtml = detail.result_md ? renderMarkdown(detail.result_md, { title: detail.result_title || detail.title, allowDataImages: false }).html : '';
-      const preResearchRow = detail.kind === 'discussion' ? topics.getPreResearch(detail.id) : null;
+      const preResearchRow = ['discussion', 'report_review'].includes(detail.kind) ? topics.getPreResearch(detail.id) : null;
       const preResearch = preResearchRow ? {
         ...preResearchRow,
         preview: buildPreResearchPreview(preResearchRow.content, (text) => store.scanText(text)),

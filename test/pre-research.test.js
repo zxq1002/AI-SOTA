@@ -148,6 +148,27 @@ test('人工预研校验：模式、范围、规范化、非法 Unicode/控制�
     (e) => e instanceof UserError && e.status === 413 && e.code === 'PRE_RESEARCH_TOO_LARGE');
 });
 
+test('人工预研入口类型隔离：允许类型仅由服务端调用位置指定', () => {
+  const ok = validatePreResearchInput(
+    { kind: 'report_review', preResearchMode: 'manual', preResearchContent: '再审议底稿' },
+    { allowedKinds: ['report_review'] },
+  );
+  assert.equal(ok.mode, 'manual');
+  assert.equal(ok.content, '再审议底稿');
+  assert.throws(() => validatePreResearchInput(
+    { kind: 'discussion', preResearchMode: 'none' },
+    { allowedKinds: ['report_review'] },
+  ), (e) => e instanceof UserError && e.status === 400 && e.code === 'PRE_RESEARCH_NOT_ALLOWED');
+  assert.throws(() => validatePreResearchInput(
+    { kind: 'interpretation', preResearchMode: 'manual', preResearchContent: '底稿' },
+    { allowedKinds: ['discussion', 'report_review'] },
+  ), (e) => e instanceof UserError && e.status === 400 && e.code === 'PRE_RESEARCH_NOT_ALLOWED');
+  assert.deepEqual(validatePreResearchInput(
+    { kind: 'report_review', preResearchContent: '残留' },
+    { allowedKinds: ['report_review'] },
+  ), { mode: 'none' });
+});
+
 test('人工预研预览：默认脱敏、300 码点截断与坏规则回退内置规则', () => {
   const masked = buildPreResearchPreview('密钥 AKIAABCDEFGHIJKLMNOP 与普通文本', (text) => ({
     hits: [{ fp: 'x', start: text.indexOf('AKIA'), end: text.indexOf('AKIA') + 20, action: 'mask', replacement: '[自定义已脱敏]' }],
@@ -387,6 +408,242 @@ test('审批兼容：旧请求与快捷通过默认 none，清空残留私有材
   assert.equal(info.json().topic.resubmits, 0);
   assert.ok(!JSON.stringify(info.json()).includes('旧残留'));
   assert.ok(!('preResearch' in info.json().topic));
+});
+
+test('审批入口与再审议创建入口隔离：report_review 经 approve 显式携参仍 400 且不改变状态', async () => {
+  const { app, db } = await makeApp();
+  const admin = await adminCookie(app);
+  const cookies = { rs_sess: admin.cookie };
+  const r = seedReviewReport(app, '入口隔离报告');
+  const topic = app.topics.createReportReview({
+    reportId: r.id, versionId: r.current_version_id, reportBodyMaxWords: 1000,
+  }, 'test');
+  const before = db.get('SELECT COUNT(*) AS n FROM topic_events').n;
+  for (const extra of [{ preResearchMode: 'none' }, { preResearchMode: 'manual', preResearchContent: '底稿' }, { preResearchContent: '底稿' }]) {
+    const res = await post(app, `/admin/topics/${topic.id}/approve`, { _csrf: admin.csrf, ...extra }, cookies);
+    assert.equal(res.statusCode, 400, JSON.stringify(extra));
+    assert.match(res.body, /仅常规讨论议题支持预研材料设置/);
+    assert.ok(!res.cookies.some((c) => c.name === 'rs_flash'));
+    assert.equal(topicRow(db, topic.public_id).status, 'queued');
+    assert.equal(topicRow(db, topic.public_id).pre_research_mode, 'none');
+    assert.equal(preCount(db, topic.id), 0);
+    assert.equal(db.get('SELECT COUNT(*) AS n FROM topic_events').n, before);
+  }
+  assert.throws(() => app.topics.approve(topic.id, 'admin', { preResearchMode: 'none' }),
+    (e) => e instanceof UserError && e.status === 400 && e.code === 'PRE_RESEARCH_NOT_ALLOWED');
+});
+
+// ---------- 报告再次审议入口（Issue #361） ----------
+
+const HIDDEN_FIELD_RE = (name) => new RegExp(`<input type="hidden" name="${name}" value="([^"]*)"`);
+function htmlAttr(value) {
+  return value.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+}
+function hiddenValue(body, name) {
+  const m = body.match(HIDDEN_FIELD_RE(name));
+  return m ? htmlAttr(m[1]) : null;
+}
+function seedReviewReport(app, title = '再审议报告', raw = null) {
+  const content = raw || `# ${title}\n\n> 版本：v2.3\n\n原报告正文。\n`;
+  const draft = app.store.createDraft({ sourceName: `${title}-v2.3.md`, raw: content, actor: 'test',
+    overrides: { target: 'new', category: 'external' } });
+  return app.store.commitDraft(draft.id, { publish: true }, 'test').report;
+}
+const tableCounts = (db) => ({
+  topics: db.get('SELECT COUNT(*) AS n FROM topics').n,
+  pre: db.get('SELECT COUNT(*) AS n FROM topic_pre_research').n,
+  events: db.get('SELECT COUNT(*) AS n FROM topic_events').n,
+  reviewAudits: db.get("SELECT COUNT(*) AS n FROM audit WHERE action = 'report.review'").n,
+});
+
+test('报告再审议预研表单与创建：真实 URL 编码 128 KiB 边界、通道隔离、校验失败零写入', async () => {
+  const { app, db, logs } = await makeApp();
+  const admin = await adminCookie(app);
+  const cookies = { rs_sess: admin.cookie };
+  const reviewPayload = (report, state, extra = {}) => ({
+    _csrf: admin.csrf, version: report.current_version_id, versionState: state,
+    reportBodyMaxWords: '1000', reportType: 'research', ...extra,
+  });
+
+  // 后台表单：默认 none，仅 none/manual，复用隐私提示与本地文本读入，不含自动模式或内联脚本。
+  const r1 = seedReviewReport(app, '中文边界再审议');
+  const page = await app.inject({ url: `/admin/reports/${r1.id}/review`, cookies });
+  assert.equal(page.statusCode, 200);
+  assert.match(page.body, /name="preResearchMode" value="none" checked/);
+  assert.match(page.body, /name="preResearchMode" value="manual"/);
+  assert.match(page.body, /预研材料将提供给讨论执行器及相关模型服务处理。请勿提交密钥、个人隐私、商业机密或禁止发送至外部服务的材料。材料原文不会作为公开附件展示。/);
+  assert.match(page.body, /131,072/);
+  assert.match(page.body, /128 KiB/);
+  assert.ok(!page.body.includes('auto_grounding'));
+  assert.ok(!page.body.includes('auto_deep'));
+  const fileTag = (page.body.match(/<input[^>]*id="pre-research-file"[^>]*>/) || [''])[0];
+  assert.ok(fileTag && !/name=/.test(fileTag));
+  assert.match(page.body, /<textarea id="pre-research-content" name="preResearchContent"/);
+  assert.ok(!/<script(?![^>]*\bsrc=)/.test(page.body));
+  const state1 = hiddenValue(page.body, 'versionState');
+  assert.ok(state1, '表单应携带版本状态隐藏字段');
+  assert.equal(hiddenValue(page.body, 'version'), String(r1.current_version_id));
+
+  // 边界一：43,690 个中文字符（3 字节）+ 2 个 ASCII 字符 = 131,072 字节，真实 URL 编码提交。
+  const cn = `${'中'.repeat(43690)}ab`;
+  assert.equal(Buffer.byteLength(cn, 'utf8'), PRE_RESEARCH_MAX_BYTES);
+  let res = await post(app, `/admin/reports/${r1.id}/review`, reviewPayload(r1, state1, {
+    body: '重点核对中文边界材料', preResearchMode: 'manual', preResearchContent: cn,
+  }), cookies);
+  assert.equal(res.statusCode, 303, res.body);
+  const t1 = db.get("SELECT * FROM topics WHERE kind = 'report_review' ORDER BY id DESC LIMIT 1");
+  assert.equal(t1.status, 'queued');
+  assert.equal(t1.kind, 'report_review');
+  assert.equal(t1.pre_research_mode, 'manual');
+  assert.equal(t1.resubmits, 0);
+  const cnSha = createHash('sha256').update(cn, 'utf8').digest('hex');
+  const p1 = db.get('SELECT * FROM topic_pre_research WHERE topic_id = :id', { id: t1.id });
+  assert.equal(p1.content, cn);
+  assert.equal(p1.bytes, PRE_RESEARCH_MAX_BYTES);
+  assert.equal(p1.sha256, cnSha);
+  const audit1 = JSON.parse(db.get("SELECT detail FROM audit WHERE action = 'report.review' ORDER BY id DESC LIMIT 1").detail);
+  assert.equal(audit1.topic, t1.public_id);
+  assert.equal(audit1.preResearchMode, 'manual');
+  assert.equal(audit1.preResearchBytes, PRE_RESEARCH_MAX_BYTES);
+  assert.equal(audit1.preResearchSha256, cnSha);
+  assert.equal(audit1.reportType, 'research');
+  assert.equal(audit1.reportBodyMaxWords, 1000);
+  assert.ok(!('preResearchContent' in audit1));
+
+  // 仅 claim 下发完整预研对象；轮询与详情仅含轻量模式，管理员可见只读面板。
+  const claim1 = (await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: workerHeaders })).json();
+  assert.equal(claim1.topic.id, t1.id);
+  assert.equal(claim1.topic.preResearchMode, 'manual');
+  assert.equal(claim1.topic.preResearch.mode, 'manual');
+  assert.equal(claim1.topic.preResearch.content, cn);
+  assert.equal(claim1.topic.preResearch.bytes, PRE_RESEARCH_MAX_BYTES);
+  assert.equal(claim1.topic.preResearch.sha256, cnSha);
+  assert.ok(claim1.topic.review && claim1.topic.review.markdown.includes('原报告正文'));
+  const poll1 = await app.inject({ url: `/internal/worker/topics/${t1.id}`, headers: workerHeaders });
+  assert.equal(poll1.statusCode, 200);
+  assert.equal(poll1.json().topic.preResearchMode, 'manual');
+  assert.ok(!('preResearch' in poll1.json().topic));
+  assert.ok(!JSON.stringify(poll1.json()).includes('中中中中中中'));
+  const detail1 = await app.inject({ url: `/admin/topics/${t1.id}`, cookies });
+  assert.equal(detail1.statusCode, 200);
+  assert.match(detail1.body, /模式：人工预研材料（manual）/);
+  assert.match(detail1.body, new RegExp(`UTF-8 字节数：${PRE_RESEARCH_MAX_BYTES}`));
+  assert.ok(detail1.body.includes(cnSha));
+  assert.match(detail1.body, /脱敏预览/);
+  assert.match(detail1.body, /<details class="fold pre-research-raw"><summary>展开查看原文/);
+  assert.ok(!/<details class="fold pre-research-raw" open/.test(detail1.body));
+  await post(app, `/admin/topics/${t1.id}/cancel`, { _csrf: admin.csrf }, cookies);
+
+  // 边界二：1 个 ASCII + 131,071 个 CRLF 换行；规范化后为 LF 131,072 字节。
+  const r2 = seedReviewReport(app, '高换行密度再审议');
+  const page2 = await app.inject({ url: `/admin/reports/${r2.id}/review`, cookies });
+  const state2 = hiddenValue(page2.body, 'versionState');
+  const raw2 = `A${'\r\n'.repeat(131071)}`;
+  res = await post(app, `/admin/reports/${r2.id}/review`, reviewPayload(r2, state2, {
+    preResearchMode: 'manual', preResearchContent: raw2,
+  }), cookies);
+  assert.equal(res.statusCode, 303, res.body);
+  const normalized2 = `A${'\n'.repeat(131071)}`;
+  assert.equal(Buffer.byteLength(normalized2, 'utf8'), PRE_RESEARCH_MAX_BYTES);
+  const t2 = db.get('SELECT * FROM topics WHERE id = :id', { id: Number(res.headers.location.split('/').pop()) });
+  assert.equal(t2.status, 'queued');
+  assert.equal(t2.pre_research_mode, 'manual');
+  const sha2 = createHash('sha256').update(normalized2, 'utf8').digest('hex');
+  const p2 = db.get('SELECT * FROM topic_pre_research WHERE topic_id = :id', { id: t2.id });
+  assert.equal(p2.content, normalized2);
+  assert.equal(p2.bytes, PRE_RESEARCH_MAX_BYTES);
+  assert.equal(p2.sha256, sha2);
+  const claim2 = (await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: workerHeaders })).json();
+  assert.equal(claim2.topic.id, t2.id);
+  assert.equal(claim2.topic.preResearch.content, normalized2);
+  assert.equal(claim2.topic.preResearch.sha256, sha2);
+  await post(app, `/admin/topics/${t2.id}/cancel`, { _csrf: admin.csrf }, cookies);
+
+  // 失败提交：超 1 字节 413；非法输入 400；均直接渲染且不创建任务/私有记录/事件/审计，不写 Flash Cookie。
+  const r3 = seedReviewReport(app, '失败回滚再审议');
+  const page3 = await app.inject({ url: `/admin/reports/${r3.id}/review`, cookies });
+  const state3 = hiddenValue(page3.body, 'versionState');
+  const baseline = tableCounts(db);
+  const over = `${cn}c`;
+  res = await post(app, `/admin/reports/${r3.id}/review`, reviewPayload(r3, state3, {
+    preResearchMode: 'manual', preResearchContent: over,
+  }), cookies);
+  assert.equal(res.statusCode, 413);
+  assert.match(res.body, /超过 128 KiB/);
+  assert.ok(!res.cookies.some((c) => c.name === 'rs_flash'));
+  assert.ok(res.body.length < 100000, '413 不得回显超限正文');
+  assert.ok(!res.body.includes('中中中中中中'));
+  assert.deepEqual(tableCounts(db), baseline);
+  const badCases = [
+    { preResearchMode: 'foo', preResearchContent: 'x' },
+    { preResearchMode: 'auto_grounding', preResearchContent: 'x' },
+    { preResearchMode: 'auto_deep', preResearchContent: 'x' },
+    { preResearchMode: '', preResearchContent: 'x' },
+    { preResearchMode: 'manual' },
+    { preResearchMode: 'manual', preResearchContent: '' },
+    { preResearchMode: 'manual', preResearchContent: ' \t\n ' },
+    { preResearchMode: 'manual', preResearchContent: 'a\0b' },
+    { preResearchMode: 'manual', preResearchContent: 'a\u0007b' },
+    { preResearchMode: 'manual', preResearchContent: 'a\u001bb' },
+    { preResearchMode: 'manual', preResearchContent: 'a\u007fb' },
+    { preResearchMode: 'manual', preResearchContent: 'a\u009fb' },
+  ];
+  for (const item of badCases) {
+    const r = await post(app, `/admin/reports/${r3.id}/review`, reviewPayload(r3, state3, item), cookies);
+    assert.equal(r.statusCode, 400, JSON.stringify(item));
+    assert.ok(!r.cookies.some((c) => c.name === 'rs_flash'));
+    assert.ok(!r.body.includes('auto_grounding'));
+    assert.ok(!r.body.includes('auto_deep'));
+    assert.deepEqual(tableCounts(db), baseline, JSON.stringify(item));
+  }
+  // 显式重复字段数组（手工编码）同样按非字符串拒绝。
+  const repeated = new URLSearchParams(reviewPayload(r3, state3));
+  repeated.append('preResearchMode', 'manual');
+  res = await app.inject({ method: 'POST', url: `/admin/reports/${r3.id}/review`, headers: form, cookies, payload: repeated.toString() });
+  assert.equal(res.statusCode, 400);
+  assert.deepEqual(tableCounts(db), baseline);
+  // 非法代理项在服务层直接校验。
+  assert.throws(() => app.topics.createReportReview({
+    reportId: r3.id, versionId: r3.current_version_id, versionState: state3,
+    reportBodyMaxWords: 1000, preResearchMode: 'manual', preResearchContent: 'abc\uD800',
+  }, 'admin'), (e) => e instanceof UserError && e.status === 400 && e.code === 'PRE_RESEARCH_INVALID_CONTENT');
+  assert.deepEqual(tableCounts(db), baseline);
+
+  // multipart 已认证请求即使无普通 CSRF 也返回 415；无认证、错误 CSRF、异源请求走原守卫。
+  res = await app.inject({
+    method: 'POST', url: `/admin/reports/${r3.id}/review`, cookies,
+    headers: { 'content-type': 'multipart/form-data; boundary=test', host: 'reports.test' },
+    payload: '--test\r\nContent-Disposition: form-data; name="preResearchMode"\r\n\r\nmanual\r\n--test--\r\n',
+  });
+  assert.equal(res.statusCode, 415);
+  assert.deepEqual(tableCounts(db), baseline);
+  res = await app.inject({ method: 'POST', url: `/admin/reports/${r3.id}/review`, headers: form,
+    payload: new URLSearchParams({ version: r3.current_version_id, preResearchMode: 'manual', preResearchContent: 'x' }).toString() });
+  assert.equal(res.statusCode, 401);
+  res = await app.inject({ method: 'POST', url: `/admin/reports/${r3.id}/review`, headers: form, cookies,
+    payload: new URLSearchParams({ version: r3.current_version_id, preResearchMode: 'manual', preResearchContent: 'x' }).toString() });
+  assert.equal(res.statusCode, 403);
+  res = await app.inject({ method: 'POST', url: `/admin/reports/${r3.id}/review`, cookies,
+    headers: { ...form, origin: 'https://evil.example' },
+    payload: new URLSearchParams(reviewPayload(r3, state3, { preResearchMode: 'manual', preResearchContent: 'x' })).toString() });
+  assert.equal(res.statusCode, 403);
+  assert.deepEqual(tableCounts(db), baseline);
+
+  // 缺省模式与显式 none 均忽略残留正文：不写私有记录。
+  for (const [title, extra] of [['缺省模式残留正文', { preResearchContent: '残留正文' }], ['显式 none 残留正文', { preResearchMode: 'none', preResearchContent: '残留正文' }]]) {
+    const report = seedReviewReport(app, title);
+    const p = await app.inject({ url: `/admin/reports/${report.id}/review`, cookies });
+    const state = hiddenValue(p.body, 'versionState');
+    const r = await post(app, `/admin/reports/${report.id}/review`, reviewPayload(report, state, extra), cookies);
+    assert.equal(r.statusCode, 303, r.body);
+    const row = db.get('SELECT * FROM topics WHERE id = :id', { id: Number(r.headers.location.split('/').pop()) });
+    assert.equal(row.pre_research_mode, 'none');
+    assert.equal(preCount(db, row.id), 0);
+    const audit = JSON.parse(db.get("SELECT detail FROM audit WHERE action = 'report.review' AND target = :slug ORDER BY id DESC LIMIT 1", { slug: report.slug }).detail);
+    assert.equal(audit.preResearchMode, 'none');
+    assert.ok(!('preResearchBytes' in audit) && !('preResearchSha256' in audit));
+  }
+  assert.ok(!logs.join('\n').includes('PRERESEARCH'));
 });
 
 // ---------- 生命周期、重提与清理 ----------
