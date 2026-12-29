@@ -32,10 +32,10 @@
 
 ### 2.1 本次范围
 
-1. **随包路由与站点治理**：在 `discuss/claude-routes.default.json` 登记 `route-zhipu-compat`（`version: "1"`、显式模型清单、无 `*`）；在 `src/services/discussion-models.js` 与 `discuss/worker.py` 增加官方路由端点规范化与漂移阻断；确认后台路由下拉、模型 datalist 与账号展示自动适配。
-2. **调度器凭据、保存校验与回环代理**：复用 `cred-zhipu-compat`（`/etc/ai-sota-routes.secrets.json` → systemd credential → `ROUTE_SECRET_CRED_ZHIPU_COMPAT`）；消除 `discuss/model_capabilities.py` 兼容路由短请求无代理/无令牌时回退直传长期密钥的行为；复用 `LoopbackProxy` 改写、票源证据与上游模型强一致核对；按实测结论决定 `claude_route_runtime` 是否注入 `[1m]` 或上下文窗口参数（默认不注入）。
+1. **随包路由与站点治理**：在 `discuss/claude-routes.default.json` 登记 `route-zhipu-compat`（`version: "1"`、显式模型清单、无 `*`）；在 `src/services/discussion-models.js`、`src/services/worker-preflight.js`、`src/views/discussion-models.js` 与 `discuss/worker.py` 增加官方路由端点规范化与**按引用精准漂移阻断**（不因单条漂移使整张路由表失效，设置页禁用漂移选项并展示告警）。
+2. **调度器凭据、保存校验与回环代理**：复用 `cred-zhipu-compat` 及既有加载优先级（systemd `CREDENTIALS_DIRECTORY` → `/etc/ai-sota-routes.secrets.json` → `ROUTE_SECRET_CRED_ZHIPU_COMPAT`，不改通用加载器顺序）；消除 `discuss/model_capabilities.py` 兼容路由短请求无代理/无令牌时回退直传长期密钥的行为；复用 `LoopbackProxy` 改写、票源证据与上游模型强一致核对，并**为新增智谱路由增加代理错误响应白名单隔离**（禁止透传原始错误正文和异常字符串）；按实测结论决定 `claude_route_runtime` 是否注入 `[1m]` 或上下文窗口参数（默认不注入）。
 3. **智谱用量查询与三路径预检**：在 `discuss/worker.py` 新增智谱官方用量查询、严格契约解析、脱敏快照 `zhipu-balance-<hex>.json` 与 `ZHIPU_BALANCE_FILE` 生命周期管理；将所有 `deepseek`/`opencode` 二分支扩展为三分支（`deepseek`/`opencode`/`zhipu`）；使 `preflight_failure_category` 的 GLM 业务错误码识别同时适用于智谱兼容路由（`Claude` 段诊断）。
-4. **跨仓锁定脚本与契约样本联动**：在 `zxq1002/AI-Discussion-Group` 扩展 `scripts/quota-preflight.sh` 支持 `ZHIPU_BALANCE_FILE` 与合成多候选合并测试；在 `AI-SOTA` 升级 `discuss/discussion-group.lock` 并重新生成 `discuss/fixtures/discussion-group/` 契约样本。
+4. **跨仓锁定脚本与契约样本联动**：在 `zxq1002/AI-Discussion-Group` 扩展 `scripts/quota-preflight.sh` 支持 `ZHIPU_BALANCE_FILE`（与既有讨论组统一 `80% / 95%` 阈值，入口捕获后立即清除变量并在原生 CLI 启动前剥离）与 `scripts/council-run.sh`（阶段内消费后清除 `ZHIPU_BALANCE_FILE`）及合成多候选合并测试；在 `AI-SOTA` 升级 `discuss/discussion-group.lock`，同步 `defaultsV2().engine.discussionCommit`、`src/content/group.js`、r4 合成样本/测试，并重新生成 `discuss/fixtures/discussion-group/` 契约样本。
 5. **用量归档与后台动态**：扩展 `claude_usage`、`account_change`、`record_stage_usage` 支持 `provider: "zhipu"` 前后窗口快照、窗口重置/不可比处理与中文摘要。
 6. **部署合并、测试、文档与版本号**：同步更新 `deploy/deploy.sh` 与 `deploy/discuss-setup.sh` 的 `official_endpoints`；验证登录检查不误报；补齐单元/集成/契约/部署测试、相关文档、`CHANGELOG.md`、`README.md` 与项目/执行器版本号（代码实施 PR 完成，本方案 PR 不改代码与版本）。
 
@@ -73,9 +73,10 @@
 
 ### 3.3 安全边界与硬不变量
 
-1. **UID 凭据隔离**：长期凭据只存在于 `aidg-worker` 可读介质（`/etc/ai-sota-routes.secrets.json` 权限 `0600`、systemd credential 或 `ROUTE_SECRET_CRED_ZHIPU_COMPAT`），模型用户 `aidg` 不可读；模型进程环境变量、CLI 参数、日志、心跳、余额快照、审计、票源账本、站点回执及测试样本中一律禁止出现长期密钥、账号标识、上游原始响应或未清洗错误正文。
-2. **禁止向漂移端点泄露官方凭据**：若宿主机 `/etc/ai-sota-routes.json` 中 `route-zhipu-compat` 的 `endpoint` 被手工修改为非官方地址，部署保留并告警，但站点与执行器均禁止激活、派发或查账，绝不向漂移地址发送 `cred-zhipu-compat`。
-3. **跨仓锁定成对交付**：外部 `AI-Discussion-Group` 的 `scripts/quota-preflight.sh` 改造未合入且 `discuss/discussion-group.lock` 与样本未同步升级前，智谱兼容路由无法通过预检，严禁半成品上线。
+1. **UID 凭据隔离与错误响应隔离**：长期凭据只存在于 `aidg-worker` 可读介质（按既有加载优先级：systemd `CREDENTIALS_DIRECTORY` → `/etc/ai-sota-routes.secrets.json` 权限 `0600` → `ROUTE_SECRET_CRED_ZHIPU_COMPAT`），模型用户 `aidg` 不可读；模型进程环境变量、CLI 参数、日志、心跳、余额快照、审计、票源账本、站点回执及测试样本中一律禁止出现长期密钥、账号标识、上游原始响应或未清洗错误正文。`LoopbackProxy` 在智谱路由遇到上游 HTTP 错误或异常时强制走错误响应白名单，禁止向模型进程透传原始错误正文或异常字符串。
+2. **禁止向漂移端点泄露官方凭据**：若宿主机 `/etc/ai-sota-routes.json` 中 `route-zhipu-compat` 的 `endpoint` 被手工修改为非官方地址，部署保留并告警；站点仅对实际引用该漂移路由的配置拒绝保存/激活/刷新并在设置页禁用该选项（不影响其他无关路由），执行器仅对该路由 fail-closed，绝不向漂移地址发送 `cred-zhipu-compat`。
+3. **跨仓锁定成对交付**：外部 `AI-Discussion-Group` 的 `scripts/quota-preflight.sh` 与 `scripts/council-run.sh` 改造未合入且 `discuss/discussion-group.lock` 与样本未同步升级前，智谱兼容路由无法通过预检，严禁半成品上线。
+4. **原生子进程余额环境变量隔离**：`ZHIPU_BALANCE_FILE` 仅在预检脚本的智谱兼容分支局部读取，在启动任何原生 CLI（`codex`/`agy`/`opencode`/原生 `claude`）或阶段内原生席位编排子进程前必须彻底清除，禁止跨账户透传。
 
 ---
 
@@ -88,22 +89,25 @@
 | 仓库相对路径 | 状态 | 关键函数 / 路由 / 配置项 | 对应测试文件 |
 |---|---|---|---|
 | `discuss/claude-routes.default.json` | 已有修改 | 新增随包默认路由 `route-zhipu-compat`（显式模型清单，无 `*`） | `test/discussion-models.test.js`、`discuss/test_worker.py` |
-| `src/services/discussion-models.js` | 已有修改 | `loadRegisteredRoutes`、`normalizeOfficialEndpoint`（拟新增）、`isDriftedOfficialRoute`（拟新增）、`validateCompatibleRoutes`、`checkModelConfigV2`、`verifyCandidate` | `test/discussion-models.test.js`、`test/worker-preflight.test.js` |
-| `src/services/worker-preflight.js` | 已有修改 | `currentDiscussion`、`compactWorkerPreflight`（核对 8 行/4 行裁剪优先级与漂移阻断） | `test/worker-preflight.test.js` |
-| `src/views/discussion-models.js` | 已有核对 | `discussionModelsBlock`（自动展示下拉/datalist/账号区，无需改动，补渲染断言） | `test/discussion-models.test.js` |
-| `discuss/model_capabilities.py` | 已有修改 | `probe`（兼容路由无代理/无令牌时明确失败，禁止回退直注长期密钥）、`validate`、`load_route_secret` | `discuss/test_model_capabilities.py` |
-| `discuss/worker.py` | 已有修改 | `VERSION`、`OFFICIAL_ZHIPU_ENDPOINT` / `ZHIPU_USAGE_URL`（拟新增）、`is_official_zhipu_route`（拟新增）、`get_active_zhipu_route`（拟新增）、`fetch_zhipu_balance` / `parse_zhipu_balance` / `sanitize_zhipu_balance_snapshot`（拟新增）、`claude_route_runtime`、`LoopbackProxy`、`get_route_by_id`、`process_model_job`、`preflight_failure_category`、`_PREFLIGHT_SANITIZE_EXEC`、`_balance_fingerprint`、`_interpretation_balance_payload`、`_balance_exhausted`、`run_interpretation_preflight`、`run_preflight`、`run_claude`、`claude_usage`、`parse_zhipu_usage`（拟新增）、`account_change`、`record_stage_usage` | `discuss/test_worker.py`、`discuss/test_model_capabilities.py`、`discuss/test_discussion_compat.py`、`test/worker.test.js` |
-| `discuss/discussion-group.lock` | 已有修改 | 升级 `DISCUSSION_COMMIT` 与 `DISCUSSION_VERIFIED_AT` 至已验证提交 | `discuss/test_discussion_compat.py` |
-| `discuss/fixtures/discussion-group/` | 已有更新+新增 | 重新生成全部契约样本并新增智谱兼容场景样本（正常、高使用率、耗尽/限流、认证失败、未知、混合、多候选合成） | `discuss/test_discussion_compat.py` |
-| `deploy/deploy.sh` | 已有修改 | `/etc/ai-sota-routes.json` 合并段 `official_endpoints` 登记 `route-zhipu-compat` | `test/deploy.test.js` |
+| `src/services/discussion-models.js` | 已有修改 | `loadRegisteredRoutes`、`normalizeOfficialEndpoint`（拟新增）、`isDriftedOfficialRoute`（拟新增）、`validateCompatibleRoutes`（仅规范化并标记 `endpointDrifted`，不全局抛错）、`defaultsV2`（同步 `engine.discussionCommit`）、`resolveInterpretationRunners`/`buildRunnerBinding`（引用漂移路由时禁用）、`checkModelConfigV2`、`verifyCandidate` | `test/discussion-models.test.js`、`test/worker-preflight.test.js`、`test/version.test.js` |
+| `src/services/worker-preflight.js` | 已有修改 | `currentDiscussion`（仅在当前生效配置实际引用漂移 `route-zhipu-compat` 时返回 `null`）、`compactWorkerPreflight`（核对 8 行/4 行裁剪优先级） | `test/worker-preflight.test.js` |
+| `src/views/discussion-models.js` | 已有修改 | `discussionModelsBlock`（正常路由自动展示下拉/datalist/账号区；`endpointDrifted === true` 的 `route-zhipu-compat` 选项渲染为 `disabled` 并展示漂移告警条，确保管理员可切回其他路由） | `test/discussion-models.test.js` |
+| `src/content/group.js` | 已有修改 | 顶部注释与 `GROUP.source` 同步新锁定提交 7 位短 SHA 与校验日期 | `test/version.test.js`、`test/views.test.js` |
+| `discuss/model_capabilities.py` | 已有修改 | `probe`（兼容路由无代理/无令牌时明确失败，禁止回退直注长期密钥）、`validate`、`load_route_secret`（保持既有优先级不变） | `discuss/test_model_capabilities.py` |
+| `discuss/worker.py` | 已有修改 | `VERSION`、`OFFICIAL_ZHIPU_ENDPOINT` / `ZHIPU_USAGE_URL`（拟新增）、`load_route_secret`（复用既有优先级不改顺序）、`is_official_zhipu_route`（拟新增）、`get_active_zhipu_route`（拟新增）、`fetch_zhipu_balance` / `parse_zhipu_balance` / `sanitize_zhipu_balance_snapshot`（拟新增）、`claude_route_runtime`、`LoopbackProxy`（智谱路由错误响应白名单隔离）、`CouncilDispatch`（席位子进程环境排除 `ZHIPU_BALANCE_FILE`）、`get_route_by_id`、`process_model_job`、`preflight_failure_category`、`_PREFLIGHT_SANITIZE_EXEC`、`_balance_fingerprint`、`_interpretation_balance_payload`、`_balance_exhausted`、`run_interpretation_preflight`、`run_preflight`、`run_claude`、`run_review`（终审子进程环境排除 `ZHIPU_BALANCE_FILE`）、`claude_usage`、`parse_zhipu_usage`（拟新增）、`account_change`、`record_stage_usage` | `discuss/test_worker.py`、`discuss/test_model_capabilities.py`、`discuss/test_discussion_compat.py`、`test/worker.test.js` |
+| `discuss/discussion-group.lock` | 已有修改 | 升级 `DISCUSSION_COMMIT` 与 `DISCUSSION_VERIFIED_AT` 至已验证提交 | `discuss/test_discussion_compat.py`、`test/version.test.js` |
+| `discuss/fixtures/discussion-group/` | 已有更新+新增 | 重新生成全部契约样本并新增智谱兼容场景样本（正常、高使用率、阈值阻断、耗尽/限流、认证失败、未知、混合、多候选合成） | `discuss/test_discussion_compat.py` |
+| `test/fixtures/r4-tracking-metrics.json`、`test/fixtures/r4-auto-revision.json`、`discuss/test_r4_tracking.py`、`test/r4-tmp.test.js` | 已有修改 | 同步更新硬编码的锁定提交 SHA（`commit`、`ContractPinTests`、`fx.commit`） | `discuss/test_r4_tracking.py`、`test/r4-tmp.test.js` |
+| `deploy/deploy.sh` | 已有修改 | `/etc/ai-sota-routes.json` 合并段 `official_endpoints` 登记 `route-zhipu-compat`（不修改既有回滚守卫） | `test/deploy.test.js` |
 | `deploy/discuss-setup.sh` | 已有修改 | `/etc/ai-sota-routes.json` 合并段 `official_endpoints` 登记 `route-zhipu-compat`；核对登录检查与 `0600 aidg-worker` 凭据权限 | `test/deploy.test.js` |
-| `docs/discussion-worker.md`、`docs/discussion-model-settings.md`、`docs/deployment.md`、`README.md`、`CHANGELOG.md`、`package.json`、`package-lock.json` | 已有修改（代码阶段） | 智谱兼容路由配置、预检、用量归档、单路由与异构治理说明、版本基线同步（`v1.91.0 -> v1.92.0`，worker `1.22.0 -> 1.23.0`） | `scripts/check-pre-merge.mjs`（CI 自检） |
+| `docs/discussion-worker.md`、`docs/discussion-model-settings.md`、`docs/deployment.md`、`README.md`、`CHANGELOG.md`、`package.json`、`package-lock.json` | 已有修改（代码阶段） | 智谱兼容路由配置、预检、用量归档、单路由与异构治理说明、锁提交说明与版本基线同步（`v1.91.0 -> v1.92.0`，worker `1.22.0 -> 1.23.0`） | `scripts/check-pre-merge.mjs`（CI 自检） |
 
 #### B. 外部联动仓库（`zxq1002/AI-Discussion-Group`）
 
 | 仓库相对路径 | 状态 | 关键脚本 / 函数 | 对应测试文件 |
 |---|---|---|---|
-| `scripts/quota-preflight.sh` | 已有修改 | 新增 `ZHIPU_BALANCE_FILE` 读取、智谱 5 小时/周窗口解析与风险定级、与 DeepSeek/OpenCode 兼容候选按最高等级合并及固定文案输出 | 该仓库对应 preflight 单元测试（新增/扩展），并经 `AI-SOTA` `DISCUSSION_GROUP_DIR` 实时回归校验 |
+| `scripts/quota-preflight.sh` | 已有修改 | 新增 `ZHIPU_BALANCE_FILE` 局部读取（入口捕获后立即 `unset`，启动原生 CLI 前显式 `env -u ZHIPU_BALANCE_FILE`）、智谱 5 小时/周窗口解析与统一 `80% / 95%` 阈值定级、与 DeepSeek/OpenCode 兼容候选按最高等级合并及固定文案输出 | 该仓库对应 preflight 单元测试（新增/扩展），并经 `AI-SOTA` `DISCUSSION_GROUP_DIR` 实时回归校验 |
+| `scripts/council-run.sh` | 已有修改 | 阶段内调用 `quota-preflight.sh` 时仅局部传入 `ZHIPU_BALANCE_FILE`，并在启动席位编排或任何原生席位子进程前执行 `unset ZHIPU_BALANCE_FILE` | 该仓库对应预检/编排单元测试及 `AI-SOTA` 替身子进程环境断言 |
 
 ---
 
@@ -144,10 +148,10 @@
 2. 路由级 `route.originVendor === "zhipu"`；
 3. 规范化后的 `route.endpoint === "https://open.bigmodel.cn/api/anthropic"`。
 
-**同 ID 端点漂移失败路径**：
+**同 ID 端点漂移失败路径（局部标记、按引用精准拦截）**：
 - **部署阶段**：`deploy/deploy.sh` 与 `deploy/discuss-setup.sh` 保留 `/etc/ai-sota-routes.json` 中的自定义端点并输出漂移告警，不覆盖运维改动；
-- **站点侧**：`validateCompatibleRoutes()`、`checkModelConfigV2()` 与 `worker-preflight.js` 的 `currentDiscussion()` 检测到 `route-zhipu-compat` 端点与官方规范值不一致时，明确拒绝保存、激活及发起讨论手工刷新（报错指出官方路由端点已漂移）；
-- **执行器侧**：`get_route_by_id()`、`process_model_job()`、`LoopbackProxy` 与 `get_active_zhipu_route()` 检测到 `route-zhipu-compat` 端点漂移时，拒绝派发请求、拒绝读取或发送 `cred-zhipu-compat`、拒绝冒用官方用量查询（fail-closed）；
+- **站点侧（不使整表失效）**：`validateCompatibleRoutes()` 对 `route-zhipu-compat` 仅做端点规范化并在漂移时附加非破坏性标记 `endpointDrifted: true`（**绝不因单条路由漂移抛错使整张路由表失效**，且不改变未漂移路由的 `canonicalizeConfig` 摘要）；因此 `info()`、`defaultsV2()` 以及使用 `native`、`route-deepseek-compat`、`route-opencode-compat` 的读取、保存、重置与手工刷新均完全正常。`checkModelConfigV2()`、`resolveInterpretationRunners()`/`buildRunnerBinding()` 与 `worker-preflight.js` 的 `currentDiscussion()` 仅在当前配置实际引用漂移的 `route-zhipu-compat` 时拒绝保存、激活、启用或发起讨论手工刷新（报错指出官方路由端点已漂移）；后台 `src/views/discussion-models.js` 将漂移的 `route-zhipu-compat` 选项渲染为 `disabled` 并保留告警条，保障管理员随时切回其他路由；
+- **执行器侧**：`get_route_by_id()`、`process_model_job()`、`LoopbackProxy`、`get_active_zhipu_route()` 与 `claude_usage()` 仅对引用漂移 `route-zhipu-compat` 的请求 fail-closed，拒绝派发请求、拒绝读取或向漂移地址发送 `cred-zhipu-compat`、拒绝冒用官方用量查询；
 - **测试隔离**：自动化测试通过受控本地 HTTP 服务运行，仅允许在测试环境通过显式测试补丁/钩子覆写端点与用量 URL 常量，不放宽生产环境的端点与协议校验。
 - **私有路由不受影响**：运维以自定义路由 ID（非 `route-zhipu-compat`）登记的私有路由沿用既有治理规则不变。
 
@@ -158,22 +162,27 @@
 - 核验席（`verifier`）选用 `route-zhipu-compat`（来源 `zhipu:glm`）时，`checkModelConfigV2` 自动产出 `votingPolicy = "ordinary_required"`；
 - 独立终审（`final-review`）继续强制 `runnerType === "codex"` 且来源为 `openai:gpt`；
 - 投票席位双异构守卫（至少 2 个厂商、2 个模型家族）及质疑席（`skeptic`）与核验席（`verifier`）厂商/家族互斥不变；
-- 后台 `src/views/discussion-models.js` 自动从 `registeredRoutes` 渲染下拉选项、`<datalist>`（不含 `*`）与非 native 路由账号区说明，无需前端代码改动。
+- 后台 `src/views/discussion-models.js` 对正常路由自动从 `registeredRoutes` 渲染下拉选项、`<datalist>`（不含 `*`）与非 native 路由账号区说明，仅补充 `endpointDrifted` 路由禁用项与告警条展示。
 
 ---
 
 ### 4.3 凭据隔离、保存校验无回退与回环派发票源
 
-1. **凭据加载优先级（仅调度器侧）**：
-   - 复用 `load_route_secret("cred-zhipu-compat", "route-zhipu-compat")` 既有优先级：`/etc/ai-sota-routes.secrets.json`（属主 `aidg-worker`、权限 `0600`）→ systemd `CREDENTIALS_DIRECTORY/cred-zhipu-compat` → 环境变量 `ROUTE_SECRET_CRED_ZHIPU_COMPAT`。
+1. **凭据加载优先级（仅调度器侧，复用既有顺序）**：
+   - 严格沿用现有代码实现顺序（`discuss/worker.py:164-201`、`discuss/model_capabilities.py:754-794`）：**① systemd `CREDENTIALS_DIRECTORY/<ref>` → ② 受保护 `/etc/ai-sota-routes.secrets.json`（含 `CLAUDE_ROUTES_SECRETS_FILE`/`WORKER_ROUTE_CREDENTIALS_FILE`，属主 `aidg-worker`、权限不宽于 `0600`）→ ③ 环境变量 `ROUTE_SECRET_CRED_ZHIPU_COMPAT`**（同一来源内 `credentialRef` 优先于 `routeId`）。
+   - **不修改通用加载器优先级**：避免多来源同时配置不同账户时改变已有路由的实际扣费账户。
+   - **四路径单点一致解析**：保存校验（经 `process_model_job` 局部 `LoopbackProxy`）、三路径预检（`fetch_zhipu_balance`）、运行时回环代理派发（`LoopbackProxy`）与用量归档（`claude_usage`）统一复用调度器侧 `worker.load_route_secret("cred-zhipu-compat", "route-zhipu-compat")`，保证同一环境下四条链路命中同一扣费账户。
    - **明确禁止**：不新增 `ZHIPU_API_KEY` 等专用环境变量；不读取模型侧 `agent.env`；不读取或复用原生 OpenCode 登录凭据（`opencode auth export`）。
-   - 凭据文件权限非 `0600`、属主异常、不可读或密钥为空时，调度器明确失败（保存校验标 `unauthenticated`，预检标认证受阻），不静默放行。
+   - 高优先级 systemd 凭据不存在且 secrets JSON 权限非 `0600`、属主异常、不可读或最终密钥为空时，调度器明确失败（保存校验标 `unauthenticated`，预检标认证受阻），不静默放行。
 2. **保存校验禁止直注长期密钥回退（关键安全补齐）**：
    - 现状 `discuss/model_capabilities.py` 的 `probe()` 在 `proxy_base` 或 `proxy_token` 缺失时存在回退分支，会直接读取 `load_route_credentials()` 并将长期密钥写入子进程 `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN`。
    - 改造为：对于非原生 Claude 兼容路由，`probe()` 强制要求有效的 `proxy_base` 与 `proxy_token`；任一缺失或代理未就绪时立即返回失败（`status: "failed", method: "probe", reason: "unavailable"` 或 `"unauthenticated"`），**彻底禁止**回退读取或向模型子进程注入长期密钥。
    - 保存校验阶段兼容路由继续强制走真实短请求 `probe`（不允许目录短路），且由 `process_model_job()` 在调度器侧拉起局部 `LoopbackProxy` 并校验票源证据。
-3. **回环代理与票源证明**：
-   - `LoopbackProxy` 复用既有兼容路由派发链路：仅放行白名单路径、拒绝 HTTP 重定向（`NoRedirectHandler`）、强制 HTTPS（受控本地测试除外）、按映射改写请求体 `model` 字段、向上游注入长期凭据（请求头认证形态以维护者预核验实测为准，当前代理同时支持 `x-api-key` 与 `Authorization: Bearer`，若实测表明智谱端点存在双头冲突则按实测裁剪）、解析 JSON/SSE 响应中的 `model` 字段并核对 `actualModel == expectedModel`。
+3. **回环代理、票源证明与智谱错误响应白名单**：
+   - `LoopbackProxy` 复用既有兼容路由派发链路：仅放行白名单路径、拒绝 HTTP 重定向（`NoRedirectHandler`）、强制 HTTPS（受控本地测试除外）、按映射改写请求体 `model` 字段、向上游注入长期凭据（请求头认证形态以维护者预核验实测为准，当前代理同时支持 `x-api-key` 与 `Authorization: Bearer`，若实测表明智谱端点存在双头冲突则按实测裁剪）、正常 2xx JSON/SSE 响应按 Anthropic 协议传输并校验 `actualModel == expectedModel`。
+   - **智谱路由错误响应隔离白名单（覆盖保存 probe 与运行时派发）**：
+     - 当 `is_official_zhipu_route(route)` 触发 `urllib.error.HTTPError` 时，禁止将上游原始错误正文或任意上游响应头写回模型连接；仅提取 HTTP 状态码与严格白名单内的脱敏智谱数字业务码（`1001`、`1113`、`1302`、`1308`、`1310`、`1313`、`1316`–`1321`，严禁复制上游 `message` 或原文），返回固定 Anthropic 错误 JSON（仅含固定 `error.type`、固定错误分类与可选白名单业务码）及最小安全头（`Content-Type`、`Content-Length`、`x-correlation-id`）；
+     - 触发其他 `Exception`（重定向拒绝、超时、网络/TLS 异常等）时，禁止将 `str(e)` 拼入响应消息，统一返回 HTTP 502 与按异常类型归一的固定分类消息；代理日志与私有账本同样不记录上游原始错误正文或敏感片段。
    - 票源账本记录 `routeId`、`routeRevision`、`requestModel`、`expectedModel`、`actualModel`、`modelVerified`、`canonicalOriginKey`（`zhipu:glm`）与 `responseSha256`。映射缺失、上游响应 `model` 不符、或票源证据缺失时，席位调用与保存校验均必须失败。
 4. **模型 ID、`[1m]` 后缀与上下文窗口策略**：
    - 站点模型 ID 保持无后缀规范（不放宽 `identifier` 正则 `^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,79}$`）。
@@ -195,18 +204,21 @@
 
 #### 4.4.2 响应解析与状态映射表
 
-按以下严格顺序判定（先校验传输与协议状态，再校验业务 `code`/`success`，最后提取窗口）：
+按以下严格顺序判定（先校验传输与协议状态，再校验业务 `code`/`success`，最后提取窗口；高使用率阈值冻结为现有讨论组统一口径 `已用 ≥80% 提示风险，≥95% 不建议开始`）：
 
 | 条件 | 内部 `status` | 讨论阶段预检定级 | 翻译解读定向预检结果 | 说明 |
 |---|---|---|---|---|
 | 凭据缺失 / 不可读 / 权限异常 | `auth`（`code="missing_credential"`） | `level 2`（`⛔ 不可用`，认证/环境受阻） | 拒绝放行（认证受阻） | 不可静默降级为未知 |
 | HTTP `401`/`403`，或 HTTP 200 JSON 中 `code in (401, 403, 1001)` | `auth` | `level 2`（`⛔ 不可用`，认证/环境受阻） | 拒绝放行（认证受阻） | 必须先于 `data.limits` 校验，覆盖 #228 HTTP 200 + `code=401` 实测特征 |
-| HTTP `402`/`429`，或 HTTP 200 JSON 中明确限流/配额耗尽业务码（`1113`、`1302`、`1308`、`1310`、`1313`、`1316`–`1321`） | `rate_limited` | `level 2`（`⛔ 不可用`，额度受阻） | 拒绝放行（额度受阻） | 进入额度等待/恢复逻辑 |
+| HTTP `402`/`429`，或 HTTP 200 JSON 中明确限流/配额耗尽业务码（`1113`、`1302`、`1308`、`1310`、`1313`、`1316`–`1321`） | `rate_limited` | `level 2`（`⛔ 不可用`，额度受阻） | 拒绝放行（额度受阻） | 明确限流，进入额度等待/恢复逻辑 |
 | 其他非 200、重定向、超时、超 1 MiB、非 JSON、非对象、`success is not True` 或 `code != 200` | `unknown` | `level 1`（`⚠️ 有风险`，额度未知） | 拒绝放行（拒绝未知） | 讨论阶段沿用现有风险继续策略；翻译解读不得放行 |
 | `data.limits` 非列表、为空，或过滤后无任何有效 `CREDIT_LIMIT` 窗口 | `unknown` | `level 1`（`⚠️ 有风险`，额度未知） | 拒绝放行（拒绝未知） | 不得伪造 0% 或默认窗口 |
 | 至少 1 个有效 `CREDIT_LIMIT` 窗口，且任一有效窗口 `used_percent >= 100` | `exhausted` | `level 2`（`⛔ 不可用`，额度受阻） | 拒绝放行（额度受阻） | 明确耗尽 |
-| 至少 1 个有效 `CREDIT_LIMIT` 窗口，最大 `80 <= used_percent < 100` | `warning` | `level 1`（`⚠️ 有风险`，高使用率预警） | 放行并附高使用率明细 | 沿用现有 `provider_usage_view` 高使用率口径，**不凭高使用率推断限流** |
+| 至少 1 个有效 `CREDIT_LIMIT` 窗口，最大 `95 <= used_percent < 100` | `quota_blocked` | `level 2`（`⛔ 不可用`，额度受阻） | 拒绝放行（额度受阻） | 触发讨论组 `≥95%` 阻断阈值；**不据此推断上游已返回限流错误码** |
+| 至少 1 个有效 `CREDIT_LIMIT` 窗口，最大 `80 <= used_percent < 95` | `warning` | `level 1`（`⚠️ 有风险`，高使用率预警） | 放行并附高使用率明细 | 沿用讨论组 `≥80%` 预警口径；**不凭高使用率推断限流** |
 | 至少 1 个有效 `CREDIT_LIMIT` 窗口，全部 `0 <= used_percent < 80` | `ok` | `level 0`（`✅ 可用`） | 放行 | 单窗口或双窗口均独立有效 |
+
+边界值速查（跨仓脚本与 worker 严格一致）：`79.99% → level 0 (ok)`、`80% → level 1 (warning)`、`94.99% → level 1 (warning)`、`95% → level 2 (quota_blocked，不推断限流)`、`99.99% → level 2 (quota_blocked，不推断限流)`、`100% → level 2 (exhausted)`。
 
 **窗口提取规则**：
 - 仅接受 `type == "CREDIT_LIMIT"`，显式丢弃 `TIME_LIMIT` 及其他类型；
@@ -255,7 +267,7 @@
    - 沿用 120 秒总预算、租约截止与取消信号；查账命中 `zhipu_route` 时注入 `ZHIPU_BALANCE_FILE` 并解析输出；失败/取消时清理随机快照文件。
 2. **翻译解读单 Runner 定向预检**（`run_interpretation_preflight`、含后台手工刷新）：
    - `_interpretation_balance_payload()` 优先以 `is_official_zhipu_route(route)` 识别 `kind = "zhipu"`（防止被宽泛关键字误判，且对漂移 `route-zhipu-compat` 明确抛错）；
-   - `_balance_exhausted("zhipu", payload, strict=...)`：`status == "auth"` 按认证受阻失败；`status in ("exhausted", "rate_limited")` 判额度耗尽阻断；`status in ("ok", "warning")` 且存在至少 1 个有效窗口才允许继续；`unknown`/空结构在 `strict=True` 抛错拒绝、非严格模式下阻断；
+   - `_balance_exhausted("zhipu", payload, strict=...)`：`status == "auth"` 按认证受阻失败；`status in ("quota_blocked", "exhausted", "rate_limited")`（任一有效窗口 `used_percent >= 95` 或显式限流）判额度受阻拒绝放行；`status in ("ok", "warning")`（全部有效窗口 `< 95` 且至少 1 个有效窗口）才允许继续；`unknown`/空结构在 `strict=True` 抛错拒绝、非严格模式下阻断；
    - `env_name` 映射补齐 `"zhipu": "ZHIPU_BALANCE_FILE"`；
    - 来源一致性与指纹校验（`_balance_fingerprint("zhipu", payload)`）：要求脚本输出精确包含 `数据来源：智谱官方用量 API（实时，不消耗额度）` 以及与快照窗口数值完全一致的窗口摘要行（如 `5 小时窗口：已用 32.5%（剩余 67.5%）...`、`周窗口：已用 18%（剩余 82%）...`），彻底消除翻译解读对合法智谱余额的「额度未知」误拒，同时继续拦截伪造/未知/不一致输出。
 3. **`PREFLIGHT_SCOPED=1` 自动阶段预检**（含仅含兼容路由的阶段）：
@@ -265,23 +277,34 @@
 
 #### 4.5.3 混合场景隔离与回执裁剪保真
 
-- **账户与文件隔离**：智谱兼容 Claude 席位与原生 Codex、OpenCode Go 或原生 `zhipuai-coding-plan` 共存时，主预检仅向 Claude 兼容分支注入 `ZHIPU_BALANCE_FILE`；原生 OpenCode 席位继续走独立的逐席 `auth export` / 定向短请求路径，绝不接收 `ZHIPU_BALANCE_FILE` 或兼容路由密钥。OpenCode Go 映射 GLM（`route-opencode-compat`）因不满足 `is_official_zhipu_route` 三元核对，继续只查 OpenCode Go 账户。
+- **四层可执行余额文件隔离边界**（确保原生 Codex、Antigravity、OpenCode 等子进程在首次预检、手工刷新、阶段内再次预检及席位派发中均绝不继承 `ZHIPU_BALANCE_FILE`）：
+  1. **主预检脚本内边界（`scripts/quota-preflight.sh`）**：智谱兼容 Claude 与原生 Codex/AGY 共用主脚本调用时，脚本入口先将 `ZHIPU_BALANCE_FILE` 读入局部变量并立即 `unset ZHIPU_BALANCE_FILE`，并在拉起任何原生 CLI 子进程前显式 `env -u ZHIPU_BALANCE_FILE`；
+  2. **原生 OpenCode 拆分路径（`discuss/worker.py`）**：`probe_opencode_seat`、`manual_preflight_with_opencode_seats`、`check_opencode_seats_outside_route` 保持拆出，不传入 `ZHIPU_BALANCE_FILE` 且经 `interpretation_agent_command` 环境白名单隔离；
+  3. **阶段内重预检与席位编排边界（`scripts/council-run.sh`）**：`run_claude()` 经 `extra_settings_env` 向阶段宿主透传 `active_zhipu_balance_file` 时，`council-run.sh` 仅在调用 `quota-preflight.sh` 子命令时局部传入该变量，并在进入席位编排或启动任何原生席位子进程前 `unset ZHIPU_BALANCE_FILE`；
+  4. **调度器受控派发与终审边界（`discuss/worker.py`）**：`CouncilDispatch` 派发任意席位子进程及 `run_review()` 派发 Codex 终审所使用的子进程环境均显式排除 `ZHIPU_BALANCE_FILE`。
+- **账户归属隔离**：OpenCode Go 映射 GLM（`route-opencode-compat`）因不满足 `is_official_zhipu_route` 三元核对，继续只查 OpenCode Go 账户；原生 `zhipuai-coding-plan` 席位继续走逐席 `auth export` / 定向短请求规则。
 - **最高风险合并与行预算**：混合结果按现有最高风险等级合并（`2 > 1 > 0`）。核验 `worker.py` 的 `merge_preflight_snapshot`（8 行预算）与 `src/services/worker-preflight.js` 的 `compactWorkerPreflight` / `boundResult`（每 Provider 8 行 / 手工回执 4 行与 1,500 字节预算）在混合场景下的保留顺序：**失败/阻断原因优先 → Provider 摘要与来源行 → 可用席位合并行**，确保截断后关键故障分类与智谱官方用量摘要不丢失。
 
 ---
 
 ### 4.6 外部讨论组锁定脚本联动（`AI-Discussion-Group`）
 
-1. **脚本扩展（`scripts/quota-preflight.sh`）**：
-   - 在兼容路由分支新增 `ZHIPU_BALANCE_FILE` 处理：读取脱敏 JSON 快照，解析 `status` 与 `windows`（`rolling_5h`、`weekly`），按 §4.4.2 完全一致的阈值定级（`auth` → level 2、`rate_limited`/`exhausted` → level 2、`warning` ≥80% → level 1、`ok` → level 0、`unknown`/解析失败/无有效窗口 → level 1 并标记额度未知）。
+1. **脚本扩展（`scripts/quota-preflight.sh` 与 `scripts/council-run.sh`）**：
+   - 在兼容路由分支新增 `ZHIPU_BALANCE_FILE` 处理：入口先将路径读入局部变量并立即 `unset ZHIPU_BALANCE_FILE`，拉起任何原生 CLI 子进程前显式 `env -u ZHIPU_BALANCE_FILE`；读取脱敏 JSON 快照，解析 `status` 与 `windows`（`rolling_5h`、`weekly`），按 §4.4.2 冻结的 `80% / 95%` 阈值定级（`auth` → level 2、`rate_limited`/`exhausted` → level 2、`79.99%` → level 0、`80%`/`94.99%` → level 1、`95%`/`99.99%` → level 2 阈值阻断且不推断限流、`100%` → level 2 明确耗尽、`unknown`/解析失败/无有效窗口 → level 1 并标记额度未知），与脚本头部声明完全一致。
+   - `scripts/council-run.sh` 在阶段内调用 `quota-preflight.sh` 时仅局部传入 `ZHIPU_BALANCE_FILE`，进入席位编排或启动任何原生席位子进程前 `unset ZHIPU_BALANCE_FILE`。
    - 固定输出明细：
      - `数据来源：智谱官方用量 API（实时，不消耗额度）`
      - 各有效窗口行含已用/剩余百分比、状态图标（`✅`/`⚠️`/`⛔`）与格式化重置时间（仅当 `next_reset_at` 存在时输出；缺省时显式输出「未提供重置时间」，不伪造时间），确保 `worker.py` 的 `_balance_fingerprint` 与 `preflight_resume_at` 可确定性解析。
    - **合成多候选回归**：脚本支持同时提供多个兼容路由余额文件（如 `DEEPSEEK_BALANCE_FILE` + `OPENCODE_BALANCE_FILE` + `ZHIPU_BALANCE_FILE`）时按最高风险等级合并输出（仅作为脚本自身健壮性回归测试，站点仍严格限制同配置单路由）。
-   - 在 `AI-Discussion-Group` 新增对应脚本单元测试覆盖全部智谱状态与多候选合并。
-2. **本仓锁提交与样本同步**：
-   - 外部 PR 合并后，将 `discuss/discussion-group.lock` 更新至新验证提交 SHA 与日期；
-   - 运行 `python3 discuss/test_discussion_compat.py --regenerate <AI-Discussion-Group目录>` 重新生成 `discuss/fixtures/discussion-group/` 全部样本，并新增智谱兼容场景样本与回归断言；逐项复核样本 diff，确认无旧「额度未知」残余。
+   - 在 `AI-Discussion-Group` 新增对应脚本单元测试覆盖全部智谱状态、边界阈值、原生子进程环境剥离与多候选合并。
+2. **本仓锁提交与全量关联同步**：
+   - 外部 PR-1 合并后，在本仓同一原子交付 PR-2 中同步更新以下全部文件与断言：
+     - `discuss/discussion-group.lock`（更新至新验证 40 位提交 SHA 与日期）；
+     - `discuss/fixtures/discussion-group/`（运行 `python3 discuss/test_discussion_compat.py --regenerate <AI-Discussion-Group目录>` 全量重生成并新增智谱兼容场景样本，复核 diff 确认无旧「额度未知」残余）；
+     - `src/services/discussion-models.js` 的 `defaultsV2().engine.discussionCommit`；
+     - `src/content/group.js` 顶部注释与 `GROUP.source` 的 7 位短提交号和校验日期；
+     - `discuss/test_r4_tracking.py`（`ContractPinTests`）、`test/fixtures/r4-tracking-metrics.json`、`test/fixtures/r4-auto-revision.json`、`test/r4-tmp.test.js` 中硬编码的锁定提交 SHA；
+     - `docs/` 中引用当前锁定提交/日期的说明段落。
 
 ---
 
@@ -326,15 +349,15 @@
 | Issue 验收项 | 覆盖范围与断言要点 | 目标测试文件 |
 |---|---|---|
 | 1. 路由登记、保存校验与来源治理 | `route-zhipu-compat` 登记加载、后台下拉与 datalist 渲染（无 `*`）；未登记路由/未映射模型/非 `approved-route`/同配置混用多 Claude 路由均被拒；核验席 `zhipu:glm` 得 `votingPolicy=ordinary_required`；终审仍限 `codex` + `openai:gpt`；异构守卫与法定人数不变；兼容路由保存校验强制短请求 probe 不走目录短路 | `test/discussion-models.test.js`、`discuss/test_model_capabilities.py` |
-| 2. 凭据隔离与保存校验无回退 | 仅按 secrets JSON → systemd cred → `ROUTE_SECRET_CRED_ZHIPU_COMPAT` 加载，不读 `agent.env`/OpenCode 凭据/未声明 env；缺失/不可读/权限非 0600 时明确失败；`probe()` 无 `proxy_base` 或无 `proxy_token` 时直接失败，禁止回退向子进程注入长期密钥；会话 env、参数、日志、心跳、快照、审计均不含长期密钥 | `discuss/test_model_capabilities.py`、`discuss/test_worker.py`、`test/worker.test.js` |
+| 2. 凭据隔离、保存校验无回退与代理错误白名单 | 验证既有优先级 **systemd `CREDENTIALS_DIRECTORY` > 受保护 secrets JSON > `ROUTE_SECRET_CRED_ZHIPU_COMPAT`**（含三来源共存、JSON+env 共存、secrets JSON 权限非 `0600` 失败关闭回归），验证保存校验/预检/派发/归档共用同一调度器凭据解析结果；不读 `agent.env`/OpenCode 凭据/未声明 env；`probe()` 无 `proxy_base` 或无 `proxy_token` 时直接失败，禁止回退向子进程注入长期密钥；`LoopbackProxy` 智谱错误响应白名单（合成 HTTP 400/401/429/500 含敏感标记及重定向/网络异常含敏感文本，保存 probe 与运行时双路径均零敏感标记/异常原文泄漏、仅返回固定分类与脱敏业务码，正常 200 JSON/SSE 完整透传）；会话 env、参数、日志、心跳、快照、审计均不含长期密钥 | `discuss/test_model_capabilities.py`、`discuss/test_worker.py`、`test/worker.test.js` |
 | 3. 代理改写与票源证明 | `LoopbackProxy` 按路由映射改写 `model`、拒绝重定向与非白名单路径、校验 JSON/SSE 上游响应 `model`；账本含 `routeId`/`routeRevision`/`requestModel`/`expectedModel`/`actualModel`/`modelVerified`/`canonicalOriginKey`/`responseSha256`；响应模型不符、映射缺失或证据缺失时失败 | `discuss/test_worker.py`、`discuss/test_model_capabilities.py` |
 | 4. `[1m]` 与上下文窗口策略 | 默认无 `[1m]` 后缀、不注入 DeepSeek 压缩/输出环境变量；若实测启用则覆盖 `claude_route_runtime`、宿主预期模型集合与响应核对；DeepSeek/OpenCode 既有路由回归通过 | `discuss/test_worker.py`、`test/discussion-models.test.js` |
-| 5. 智谱用量查询与解析矩阵 | 合成 HTTP 服务全量覆盖：Bearer 单形态校验、`success=false`/`code=401/403/1001`（含 HTTP 200）、HTTP 401/403/402/429、空 `limits`、仅 5 小时窗口、仅周窗口、5 小时+周双窗口、`TIME_LIMIT` 排除、`nextResetTime` 缺省与毫秒转秒、非 JSON、重定向拒绝、慢响应/超时/取消、>1 MiB 上限；验证单有效窗口、高使用率（≥80% 不推断限流）、明确耗尽（≥100%/限流）与未知状态在讨论和翻译解读中的不同判定；错误正文不回显密钥 | `discuss/test_worker.py` |
+| 5. 智谱用量查询与解析矩阵 | 合成 HTTP 服务全量覆盖：Bearer 单形态校验、`success=false`/`code=401/403/1001`（含 HTTP 200）、HTTP 401/403/402/429、空 `limits`、仅 5 小时窗口、仅周窗口、5 小时+周双窗口、`TIME_LIMIT` 排除、`nextResetTime` 缺省与毫秒转秒、非 JSON、重定向拒绝、慢响应/超时/取消、>1 MiB 上限；**全边界阈值断言**：`79.99% → level 0 (ok)`、`80% → level 1 (warning)`、`94.99% → level 1 (warning)`、`95% → level 2 (quota_blocked，不推断限流)`、`99.99% → level 2 (quota_blocked，不推断限流)`、`100% → level 2 (exhausted)`；验证单有效窗口与未知状态在讨论和翻译解读中的不同判定；错误正文不回显密钥 | `discuss/test_worker.py` |
 | 6. 三路径预检、快照清理与指纹一致 | 讨论阶段手工刷新、翻译解读单 Runner 定向预检（含手工刷新）、`PREFLIGHT_SCOPED=1` 自动阶段预检均正确注入 `ZHIPU_BALANCE_FILE` 并解析出 `数据来源：智谱官方用量 API（实时，不消耗额度）` 与窗口明细；成功/失败/取消路径均无随机余额文件残留；阶段内 active 快照正确透传；缺失/未知在翻译解读被拒，合法智谱余额不再被误拒；GLM 业务错误码在 Claude 诊断中正确分类 | `discuss/test_worker.py`、`discuss/test_discussion_compat.py`、`test/worker-preflight.test.js` |
-| 7. 混合场景隔离与裁剪保真 | 智谱兼容 Claude + 原生 Codex / OpenCode Go / 原生 `zhipuai-coding-plan` 混合按最高风险合并，验证原生席位不收到 `ZHIPU_BALANCE_FILE` 与兼容凭据、逐席短请求规则不变；OpenCode Go 映射 GLM 仍只查 Go 账户；脚本合成多候选（DeepSeek+OpenCode+Zhipu）合并回归；验证 worker 8 行限制与站点 `compactWorkerPreflight` 裁剪后仍保留失败分类及智谱 Provider 摘要 | `discuss/test_worker.py`、`discuss/test_discussion_compat.py`、`test/worker-preflight.test.js` |
+| 7. 混合场景隔离与裁剪保真 | 智谱兼容 Claude + 原生 Codex / OpenCode Go / 原生 `zhipuai-coding-plan` 混合按最高风险合并；使用**真实替身子进程（记录收到的 `os.environ` 与 `sys.argv`）**验证主预检原生 `codex`/`agy`、原生 `opencode`、阶段内 `council-run.sh` 再次预检后的席位编排、`CouncilDispatch` 与 Codex 终审均未收到 `ZHIPU_BALANCE_FILE` 或兼容路由长期凭据；逐席短请求规则不变；OpenCode Go 映射 GLM 仍只查 Go 账户；脚本合成多候选（DeepSeek+OpenCode+Zhipu）合并回归；验证 worker 8 行限制与站点 `compactWorkerPreflight` 裁剪后仍保留失败分类及智谱 Provider 摘要 | `discuss/test_worker.py`、`discuss/test_discussion_compat.py`、`test/worker-preflight.test.js` |
 | 8. 用量归档与账号变化 | `claude_usage`/`account_change`/`record_stage_usage` 覆盖：正常递增、单窗口、窗口重置（`next_reset_at` 变更或 `post < pre`，不记负消耗）、不可比/缺失/失败（明确标未知/缺失，不冒充 0%）；原生 Claude/DeepSeek/OpenCode 归档回归不变 | `discuss/test_worker.py` |
-| 9. 锁定脚本与契约样本 | 外部 `AI-Discussion-Group` `scripts/quota-preflight.sh` 单元测试通过；`AI-SOTA` 锁提交与重生成样本完全匹配，`DISCUSSION_GROUP_DIR` 实时脚本测试与离线样本测试均通过 | `discuss/test_discussion_compat.py`、`AI-Discussion-Group` 预检测试 |
-| 10. 部署合并、端点漂移与登录检查 | `deploy/deploy.sh` 与 `deploy/discuss-setup.sh` 合并测试：新增 `route-zhipu-compat`、保留运维自定义端点并告警、不删除私有路由；同 ID 端点漂移时站点拒保存激活、worker 拒派发与查账且不向漂移地址发凭据；登录检查不误报 Claude 官方未登录；无 DB 迁移与接口变更 | `test/deploy.test.js`、`test/discussion-models.test.js`、`discuss/test_worker.py` |
+| 9. 锁定脚本、契约样本与全仓提交对齐 | 外部 `AI-Discussion-Group` `scripts/quota-preflight.sh` 与 `scripts/council-run.sh` 单元测试通过；`AI-SOTA` 锁提交与重生成样本、`defaultsV2().engine.discussionCommit`、`GROUP.source`、r4 合成样本与断言完全匹配，`DISCUSSION_GROUP_DIR` 实时脚本测试、离线样本测试、`test/version.test.js`、`test/views.test.js`、`test/r4-tmp.test.js`、`discuss/test_r4_tracking.py` 与 `node scripts/check-pre-merge.mjs` 均通过 | `discuss/test_discussion_compat.py`、`test/version.test.js`、`test/views.test.js`、`test/r4-tmp.test.js`、`discuss/test_r4_tracking.py`、`AI-Discussion-Group` 预检测试 |
+| 10. 部署合并、局部漂移阻断与登录检查 | `deploy/deploy.sh` 与 `deploy/discuss-setup.sh` 合并测试：新增 `route-zhipu-compat`、保留运维自定义端点并告警、不删除私有路由；同 ID 端点漂移存在时，`info()`、`defaultsV2()`、设置页禁用/告警展示以及无关路由（`native`/DeepSeek/OpenCode）的保存/重置/手工刷新均保持正常，仅引用漂移 `route-zhipu-compat` 的配置被站点与执行器 fail-closed 阻断且绝不向漂移地址发凭据；登录检查不误报 Claude 官方未登录；无 DB 迁移与接口变更 | `test/deploy.test.js`、`test/discussion-models.test.js`、`test/worker-preflight.test.js`、`discuss/test_worker.py` |
 
 CI 运行验证命令（代码阶段）：
 - `npm test`（含 Node 测试及自动调用的 `discuss/test_worker.py`、`discuss/test_model_capabilities.py`、`discuss/test_discussion_compat.py`）
@@ -377,44 +400,45 @@ CI 运行验证命令（代码阶段）：
 | 智谱上游模型名/响应 `model` 字段与请求名存在别名差异 | `LoopbackProxy` 票源核对 `modelVerified=false` 导致保存校验与运行时全部失败 | 部署前人工核验实测流式响应 `model` 字段，仅按实测写入精确 `upstreamModel`，严禁盲猜或放宽核对 |
 | 智谱官方 Anthropic 端点同时收到 `x-api-key` 与 `Authorization: Bearer` 出现冲突 | 代理派发认证失败 | 维护者预核验先行确认；若冲突则按实测为该路由指定单一认证头 |
 | 上游用量接口字段变动或业务错误码变更 | 查账落入 `unknown`，讨论阶段标风险、翻译解读被拒 | 解析严格先验 `code`/`success` 并 fail-closed，不静默放行；异常信息仅含固定分类码便于运维定位 |
-| `AI-Discussion-Group` 锁脚本与 `AI-SOTA` 交付不同步 | 兼容路由被旧脚本判「额度未知」，翻译解读不可用 | 实施顺序强制先合外部仓 PR 并取得验证 SHA，再合本仓锁升级与样本 PR；CI 校验锁与样本一致 |
-| 宿主机 `/etc/ai-sota-routes.json` 同 ID 端点被手工改为第三方反代 | 若不拦阻可能向非官方地址发送官方凭据或冒用官方额度 | 部署保留并告警，站点保存与执行器派发/查账双侧按三元官方身份强制 fail-closed |
+| `AI-Discussion-Group` 锁脚本与 `AI-SOTA` 交付不同步 | 兼容路由被旧脚本判「额度未知」，翻译解读不可用 | 实施顺序强制先合外部仓 PR-1 取得验证 SHA，再在本仓 PR-2 原子合入路由登记、执行器、锁提交、样本、部署与版本 |
+| 宿主机 `/etc/ai-sota-routes.json` 同 ID 端点被手工改为第三方反代 | 若不拦阻可能向非官方地址发送官方凭据或冒用官方额度 | 部署保留并告警，站点仅对引用该漂移路由的配置拒保存/刷新并在设置页禁用该选项（不影响其他无关路由），执行器按三元官方身份 fail-closed |
 | 启用 `route-zhipu-compat` 后同配置误混原生 Claude 或质疑/核验同源 | 配置保存被拒绝，管理员困惑 | 保持既有同路由与异构守卫不放松，在 `docs/discussion-model-settings.md` 明确给出合规搭配示例 |
 
 ### 6.2 回滚边界
 
 - **零数据库迁移**：本需求不涉及任何 SQLite schema 变更或历史数据改写。
-- **配置级即时回滚**：若上线后发现智谱端点异常，管理员可在后台将 Claude 执行器路由切回 `native`、`route-deepseek-compat` 或 `route-opencode-compat` 并重新保存校验，在途议题沿用冻结快照不受影响；亦可从 `/etc/ai-sota-routes.secrets.json` 移除 `cred-zhipu-compat` 立即停用。
-- **版本级回滚**：执行 `deploy/deploy.sh rollback` 回退镜像与执行器包，并同步恢复旧版 `discuss/discussion-group.lock` 对应讨论组副本即可完整回退，无数据不可逆变更。
+- **配置级即时回滚**：若上线后发现智谱端点异常，管理员可在后台将 Claude 执行器路由切回 `native`、`route-deepseek-compat` 或 `route-opencode-compat` 并重新保存校验，在途议题沿用冻结快照不受影响；亦可从 `/etc/ai-sota-routes.secrets.json` 移除 `cred-zhipu-compat`（或更高优先级的 systemd 凭据）立即停用。
+- **版本级整包回滚（遵循 `docs/deployment.md` 整包恢复契约）**：`deploy/deploy.sh rollback` 仅切换站点镜像，其 `check_discussion_rollback` 会比对目标版本 `discuss-releases/<版本>.sha256` 与当前执行组件摘要；本次升级改动 `worker.py`、`model_capabilities.py`、`claude-routes.default.json`、`/etc/ai-sota-routes.json` 与讨论组锁提交，必然触发该守卫停止（**不修改现有回滚守卫**）。回退须执行人工整包恢复：
+  1. 保持维护模式并停止 `ai-sota-discuss` 执行器，确认无在途议题；
+  2. 处理仍引用 `route-zhipu-compat` 的活动模型配置（在后台切回 `native`/既有兼容路由，或按升级前数据库备份恢复）；
+  3. 同步恢复匹配的站点镜像、执行器文件、只读 `discussion-scripts`、旧锁提交对应的讨论组副本、服务配置与 `/etc/ai-sota-routes.json`（长期凭据由管理员独立核对，不从发布记录取回）；
+  4. 复核组件摘要一致性、CLI 登录与模型可用性并完成封闭验收后，再解除维护、恢复服务。
 
 ### 6.3 需维护者确认的假设与决策点
 
-1. **高使用率阈值口径**：本方案默认沿用现有 `provider_usage_view`（OpenCode Go）口径：`0%–79.99%` 为 `✅ 可用`（level 0）、`80%–99.99%` 为 `⚠️ 有风险`（level 1，高使用率预警，不据此推断限流）、`≥ 100%` 或显式限流（HTTP 402/429/限流业务码）为 `⛔ 不可用`（level 2）。若维护者希望 `≥ 95%` 即按讨论组传统窗口门槛阻断（与原生 Claude/Codex `≥ 95%` 对齐），请在 PR-1 编码前确认以便统一常量。
-2. **随包初始模型清单与 `[1m]` 行为**：本方案默认随包显式列出维护者预核验确认的 BigModel CN Coding Plan 可用 GLM 模型，且默认不追加 `[1m]` 后缀及 DeepSeek 压缩窗口环境变量；最终列表与是否注入 `[1m]` 以部署前实机核验结论为准。
-3. **`model_capabilities.py` 无代理/无令牌禁止回退的适用面**：本方案将 `probe()` 禁止回退直注长期密钥适用于所有非原生 Claude 兼容路由（含 `route-zhipu-compat`、DeepSeek 与 OpenCode），确保安全不变量统一无例外；代码阶段将核查既有 `discuss/test_model_capabilities.py` 用例并在必要时补齐代理替身。
+1. **随包初始模型清单与 `[1m]` 行为**：本方案默认随包显式列出维护者预核验确认的 BigModel CN Coding Plan 可用 GLM 模型，且默认不追加 `[1m]` 后缀及 DeepSeek 压缩窗口环境变量；最终列表与是否注入 `[1m]` 以部署前实机核验结论为准。
+2. **`model_capabilities.py` 无代理/无令牌禁止回退的适用面**：本方案将 `probe()` 禁止回退直注长期密钥适用于所有非原生 Claude 兼容路由（含 `route-zhipu-compat`、DeepSeek 与 OpenCode），确保安全不变量统一无例外；代码阶段将核查既有 `discuss/test_model_capabilities.py` 用例并在必要时补齐代理替身。
 
 ---
 
 ## 7. 实施顺序
 
-本需求横跨外部仓库与站点/执行器/部署多个子系统，拆分为 **3 个可独立合入、各自可测的小 PR**（每步改动控制在 300–800 行内）：
+本需求横跨外部仓库与本仓，拆分为 **2 个原子、各自可独立验证的 PR**，彻底消除拆分本仓路由登记与锁提交/版本/文档所带来的半成品可部署状态与自检冲突：
 
-1. **PR-1（`zxq1002/AI-Discussion-Group`）：预检脚本智谱兼容分支与契约测试**
-   - 改造 `scripts/quota-preflight.sh` 支持 `ZHIPU_BALANCE_FILE`（单/双窗口、阈值、重置时间缺省、认证受阻、额度耗尽/限流、未知回退、固定来源文案 `数据来源：智谱官方用量 API（实时，不消耗额度）` 及多候选合并）；
+1. **PR-1（`zxq1002/AI-Discussion-Group`）：预检脚本智谱兼容分支、环境隔离与契约测试**
+   - 改造 `scripts/quota-preflight.sh` 支持 `ZHIPU_BALANCE_FILE`（统一 `80% / 95%` 阈值，边界 `79.99/80/94.99/95/99.99/100`，入口读入局部变量后立即 `unset`、启动原生 CLI 前 `env -u ZHIPU_BALANCE_FILE`，含单/双窗口、重置时间缺省、认证受阻、额度阻断/耗尽/限流、未知回退、固定来源文案 `数据来源：智谱官方用量 API（实时，不消耗额度）` 及多候选合并）；
+   - 改造 `scripts/council-run.sh` 阶段内局部传递 `ZHIPU_BALANCE_FILE`，进入席位编排或启动任何原生席位子进程前 `unset ZHIPU_BALANCE_FILE`；
    - 补齐脚本单元测试并合入主分支，取得已验证的完整 40 位提交 SHA。
-   - **可独立验证**：该仓预检脚本测试全绿，不破坏既有 native/DeepSeek/OpenCode 分支。
-2. **PR-2（`zxq1002/AI-SOTA`）：路由登记、漂移阻断、凭据无回退、智谱用量查询与归档核心**
-   - 新增 `discuss/claude-routes.default.json` 中的 `route-zhipu-compat`（基于维护者预核验确认的模型清单）；
-   - 在 `src/services/discussion-models.js` 与 `src/services/worker-preflight.js` 落地官方端点规范化与漂移阻断；
-   - 在 `discuss/model_capabilities.py` 移除兼容路由 `probe()` 无代理/无令牌回退直注长期密钥路径；
-   - 在 `discuss/worker.py` 落地 `is_official_zhipu_route`、`get_active_zhipu_route`、`fetch_zhipu_balance`/`parse_zhipu_balance`/`sanitize_zhipu_balance_snapshot`、三路径预检扩展、`preflight_failure_category` GLM 业务码适配、`claude_usage`/`parse_zhipu_usage`/`account_change`/`record_stage_usage`；
-   - 补齐 `test/discussion-models.test.js`、`test/worker-preflight.test.js`、`discuss/test_model_capabilities.py`、`discuss/test_worker.py` 单元测试。
-   - **可独立验证**：全部站点与执行器单测通过，尚未升级锁前不宣称外部脚本联动完成。
-3. **PR-3（`zxq1002/AI-SOTA`）：锁提交升级、契约样本重生成、部署合并、文档与版本发布**
-   - 更新 `discuss/discussion-group.lock` 至 PR-1 已验证 SHA，执行 `--regenerate` 重新生成 `discuss/fixtures/discussion-group/` 并新增智谱及混合场景契约测试；
-   - 更新 `deploy/deploy.sh` 与 `deploy/discuss-setup.sh` 的 `official_endpoints` 并补齐 `test/deploy.test.js` 合并/漂移/登录检查测试；
-   - 同步文档（`docs/discussion-worker.md`、`docs/discussion-model-settings.md`、`docs/deployment.md`、`README.md`、`CHANGELOG.md`）与版本号（项目 `v1.92.0`、执行器 `1.23.0`）。
-   - **可独立验证**：`npm test`、`DISCUSSION_GROUP_DIR=... python3 -m unittest discuss/test_discussion_compat.py` 与 `node scripts/check-pre-merge.mjs` 全绿，具备上线发布条件。
+   - **可独立验证**：该仓预检/编排脚本测试全绿，不破坏既有 native/DeepSeek/OpenCode 分支。
+2. **PR-2（`zxq1002/AI-SOTA`，单一原子交付）：路由登记、站点与执行器改造、锁提交与全仓样本同步、部署合并、文档与版本发布**
+   - 在 PR-1 合入并取得验证 SHA 后，**一次性原子交付**全部本仓改动（严禁把默认路由登记或 `worker.py` 改动与锁提交/样本/文档/版本拆分为两个可部署 PR）：
+     - 新增 `discuss/claude-routes.default.json` 中的 `route-zhipu-compat`（基于维护者预核验确认的模型清单，无 `*`）；
+     - 站点服务与视图：`src/services/discussion-models.js`（端点规范化、局部 `endpointDrifted` 标记、引用拦截、`defaultsV2().engine.discussionCommit`）、`src/services/worker-preflight.js`（`currentDiscussion` 仅拦截引用漂移路由的配置）、`src/views/discussion-models.js`（漂移选项禁用与告警条）、`src/content/group.js`（同步锁定短 SHA 与校验日期）；
+     - 执行器与校验：`discuss/model_capabilities.py`（兼容路由 `probe()` 禁止无代理/无令牌回退直注长期密钥）、`discuss/worker.py`（复用既有凭据优先级、`LoopbackProxy` 智谱错误响应白名单、`is_official_zhipu_route`/`get_active_zhipu_route`、智谱用量查询与三路径预检、`preflight_failure_category` GLM 业务码适配、`CouncilDispatch`/`run_review` 排除 `ZHIPU_BALANCE_FILE`、`claude_usage`/`parse_zhipu_usage`/`account_change`/`record_stage_usage`）；
+     - 锁提交升级与全量关联同步：`discuss/discussion-group.lock`、`discuss/fixtures/discussion-group/`（`--regenerate` 全量重生成并增补智谱及混合场景样本）、`discuss/test_r4_tracking.py`、`test/fixtures/r4-tracking-metrics.json`、`test/fixtures/r4-auto-revision.json`、`test/r4-tmp.test.js`；
+     - 部署合并段：`deploy/deploy.sh` 与 `deploy/discuss-setup.sh` 的 `official_endpoints`；
+     - 全部单元/集成/契约/部署测试、文档更新（`docs/discussion-worker.md`、`docs/discussion-model-settings.md`、`docs/deployment.md`、`README.md`、`CHANGELOG.md`）与版本号同步（项目 `v1.91.0 -> v1.92.0`、执行器 `1.22.0 -> 1.23.0`）。
+   - **可独立验证**：`npm test`、`DISCUSSION_GROUP_DIR=... python3 -m unittest discuss/test_discussion_compat.py` 与 `node scripts/check-pre-merge.mjs` 全绿，合入即具备完整可部署状态。
 
 ---
 
