@@ -1230,7 +1230,7 @@ test('v30 迁移新增 draft_discarded_at 并保守回填历史翻译解读议�
   db.close();
   db = openDb(path);
   try {
-    assert.equal(db.getMeta('schema_version'), '31');
+    assert.equal(db.getMeta('schema_version'), '32');
     const byPid = (pid) => db.get('SELECT * FROM topics WHERE public_id = :pid', { pid });
     assert.equal(byPid('_2PjPz-E-4vz').draft_discarded_at, '2026-12-11T12:25:39.000Z');
     assert.equal(byPid('v30-fallback-finished').draft_discarded_at, '2026-12-09T08:00:00.000Z');
@@ -1242,7 +1242,7 @@ test('v30 迁移新增 draft_discarded_at 并保守回填历史翻译解读议�
     const before = db.all('SELECT public_id, draft_discarded_at FROM topics ORDER BY id').map((row) => ({ ...row }));
     db.close();
     db = openDb(path);
-    assert.equal(db.getMeta('schema_version'), '31');
+    assert.equal(db.getMeta('schema_version'), '32');
     assert.deepEqual(db.all('SELECT public_id, draft_discarded_at FROM topics ORDER BY id').map((row) => ({ ...row })), before);
   } finally { db.close(); }
 });
@@ -1408,7 +1408,7 @@ test('v6 数据库迁移保留历史议题和凭据，新增字段使用安全�
   db.close();
   db = openDb(path);
   try {
-    assert.equal(db.getMeta('schema_version'), '31');
+    assert.equal(db.getMeta('schema_version'), '32');
     const topic = db.get("SELECT * FROM topics WHERE public_id = 'legacy'");
     assert.equal(topic.title, '历史议题');
     assert.equal(topic.kind, 'discussion');
@@ -1635,7 +1635,7 @@ test('v7 数据库迁移保留议题凭据和成功发送次数', () => {
   db.close();
   db = openDb(path);
   try {
-    assert.equal(db.getMeta('schema_version'), '31');
+    assert.equal(db.getMeta('schema_version'), '32');
     const t = db.get("SELECT * FROM topics WHERE public_id='v7'");
     assert.equal(t.access_hash, 'old-hash');
     assert.equal(t.verify_sends, 4);

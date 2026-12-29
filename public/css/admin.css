@@ -462,6 +462,20 @@ code.inline { font-family: var(--font-mono); font-size: .85em; background: var(-
 .settings-toc a { padding: 6px 12px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface); color: var(--ink-2); font-size: var(--fs-sm); text-decoration: none; }
 .settings-toc a:hover { border-color: var(--ink-2); color: var(--ink); }
 .panel[id] { scroll-margin-top: 16px; }
+
+/* 人工预研材料设置与只读展示 */
+.pre-research { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin: 16px 0; min-width: 0; }
+.pre-research > legend { padding: 0 6px; font-weight: 600; color: var(--ink-2); }
+.pre-research-note { margin: 0 0 12px; padding: 8px 10px; border-left: 3px solid var(--amber); background: var(--amber-soft); color: var(--ink-2); font-size: var(--fs-xs); line-height: 1.6; }
+.pre-research-modes { display: flex; flex-wrap: wrap; gap: 8px 20px; margin-bottom: 10px; }
+.pre-research-manual[hidden] { display: none; }
+.pre-research .field textarea { min-height: 160px; resize: vertical; font-family: var(--font-mono); font-size: .85rem; line-height: 1.55; }
+.pre-research-meta { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 4px; }
+.pre-research-meta .over { color: var(--danger); font-weight: 600; }
+.pre-research-error { color: var(--danger); }
+.pre-research-list-hint { margin: 0 0 12px; }
+.pre-research-summary h3 { font-size: var(--fs-sm); margin: 12px 0 0; color: var(--ink-2); }
+.pre-research-preview, .pre-research-raw { white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface-2); font-family: var(--font-mono); font-size: .82rem; line-height: 1.6; max-height: 420px; overflow: auto; }
 .settings-pager { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 12px; margin-top: 12px; font-size: var(--fs-sm); color: var(--muted); }
 
 /* 操作记录表：固定列分配防止长操作人/长对象挤压详情列，<=720px 回退手机卡片布局 */

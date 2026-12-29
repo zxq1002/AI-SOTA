@@ -7,6 +7,7 @@ import { REPORT_BODY_ADMIN_MAX, validReportBodyMaxWords, countReportBodyWords } 
 import { reportLengthField } from './report-length.js';
 import { reportTypeField } from './report-type.js';
 import { RUNNER_PREFLIGHT_NAME, PREFLIGHT_STAGES } from '../services/worker-preflight.js';
+import { PRE_RESEARCH_MAX_BYTES, preResearchByteLength } from '../lib/pre-research.js';
 
 export { RUNNER_PREFLIGHT_NAME };
 
@@ -213,6 +214,7 @@ export function topicsAdminPage({ rows, counts, filter, worker, smtp, mailError,
   ${!smtp ? html`<div class="flash warn">${mailError || '议题发信配置未完成。'} 前台议题申请入口已关闭。请在 deploy.env 中配置 SMTP_HOST 和有效的 PUBLIC_URL 后重新部署。</div>`
     : !topicsOpen ? html`<div class="flash warn">前台议题申请入口当前已在后台关闭（<a href="/admin/settings#topics">前往设置开启</a>）。已有议题处理不受影响。</div>` : ''}
   ${workerPanel(worker, { csrf, maintenanceMode, returnTo: '/admin/topics' })}
+  <p class="hint pre-research-list-hint">列表快捷“通过”将按不启用人工预研材料（none）处理；需附带人工预研底稿请进入议题详情页审批。</p>
   <nav class="seg admin-seg" aria-label="按状态筛选">
     ${FILTERS.map((k) => html`<a href="/admin/topics${k ? `?status=${k}` : ''}" aria-current="${filter === k ? 'true' : 'false'}">${k ? TOPIC_STATUS[k] : '全部'}<small>${k ? counts[k] || 0 : total}</small></a>`)}
   </nav>
@@ -226,7 +228,7 @@ export function topicsAdminPage({ rows, counts, filter, worker, smtp, mailError,
       <td><div class="row-actions">
         ${t.status === 'pending' ? (t.kind === 'interpretation'
           ? html`<a class="btn sm primary" href="/admin/topics/${t.id}">审批并选 Runner</a>`
-          : postForm(`/admin/topics/${t.id}/approve`, csrf, html`<button class="btn sm primary" type="submit">通过</button>`)) : ''}
+          : postForm(`/admin/topics/${t.id}/approve`, csrf, html`<button class="btn sm primary" type="submit" title="快捷通过：不启用人工预研材料；需附带底稿请进入详情页审批">通过</button>`)) : ''}
         <a class="btn sm" href="/admin/topics/${t.id}">详情</a>
       </div></td>
     </tr>`)}</tbody></table></div>`
@@ -319,6 +321,62 @@ function runnerSelect(options, selected = '', extra = {}) {
   </div>`;
 }
 
+// 人工预研材料：审批表单的互斥设置、本地文件读入与实时字节计数（行为由 public/js/admin.js 注入）
+export function preResearchFields({ mode = 'none', content = '', maxBytes = PRE_RESEARCH_MAX_BYTES } = {}) {
+  const manual = mode === 'manual';
+  const count = preResearchByteLength(content);
+  return html`<fieldset class="pre-research" data-pre-research-form data-max-bytes="${maxBytes}">
+    <legend>预研设置</legend>
+    <p class="pre-research-note">预研材料将提供给讨论执行器及相关模型服务处理。请勿提交密钥、个人隐私、商业机密或禁止发送至外部服务的材料。材料原文不会作为公开附件展示。</p>
+    <div class="pre-research-modes">
+      <label class="check"><input type="radio" name="preResearchMode" value="none"${manual ? '' : raw(' checked')}> 不启用（none）</label>
+      <label class="check"><input type="radio" name="preResearchMode" value="manual"${manual ? raw(' checked') : ''}> 人工预研材料（manual）</label>
+    </div>
+    <div class="pre-research-manual" data-pre-research-manual${manual ? '' : raw(' hidden')}>
+      <div class="field">
+        <label for="pre-research-file">本地读入 .md / .txt 文本</label>
+        <input id="pre-research-file" type="file" accept=".md,.txt,text/markdown,text/plain" data-pre-research-file${manual ? '' : raw(' disabled')}>
+        <span class="hint">仅在浏览器本地按 UTF-8 读取并填入下方文本框，不会上传文件；非法 UTF-8 或二进制文件会被拒绝。</span>
+      </div>
+      <div class="field">
+        <label for="pre-research-content">人工预研底稿正文（Markdown / 纯文本）</label>
+        <textarea id="pre-research-content" name="preResearchContent" rows="10" data-pre-research-content placeholder="粘贴底稿，或从本地 .md / .txt 文件读入"${manual ? '' : raw(' disabled')}>${content}</textarea>
+        <div class="pre-research-meta">
+          <span class="hint" data-pre-research-count>当前约 ${count.toLocaleString('en-US')} 字节（上限 128 KiB = 131,072 字节）</span>
+          <span class="hint pre-research-error" data-pre-research-error role="alert"></span>
+        </div>
+      </div>
+    </div>
+  </fieldset>`;
+}
+
+// 后台详情页只读展示：模式、字节数、摘要、脱敏预览与默认折叠的原文（全部经模板转义）
+export function preResearchSummaryPanel(topic, preResearch) {
+  const mode = topic?.pre_research_mode === 'manual' ? 'manual' : 'none';
+  if (mode !== 'manual') {
+    return html`<section class="panel pre-research-summary">
+      <h2>预研材料</h2>
+      <p class="desc">模式：不启用（none）；本次审批未启用人工预研材料。</p>
+    </section>`;
+  }
+  if (!preResearch) {
+    return html`<section class="panel pre-research-summary">
+      <h2>预研材料</h2>
+      <p class="flash error" role="alert">模式：人工预研材料（manual）；私有材料记录缺失，请在本机核对数据库。</p>
+    </section>`;
+  }
+  return html`<section class="panel pre-research-summary" data-pre-research-summary>
+    <h2>预研材料</h2>
+    <p class="desc">模式：人工预研材料（manual） · UTF-8 字节数：${preResearch.bytes} · SHA-256：<code class="inline">${preResearch.sha256}</code></p>
+    <h3>脱敏预览</h3>
+    <pre class="pre-research-preview">${preResearch.preview || ''}</pre>
+    <details class="fold pre-research-raw"><summary>展开查看原文（纯文本）</summary>
+      <pre class="pre-research-raw">${preResearch.content}</pre>
+    </details>
+    <p class="hint">原文仅在此管理员详情页展示，不会作为公开附件或通知内容输出。</p>
+  </section>`;
+}
+
 const AUTO_R4_REASON_LABELS = {
   'strong-revise': '强席内容类 REVISE',
   identity: '身份核验未通过',
@@ -388,7 +446,7 @@ function autoR4Panel(t, events, attempts, position) {
   </section>`;
 }
 
-export function topicAdminPage({ topic: t, events, revisions = [], deadline = '', position, draft, resultHtml, autoR4Attempts = [], worker, runnerOptions = null, csrf, maintenanceMode = 'normal', ...rest }) {
+export function topicAdminPage({ topic: t, events, revisions = [], deadline = '', position, draft, resultHtml, autoR4Attempts = [], worker, runnerOptions = null, preResearch = null, approveError = '', preResearchForm = null, reportTypeValue, reportLengthValue, csrf, maintenanceMode = 'normal', ...rest }) {
   const interruption = lastInterruption(t, events);
   const isReview = t.kind === 'report_review';
   const isInterpretation = t.kind === 'interpretation';
@@ -414,6 +472,7 @@ export function topicAdminPage({ topic: t, events, revisions = [], deadline = ''
 
   ${isReview ? html`<div class="flash">审议输入：${t.source_report_id ? html`<a href="/admin/reports/${t.source_report_id}">${source.title}</a>` : `${source.title || '原报告'}（已删除）`}，${source.label || '未标注文档版本'} · r${source.seq || 0}。通过后更新原报告，旧版本自动归档。</div>` : ''}
   ${[t.kind === 'discussion' ? autoR4Panel(t, events, autoR4Attempts, position) : '']}
+  ${t.kind === 'discussion' && t.status !== 'pending' ? preResearchSummaryPanel(t, preResearch) : ''}
   ${isInterpretation ? html`<div class="flash">来源：${interpSource.briefingSlug ? html`<a href="/briefings/${encodeURIComponent(interpSource.briefingSlug)}#${interpSource.itemId || ''}" target="_blank" rel="noopener">${interpSource.briefingSeries || interpSource.briefingTitle || '科技资讯'}</a>` : '科技资讯'} · 原文：<a href="${interpSource.sourceUrl || t.source_url_norm || '#'}" target="_blank" rel="noopener noreferrer nofollow ugc">${interpSource.sourceUrl || t.source_url_norm || '—'}</a>
     ${t.body ? html`<div class="desc">读者关注点：${t.body}</div>` : ''}
     ${t.runner_type ? html`<div class="desc">已冻结执行器：<strong>${t.runner_type}</strong>${(() => { try { const snap = JSON.parse(t.runner_snapshot || 'null'); return snap?.modelId ? ` · ${snap.modelId}${snap.routeId && snap.routeId !== 'native' ? `（路由 ${snap.routeId}）` : ''}` : ''; } catch { return ''; } })()}</div>` : ''}</div>` : ''}
@@ -460,6 +519,7 @@ export function topicAdminPage({ topic: t, events, revisions = [], deadline = ''
       <div class="topic-body">${t.body}</div>
       <p class="desc">${isInterpretation ? '翻译解读不套用 Council 报告正文上限，成稿以报告解读格式规约为准。'
         : html`${t.report_body_max_words != null ? `报告正文最多 ${t.report_body_max_words} 字（附录不计）。` : '旧任务未设置篇幅限制，不追溯套用新上限。'}${t.result_md ? `终稿正文实际 ${countReportBodyWords(t.result_md)} 字。` : ''}`}</p>
+      ${t.status === 'pending' && approveError ? html`<div class="flash error" role="alert">${approveError}</div>` : ''}
       ${t.status === 'pending' ? (isInterpretation ? html`<form method="post" action="/admin/topics/${t.id}/approve">
         ${csrfField(csrf)}
         <dl class="worker-check">${preflightBlock(worker?.preflight)}</dl>
@@ -467,9 +527,10 @@ export function topicAdminPage({ topic: t, events, revisions = [], deadline = ''
         <button class="btn primary" type="submit">通过审批并排队</button>
       </form>` : html`<form method="post" action="/admin/topics/${t.id}/approve">
         ${csrfField(csrf)}
-        ${reportTypeField({ value: t.report_type, legacy: t.report_type == null })}
-        ${reportLengthField({ value: t.report_body_max_words, max: REPORT_BODY_ADMIN_MAX, required: t.report_body_max_words != null })}
+        ${reportTypeField({ value: reportTypeValue !== undefined ? reportTypeValue : t.report_type, legacy: t.report_type == null })}
+        ${reportLengthField({ value: reportLengthValue !== undefined ? reportLengthValue : t.report_body_max_words, max: REPORT_BODY_ADMIN_MAX, required: t.report_body_max_words != null })}
         ${t.report_body_max_words == null ? html`<p class="hint">留空时沿用旧任务要求，不增加限制。</p>` : ''}
+        ${t.kind === 'discussion' ? preResearchFields({ mode: preResearchForm?.mode ?? t.pre_research_mode ?? 'none', content: preResearchForm?.content ?? '' }) : ''}
         <button class="btn primary" type="submit">通过审批</button>
       </form>`) : ''}
       ${!isReview && (t.status === 'pending' || t.status === 'queued') ? html`<form method="post" action="/admin/topics/${t.id}/reject" class="reject-form">

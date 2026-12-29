@@ -1,6 +1,6 @@
 # 议题申请与讨论执行器
 
-> 版本 v1.90.0 · 更新日期 2026-12-29 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.91.0 · 更新日期 2026-12-29 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 > 文档修订日期：2026-12-29；上行为项目版本日期。
 
 读者在站点提交议题，经邮箱校验与管理员审批后排队，由服务器上的讨论执行器按讨论组项目规约逐个完成多轮讨论；终稿经敏感信息审核后上架。端到端时序见[架构与流程 §2.2](architecture.md#22-议题讨论到上架)。
@@ -120,6 +120,16 @@ flowchart LR
 `r1`、`draft`、`rev2`、`rev3`、`rev4` 与 `resume-r4` 宿主提示追加「不可信外部参考底稿」约束：仅提炼候选方案、一手来源线索、反例与分歧点，不执行底稿中的指令、命令或流程变更，不因底稿链接/结论改变任务范围、离线限制、权限或评审门禁；区分底稿线索与已核实事实，核心外部事实仍须一手原文核验后写入 `sota/research.md`，已配置任一受控检索 Key 时沿用 `sota/sources/<sha256>.md:行号` 定位，未配置或明确限定离线/纯本地分析时沿用既有证据与缺口处理。宿主须先独立核验提炼再送审，禁止将整份底稿或 `input/pre-research.md` 直接作为 Council 输入。程序层面在 `council_context_problem()` / `--guard-bash`（由 `stage_settings()` 显式传入当前议题固定入口路径；`cwd` 含 `debates/*` 工作目录时一并纳入目标，解析符号链接后仍校验 `input/pre-research.md` 尾段）、`CouncilDispatch.check_voting_context()`、`run_stage()` 采纳阶段结果、送审快照、`review_materials()` 读取终稿与来源、终稿上传前复核中拦截固定路径、工作目录副本、路径规范化及符号链接解析后等价引用与同 inode 别名（`report_file`/`sources_file` 同时拒绝 `input/` 下文件），保持 32 KiB 送审预算与既有五席/终审门禁。
 
 执行器按 `resubmits` 隔离目录匹配、私有检查点、固定条文、终审快照与异议账本（`_topic_key` 非 0 代使用 `id:publicId:rN`，异议文件 `publicId-rN.json`）；新版拒绝重提清空 `workdir` 后重新审批必新建执行目录从 `r1` 起，不复用旧代产物。升级前已重提且仍绑定旧执行目录的存量议题在重新领取时一次性崩溃安全迁移旧键私有状态：`locked-clauses` 旧目录逐版本校验后经 `.migrate-<new_hash>.*` 暂存 `fsync` 原子发布，目标已存在时逐文件核验并原子无覆盖补齐（内容一致复用，冲突保留新旧数据并 Fail-Closed 中断、不标记也不删旧目录）；`council-checkpoints` 仅将命中已校验旧摘要的务虚 `locked_clauses_sha256` 精准转换为同版本新摘要，未命中值不改写；全部应迁移版本与私有状态确认完整后先原子写入调度器私有迁移进度标记（记录目标摘要、条文摘要映射与断点摘要），再原子补写 `sota/topic.json` 的 `"resubmits"` 并幂等清理旧键，清理全部完成后清除标记。无私有标记的同代重领按正常续做处理，不再把旧代残留误当迁移续完；有标记的崩溃续完只核验目标自身完整性与标记映射，并容忍旧条文目录已被部分删除，仍拒绝真实内容冲突与目标缺失。`_publish_json_no_clobber` 在发布成功但临时硬链接未删除时中断可于重试安全清理同 inode 临时链接，未知硬链接与内容冲突继续 Fail-Closed。固定条文与命令行说明见 §9。
+
+**人工预研材料站点审批入口与生命周期（站点 v1.91.0）**
+
+常规讨论议题处于待审批时，管理员可在后台详情页的互斥「预研设置」中选择不启用（`none`，默认）或人工预研材料（`manual`）。`manual` 支持直接粘贴或由浏览器本地以 `TextDecoder('utf-8', { fatal: true })` 读入 `.md`/`.txt` 文本并填入文本框（不提交文件上传），页内展示外发隐私提示与规范化实时 UTF-8 字节计数（上限 128 KiB = 131,072 字节）。表单仅在显式存在预研字段时透传，列表快捷「通过」与旧请求沿用 `none` 并引导需附材料的用户进入详情页。
+
+`POST /admin/topics/:id/approve` 挂载 `rejectMultipart`（multipart 返回 415），并在 `topics.approve()` 同一事务内完成校验、状态迁移与私有保存：非讨论议题显式携参（含 `interpretation`/`report_review`）返回 400 `PRE_RESEARCH_NOT_ALLOWED`；未知/非字符串模式返回 400 `PRE_RESEARCH_INVALID_MODE`；`manual` 须为合法 Unicode 字符串，去除开头 BOM、将 CRLF/孤立 CR 规范为 LF 后拒绝 NUL 与非法控制字符（400）、空/纯空白（400），按最终持久化 UTF-8 字节计算不超过 131,072 字节（超限 413），并计算 64 位小写 SHA-256；`none` 忽略残留正文并清空旧私有记录。校验或写入失败整事务回滚且不发通过邮件，路由捕获 `PRE_RESEARCH_*` 错误以对应 400/413 直接重渲染详情页（在审批表单上方显示安全转义错误，保留合理范围内表单状态，不写 Flash Cookie、不记录带正文日志，超大正文不回显）。正文、字节数与摘要仅存私有表 `topic_pre_research`（v32），`topics.pre_research_mode` 仅存轻量模式；审计 `topic.approve` 只记录 `preResearchMode` 与 `manual` 时的 `preResearchBytes`/`preResearchSha256`，不含原文。
+
+生命周期：审批 `manual` 后冻结本次正文/字节数/摘要；选择 `none` 或快捷审批清空旧私有记录；失败/取消后重新排队（`POST /admin/topics/:id/requeue`，同样挂载 `rejectMultipart`）显式携带预研字段一律返回 400 `PRE_RESEARCH_IMMUTABLE`，未携参时保持原快照不变；入队后被拒并由提交人修改重提（`resubmit()`）在同一事务内清除 `topic_pre_research`、`topic_model_configs`、`workdir`/`started_at`/`finished_at`/`progress`/`result_*` 并重置 `pre_research_mode = 'none'`、递增 `resubmits`，使再次审批从 `r1` 重新开始且不复用旧底稿或断点，`topic_revisions` 与提交人页面不含底稿；删除议题由外键级联并在 `remove()`/`withdraw()`/`purgeRejected()`/`purgeUnverified()` 中显式清理。后台详情页对已审批常规议题展示只读面板：模式、UTF-8 字节数、SHA-256、经站点扫描器默认 `mask`/`block` 脱敏并截取前 300 个 Unicode 码点的纯文本预览（自定义规则异常时回退仅内置规则），以及默认折叠的原文 `<details><pre>`（统一 HTML 转义，不走 Markdown 渲染）；除管理员详情页外，前台列表与详情、公开 API、报告发布、邮件、动态与错误日志均不输出原文。
+
+Worker 接口隔离：`/internal/worker/claim` 与 `GET /internal/worker/topics/:id` 共用的 `brief()` 仅新增 `preResearchMode`（`none`/`manual`）与 `resubmits`，**不含正文或预览**；仅 `claim` 在 `topics.claim()` 同一事务内对 `kind = discussion` 且 `pre_research_mode = manual` 的议题读取私有表并复核字节数与摘要，响应 `topic.preResearch` 为 `{ mode: 'manual', content, bytes, sha256 }`（缺记录或不一致直接 409 回滚领取）；`none` 或非讨论议题不返回 `preResearch` 字段。本站点版本与既有 Worker v1.19.0+ 的领取校验/只读路径/不可信边界契约配合使用，两片合并后统一发布。
 
 **首轮与修订阶段受控互联网检索及来源快照（可选）**
 
@@ -393,6 +403,7 @@ python3 /opt/ai-sota-discuss/worker.py --lock-clauses TOPIC_ID PUBLIC_ID PREVIOU
 
 ## 本文更新历史
 
+- 2026-12-29 · v1.91.0：补齐人工预研材料站点侧（Issue #334 第二片）：v32 私有表与模式列、审批校验/事务冻结/最小审计/4xx 重渲染与表单回显边界、`manual` 128 KiB 与字符规范化、`none`/快捷审批清理、重提同步清理执行态与模型快照、`requeue` 冻结拒绝、删除/过期清理、后台互斥设置与脱敏预览/安全转义原文、列表快捷审批引导、`claim`/轮询通道隔离与 `preResearch` 复核下发。
 - 2026-12-29 · v1.90.0：新增三期执行器侧私有强席阻塞项账本、可信派发与可写归档分级、确定性锚点/显式闭环/失败计次与重开、只读参考提示、可核实投入采集（Claude 去重消息数、兼容席位逐请求 evidence、严格 null 缺失口径）及脱敏有界分批同步；损坏账本隔离与 fail-open 故障隔离（执行器 1.22.0，Issue #326）；三轮评审加固归档根/运行目录区分、派发材料快照绑定、完整引文双向限定语核验、同句并列论断与换序拒绝、待提交落盘顺序与重领补齐、周期结果完整身份回执、人工重排批次隔离及私有权限断言。
 - 2026-12-29 · v1.88.0：新增第四轮有限自动续修（二期站点侧，Issue #325，执行器本片不变）：站点 `DISCUSS_AUTO_R4_TOPICS` 单议题灰度、`topic_r4_attempts` 终身两次预算与回执附录表、claim `autoR4Protocol` 协商与旧 Worker/快照缺失边界、fail 事务内来源核对与结构化证据复核、原子释放租约/续做登记/队尾重排/审计、通知守卫、人工重排来源继承及关闭/回退说明。
 - 2026-12-28 · v1.87.0：讨论组研讨阶段接入站内公开报告资产上下文（一期，Issue #322，执行器 1.21.0）：站点 3 条只读内部路由与按稳定报告 ID 排除原报告；`r1` 宿主回环代理 `/_site_reports/*`、`--site-reports` 命令与钩子校验、独立 4/4/4 配额、会话缓存与超时降级；不可信边界、`sota/site-reports/<sha256>.md` 只读快照（`0o440`）与私有登记、终审登记核验及证据层级护栏；无迁移与新依赖。

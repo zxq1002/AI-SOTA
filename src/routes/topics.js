@@ -17,6 +17,8 @@ import { isPublicHttpsUrl } from '../lib/source-url.js';
 import { getInterpretationFormatSpec, publishInterpretationReport, validateInterpretationOutput } from '../services/report-publish.js';
 import { resolveInterpretationRunners } from '../services/discussion-models.js';
 import { searchReports, getReportOutline, getReport } from '../services/report-read.js';
+import { rejectMultipart } from '../lib/request-guards.js';
+import { PRE_RESEARCH_ECHO_MAX_BYTES, buildPreResearchPreview } from '../lib/pre-research.js';
 
 const NEW_COOKIE = 'rs_tnew';
 const NEW_TTL = 30 * 60;
@@ -666,28 +668,67 @@ export function createTopicRoutes(d) {
       return back(reply, '/admin/settings#notify');
     });
 
-    admin.get('/admin/topics/:id', async (req, reply) => {
-      const t = withReport(topics.get(req.params.id));
-      if (!t) return notFound(reply, req);
-      const draft = store.listDrafts().find((x) => Number(x.meta.topicId) === t.id && x.meta.topicPublicId === t.public_id) || null;
-      const resultHtml = t.result_md ? renderMarkdown(t.result_md, { title: t.result_title || t.title, allowDataImages: false }).html : '';
+    const hasField = (body, key) => !!body && Object.prototype.hasOwnProperty.call(body, key) && body[key] !== undefined;
+
+    const topicDetailPage = (req, reply, t, overrides = {}, status = 200) => {
+      const detail = withReport(t);
+      const draft = store.listDrafts().find((x) => Number(x.meta.topicId) === detail.id && x.meta.topicPublicId === detail.public_id) || null;
+      const resultHtml = detail.result_md ? renderMarkdown(detail.result_md, { title: detail.result_title || detail.title, allowDataImages: false }).html : '';
+      const preResearchRow = detail.kind === 'discussion' ? topics.getPreResearch(detail.id) : null;
+      const preResearch = preResearchRow ? {
+        ...preResearchRow,
+        preview: buildPreResearchPreview(preResearchRow.content, (text) => store.scanText(text)),
+      } : null;
       return sendHtml(reply, atv.topicAdminPage({
-        topic: t, events: topics.events(t.id, { includeInternal: true }), revisions: topics.revisions(t.id), deadline: rejectDeadline(t), position: topics.queuePosition(t), draft, resultHtml,
-        autoR4Attempts: topics.r4Attempts(t.id), worker: workerStatus(), runnerOptions: t.kind === 'interpretation' ? runnerOptions() : null,
-        maintenanceMode: topics.getMaintenanceGate().mode, ...ctx(req, reply),
-      }));
+        topic: detail, events: topics.events(detail.id, { includeInternal: true }), revisions: topics.revisions(detail.id),
+        deadline: rejectDeadline(detail), position: topics.queuePosition(detail), draft, resultHtml,
+        autoR4Attempts: topics.r4Attempts(detail.id), worker: workerStatus(),
+        runnerOptions: detail.kind === 'interpretation' ? runnerOptions() : null,
+        maintenanceMode: topics.getMaintenanceGate().mode, preResearch,
+        ...ctx(req, reply, { consumeFlash: status < 400 }), ...overrides,
+      }), status);
+    };
+
+    admin.get('/admin/topics/:id', async (req, reply) => {
+      const t = topics.get(req.params.id);
+      if (!t) return notFound(reply, req);
+      return topicDetailPage(req, reply, t);
     });
 
-    admin.post('/admin/topics/:id/approve', async (req, reply) => {
+    admin.post('/admin/topics/:id/approve', { preHandler: rejectMultipart }, async (req, reply) => {
       const mErr = topics.isMaintenanceBlocked('approve', { topicId: Number(req.params.id) });
       if (mErr) throw new UserError(mErr, 503);
-      const t = topics.approve(req.params.id, actor(req), {
-        reportBodyMaxWords: req.body?.reportBodyMaxWords, reportType: req.body?.reportType,
-        runner: req.body?.runner, runnerOptions: runnerOptions(),
-      });
-      notify(t, mail.approvedMail({ topic: t, detailUrl: detailUrl(t), position: topics.queuePosition(t) }));
-      setFlash(reply, 'ok', `已通过：${t.title}${mailUnavailable ? `；通知未发送：${mailUnavailable}` : ''}`);
-      return back(reply, `/admin/topics/${t.id}`);
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const args = {
+        reportBodyMaxWords: body.reportBodyMaxWords, reportType: body.reportType,
+        runner: body.runner, runnerOptions: runnerOptions(),
+      };
+      // 仅在表单显式存在预研字段时透传，避免旧请求/列表快捷审批被误判为非讨论议题携参。
+      if (hasField(body, 'preResearchMode')) args.preResearchMode = body.preResearchMode;
+      if (hasField(body, 'preResearchContent')) args.preResearchContent = body.preResearchContent;
+      try {
+        const t = topics.approve(req.params.id, actor(req), args);
+        notify(t, mail.approvedMail({ topic: t, detailUrl: detailUrl(t), position: topics.queuePosition(t) }));
+        setFlash(reply, 'ok', `已通过：${t.title}${mailUnavailable ? `；通知未发送：${mailUnavailable}` : ''}`);
+        return back(reply, `/admin/topics/${t.id}`);
+      } catch (error) {
+        if (!(error instanceof UserError) || typeof error.code !== 'string' || !error.code.startsWith('PRE_RESEARCH_')) throw error;
+        // 预研校验错误直接以 400/413 重渲染详情页，不走后台全局 303 + Flash，也不记录错误日志或回传正文到 Cookie。
+        const status = [400, 413].includes(error.status) ? error.status : 400;
+        const current = topics.get(req.params.id);
+        if (!current) return notFound(reply, req);
+        const overrides = { approveError: error.message };
+        if (current.kind === 'discussion') {
+          const rawMode = typeof body.preResearchMode === 'string' ? body.preResearchMode : undefined;
+          const echoMode = rawMode === undefined || rawMode === 'none' ? 'none' : 'manual';
+          const rawContent = typeof body.preResearchContent === 'string' ? body.preResearchContent : '';
+          const echoContent = Buffer.byteLength(rawContent, 'utf8') <= PRE_RESEARCH_ECHO_MAX_BYTES ? rawContent : '';
+          overrides.preResearchForm = { mode: echoMode, content: echoContent };
+          if (typeof body.reportType === 'string') overrides.reportTypeValue = body.reportType;
+          if (typeof body.reportBodyMaxWords === 'string') overrides.reportLengthValue = body.reportBodyMaxWords;
+        }
+        return topicDetailPage(req, reply, current, overrides, status);
+      }
     });
 
     admin.post('/admin/topics/:id/reject', async (req, reply) => {
@@ -711,11 +752,15 @@ export function createTopicRoutes(d) {
       return back(reply, `/admin/topics/${t.id}`);
     });
 
-    admin.post('/admin/topics/:id/requeue', async (req, reply) => {
+    admin.post('/admin/topics/:id/requeue', { preHandler: rejectMultipart }, async (req, reply) => {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      if (hasField(body, 'preResearchMode') || hasField(body, 'preResearchContent')) {
+        return reply.code(400).type('text/plain; charset=utf-8').send('预研材料在审批时已冻结，重新排队不能修改');
+      }
       const mErr = topics.isMaintenanceBlocked('requeue', { topicId: Number(req.params.id) });
       if (mErr) throw new UserError(mErr, 503);
-      const t = topics.requeue(req.params.id, actor(req), req.body?.resumeNote, {
-        reportType: req.body?.resumeReportType, runner: req.body?.runner, runnerOptions: runnerOptions(),
+      const t = topics.requeue(req.params.id, actor(req), body.resumeNote, {
+        reportType: body.resumeReportType, runner: body.runner, runnerOptions: runnerOptions(),
       });
       setFlash(reply, 'ok', '已重新排队，执行器会从中断的阶段继续');
       return back(reply, `/admin/topics/${t.id}`);
@@ -877,7 +922,8 @@ export function createTopicRoutes(d) {
       const brief = (t) => t && ({ id: t.id, publicId: t.public_id, title: t.title, body: t.body, status: t.status, workdir: t.workdir, createdAt: t.created_at, queuedAt: t.queued_at,
         reportBodyMaxWords: t.report_body_max_words, reportType: t.report_type,
         kind: t.kind || 'discussion',
-        ...(Number.isInteger(t.resubmits) && t.resubmits >= 0 ? { resubmits: t.resubmits } : {}),
+        preResearchMode: t.pre_research_mode || 'none',
+        resubmits: Number(t.resubmits || 0),
         ...(t.kind === 'report_review' ? { review: JSON.parse(t.source_snapshot), sourceReportId: t.source_report_id } : {}),
       });
 
@@ -1091,6 +1137,8 @@ export function createTopicRoutes(d) {
             : mail.startedMail({ topic: res.topic, detailUrl: detailUrl(res.topic) }));
         }
         const claimed = brief(res.topic);
+        // 仅 claim 响应携带 manual 正文与摘要；轮询详情接口复用 brief()，永不返回正文或预览。
+        if (res.preResearch) claimed.preResearch = res.preResearch;
         if (claimed.kind === 'report_review' && claimed.review && typeof claimed.review.markdown === 'string') {
           let bilingual;
           try {

@@ -457,11 +457,11 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     return reply.code(status).type('text/html; charset=utf-8').send(String(content));
   }
 
-  // 后台页面公共参数
-  function ctx(req, reply) {
+  // 后台页面公共参数；预研校验 4xx 重渲染时可不消费/清除已有 Flash Cookie
+  function ctx(req, reply, { consumeFlash = true } = {}) {
     return {
       csrf: req.admin.csrf,
-      flash: takeFlash(req, reply),
+      flash: consumeFlash ? takeFlash(req, reply) : null,
       assetVer,
       draftCount: db.get('SELECT COUNT(*) AS n FROM drafts').n,
       topicCount: topics.pendingCount(),
