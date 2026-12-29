@@ -1,4 +1,7 @@
 // 报告再审议：后台任务、输入快照、审批终稿与原报告版本更新的边界。
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { deepReviewConfig } from '../src/config.js';
 import { test } from 'node:test';
@@ -608,7 +611,7 @@ function mockGoogle(responses) {
 }
 
 test('外审默认关闭，后台认证、CSRF、multipart 和体积限制先于外发', async t => {
-  assert.equal(deepReviewConfig({ DEEP_REVIEW_ENABLED: '1' }), null);
+  assert.equal(deepReviewConfig({ DEEP_REVIEW_ENABLED: '1', CLOUDSDK_CONFIG: '/nonexistent/adc' }), null);
   const off = await setup(t);
   const a = off.seed();
   assert.equal((await off.post(`/admin/reports/${a.id}/deep-review/quota`)).statusCode, 503);
@@ -741,4 +744,56 @@ test('删除预估清理共用文档，缺少综合正文回退摘要，完成�
   assert.match(rows()[1].raw_text, /锚定批注共 1 条/);
   assert.doesNotMatch(rows()[1].raw_text, /不拆分/);
   assert.ok(calls.at(-1).url.endsWith('/documents/new/reviews/actual'));
+});
+
+test('用户 ADC 支持默认路径、项目覆盖与显式优先级，坏文件不会回退到别的身份', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'deep-review-adc-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'application_default_credentials.json');
+  const adc = { type: 'authorized_user', client_id: 'client-id', client_secret: 'client-secret',
+    refresh_token: 'refresh-token', quota_project_id: 'quota-project' };
+  const env = { DEEP_REVIEW_ENABLED: 'true', CLOUDSDK_CONFIG: dir, GEMINI_API_KEY: 'ignore-global' };
+  const expected = { project: 'quota-project', clientId: 'client-id', clientSecret: 'client-secret',
+    refreshToken: 'refresh-token', geminiApiKey: '' };
+  writeFileSync(file, JSON.stringify(adc), { mode: 0o600 });
+  assert.equal(deepReviewConfig({ ...env, DEEP_REVIEW_ENABLED: 'false' }), null);
+  assert.deepEqual(deepReviewConfig(env), expected);
+  assert.equal(deepReviewConfig({ ...env, DEEP_REVIEW_CLIENT_ID: 'incomplete' }), null);
+  assert.deepEqual(deepReviewConfig({ ...env, GOOGLE_APPLICATION_CREDENTIALS: file, DEEP_REVIEW_PROJECT: 'override' }),
+    { ...expected, project: 'override' });
+  const explicit = { ...env, DEEP_REVIEW_CREDENTIALS_FILE: file, GOOGLE_APPLICATION_CREDENTIALS: 'missing',
+    DEEP_REVIEW_PROJECT: 'override', DEEP_REVIEW_CLIENT_ID: 'other', DEEP_REVIEW_CLIENT_SECRET: 'other',
+    DEEP_REVIEW_REFRESH_TOKEN: 'other' };
+  assert.deepEqual(deepReviewConfig(explicit), { ...expected, project: 'override' });
+  assert.equal(deepReviewConfig({ ...explicit, DEEP_REVIEW_CREDENTIALS_FILE: dir }), null);
+  assert.equal(deepReviewConfig({ ...explicit, DEEP_REVIEW_CREDENTIALS_FILE: file + '.missing' }), null);
+  for (const content of ['broken', ' '.repeat(65537) + JSON.stringify(adc),
+    JSON.stringify({ ...adc, type: 'service_account' }), JSON.stringify({ ...adc, refresh_token: 123 }),
+    JSON.stringify({ ...adc, client_secret: ' ' })]) {
+    writeFileSync(file, content);
+    assert.equal(deepReviewConfig(explicit), null);
+  }
+});
+
+test('ADC 走固定 OAuth 地址，额度区分奖励，免费模式不向外审传入通用 Gemini 密钥', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'deep-review-free-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'user.json');
+  writeFileSync(file, JSON.stringify({ type: 'authorized_user', client_id: deepReview.clientId,
+    client_secret: deepReview.clientSecret, refresh_token: deepReview.refreshToken,
+    token_uri: 'https://invalid.example/token' }), { mode: 0o600 });
+  const env = { DEEP_REVIEW_ENABLED: '1', DEEP_REVIEW_CREDENTIALS_FILE: file, GEMINI_API_KEY: 'ignore-global' };
+  assert.equal(deepReviewConfig(env), null);
+  const config = deepReviewConfig({ ...env, DEEP_REVIEW_PROJECT: deepReview.project });
+  const { calls, fetcher } = mockGoogle([{ maxReviewCountPerWeek: 1, usedReviewCount: 1, remainingReviewCount: 3, bonusReviewCount: 3 },
+    { name: 'documents/free' }, { name: 'operations/documents/free/reviews/mock' }]);
+  const s = await setup(t, { deepReview: config }, fetcher);
+  const r = s.seed();
+  const base = `/admin/reports/${r.id}/deep-review/`;
+  const quota = await s.post(base + 'quota');
+  const flash = JSON.parse(Buffer.from(quota.cookies.find(c => c.name === 'rs_flash').value, 'base64url'));
+  assert.match(flash.text, /滚动 7 天额度 1，已用 1，免费可用共 3 次（含奖励 3 次）/);
+  assert.equal((await s.post(base + 'submit', params(r))).statusCode, 303);
+  assert.deepEqual(JSON.parse(calls.at(-1).body), { runConfig: { topology: 'HIGH' } });
+  assert.doesNotMatch(JSON.stringify(calls), /ignore-global|private-refresh|private-client-secret/);
 });

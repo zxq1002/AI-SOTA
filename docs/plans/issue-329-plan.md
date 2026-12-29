@@ -1,10 +1,10 @@
 # 管理员按需外审与再次审议
 
-v1.0 · 2026-12-30 · [需求 #329](https://github.com/zxq1002/AI-SOTA/issues/329)
+v1.1 · 2026-12-30 · [需求 #329](https://github.com/zxq1002/AI-SOTA/issues/329)
 
 ## 数据与权限
 
-仅后台同源、会话和 CSRF 校验后的 POST 可触发外部操作。以[官方 REST 定义](https://developers.google.com/deep-review/reference/rest)和 [Discovery](https://deepreview.googleapis.com/$discovery/rest?version=v1) 为准。服务器用 OAuth 刷新令牌换取短期访问令牌，项目及密钥只从环境读取。固定 HTTPS 地址、拒绝重定向、限制超时及响应大小，不透传错误正文。仅创建时可显式配置独立 Gemini 计费密钥。
+仅后台同源、会话和 CSRF 校验后的 POST 可触发外部操作。以[官方 REST 定义](https://developers.google.com/deep-review/reference/rest)和 [Discovery](https://deepreview.googleapis.com/$discovery/rest?version=v1) 为准。服务器用 OAuth 刷新令牌换取短期访问令牌，支持用户 ADC 文件或显式环境变量，优先使用指定文件，默认不附加计费密钥。固定 HTTPS 地址、拒绝重定向、限制超时及响应大小，不透传错误正文。仅创建时可显式配置独立 Gemini 计费密钥。
 
 ## 生命周期
 
@@ -16,4 +16,5 @@ SQLite v33 单表按报告、版本和请求 UUID 记录。仅管理员选择的
 
 ## 更新历史
 
+- 2026-12-30 v1.1 支持用户 ADC 和奖励额度展示。
 - 2026-12-30 v1.0 初版。

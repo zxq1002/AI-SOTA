@@ -375,14 +375,40 @@ curl -sI https://aisota.win/admin/login | grep -iE '^(http/|cache-control):'
 
 ### Deep Review
 
-默认关闭。按 [Google 认证说明](https://developers.google.com/deep-review/docs/authentication)启用 `deepreview.googleapis.com`，使用具备项目配额权限的用户完成 OAuth 离线授权，范围须包含 `https://www.googleapis.com/auth/cloud-platform`。本站使用刷新令牌模式。仅在站点容器环境配置以下变量。可在目标机部署目录权限 0600 的 `.env` 中设置，重建站点容器后生效。部署脚本不会从本机 deploy.env 转发这些变量。不要放进 Worker 环境、站点配置 JSON 或版本库。
+默认关闭。按 [Google 认证说明](https://developers.google.com/deep-review/docs/authentication)在目标项目启用 `deepreview.googleapis.com`，授权账号须具备该项目配额使用权限。本站支持 [gcloud 用户 ADC](https://docs.cloud.google.com/docs/authentication/set-up-adc-local-dev-environment)（`authorized_user`），不支持服务账号或外部身份配置文件。令牌刷新使用固定的 Google OAuth 地址。
+
+本机使用以下命令授权并启动。已有 ADC 时先确认账号，重新登录会覆盖原文件。
+
+```sh
+gcloud auth application-default login --scopes=https://www.googleapis.com/auth/cloud-platform
+DEEP_REVIEW_ENABLED=true DEEP_REVIEW_PROJECT=your-project-id npm run dev
+```
+
+如已有本地环境文件，也可用 `node --env-file=.env.deep-review --watch src/server.js`。仅查询额度不会上传报告或发起评审。免费模式下留空 `DEEP_REVIEW_GEMINI_API_KEY`，通用 `GEMINI_API_KEY` 不参与 Deep Review。
 
 | 变量 | 说明 |
 |---|---|
-| `DEEP_REVIEW_ENABLED` | 显式设置 true 开启，缺少必填项时关闭 |
-| `DEEP_REVIEW_PROJECT` | Google Cloud 项目 ID，用作 x-goog-user-project |
-| `DEEP_REVIEW_CLIENT_ID`、`DEEP_REVIEW_CLIENT_SECRET`、`DEEP_REVIEW_REFRESH_TOKEN` | 同一 OAuth 客户端和授权用户的凭据 |
-| `DEEP_REVIEW_GEMINI_API_KEY` | 可选，仅创建评审时传递并由该项目承担推理费，不读取通用 Gemini 密钥 |
+| `DEEP_REVIEW_ENABLED` | 显式设置 true 开启 |
+| `DEEP_REVIEW_PROJECT` | Google Cloud 项目 ID，用作 x-goog-user-project。省略时取 ADC 中的 quota_project_id |
+| `DEEP_REVIEW_CREDENTIALS_FILE` | 可选，指定站点进程可读的 ADC JSON 路径，优先于 GOOGLE_APPLICATION_CREDENTIALS |
+| `DEEP_REVIEW_CLIENT_ID`、`DEEP_REVIEW_CLIENT_SECRET`、`DEEP_REVIEW_REFRESH_TOKEN` | 兼容旧配置，无显式文件时可使用同一 OAuth 客户端和授权用户的三个字段 |
+| `DEEP_REVIEW_GEMINI_API_KEY` | 可选，仅创建评审时提供。配置后绕过免费额度，由密钥项目承担推理费 |
+
+未指定文件且三个旧认证字段均为空时，读取 `$CLOUDSDK_CONFIG/application_default_credentials.json`，默认目录为 `~/.config/gcloud`。启动时读取一次，项目缺失、文件不可读、类型错误或凭据不完整均关闭功能，不自动切换到其他身份。更新后重启站点。
+
+容器部署时在目标机部署目录权限 0600 的 `.env` 设置开关、项目 ID 及 `DEEP_REVIEW_CREDENTIALS_FILE=/run/secrets/google-credentials.json`。部署脚本不会从本机 deploy.env 转发这些变量。仅向站点挂载单个只读文件，限制为容器 node 用户可读，勿将凭据放入仓库、数据目录、站点配置 JSON 或 Worker 环境。例如在目标机的 `docker-compose.override.yml` 添加以下挂载后重建站点容器。
+
+```yaml
+services:
+  app:
+    volumes:
+      - type: bind
+        source: /etc/ai-sota/google-credentials.json
+        target: /run/secrets/google-credentials.json
+        read_only: true
+        bind:
+          create_host_path: false
+```
 
 先备份数据库、升级执行器至 1.23.0，再发布站点并启用。SQLite v33 新增 deep_reviews 表，含报告外审原文，备份按私密数据保护。跨版本回退前先处理在途任务并按既有流程恢复升级前快照。停用前按需清理远端文档。Alpha 接口以 [REST 文档](https://developers.google.com/deep-review/reference/rest) 为准，使用合成报告验证额度、预估、提交、刷新、删除与再次审议，检查浏览器和日志无凭据。
 
@@ -433,7 +459,7 @@ curl -sI https://aisota.win/admin/login | grep -iE '^(http/|cache-control):'
 
 ## 本文更新历史
 
-- 2026-12-30 · v1.92.0 新增 Deep Review 认证与 v33 上线说明。
+- 2026-12-30 · v1.92.0 新增 Deep Review 用户 ADC、免费模式与 v33 上线说明。
 
 - 2026-12-29 · v1.91.0：补充 v32 数据库迁移（`topics.pre_research_mode` 与私有预研表 `topic_pre_research`）的升级前备份、跨版本回滚与站点/执行器整包回退说明（Issue #334 第二片）。
 - 2026-12-29 · v1.88.0：新增 `DISCUSS_AUTO_R4_TOPICS` 单议题灰度与重启生效说明、`topic_r4_attempts` 幂等附表的一致备份/关闭优先/混部排空回滚约束（Issue #325，执行器本片不变）。

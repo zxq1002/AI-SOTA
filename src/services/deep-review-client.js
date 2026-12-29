@@ -74,7 +74,9 @@ export function deepReviewClient(config, fetcher = fetch) {
     async quota() {
       const q = await call('/v1/userQuota');
       const count = n => Number.isSafeInteger(n) && n >= 0 ? n : 0;
-      return `每周滑动额度 ${count(q.maxReviewCountPerWeek)}，已用 ${count(q.usedReviewCount)}，剩余 ${count(q.remainingReviewCount)}`;
+      const bonus = count(q.bonusReviewCount);
+      return `滚动 7 天额度 ${count(q.maxReviewCountPerWeek)}，已用 ${count(q.usedReviewCount)}，免费可用共 ${count(q.remainingReviewCount)} 次`
+        + (bonus ? `（含奖励 ${bonus} 次）` : '');
     },
     async upload(text, id) {
       const { name } = await call(`/upload/v1/documents?uploadType=media&requestId=${id}`, 'POST', text);
