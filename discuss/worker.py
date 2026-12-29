@@ -10797,21 +10797,29 @@ def _context_paths_from_archive(wd, archive_root):
         if not value:
             continue
         raw_path = Path(value)
-        candidates = [raw_path] if raw_path.is_absolute() else [wd_path / raw_path, HOME / raw_path]
-        for candidate in candidates:
-            try:
-                rel = candidate.relative_to(wd_path)
-            except ValueError:
+        if raw_path.is_absolute():
+            candidate = raw_path
+        else:
+            # 与 CouncilDispatch.check_voting_context 一致：相对路径以项目根 HOME 为基准。
+            if not raw_path.parts or any(part == ".." for part in raw_path.parts):
                 continue
-            normalized = _normalize_material_rel(str(rel))
-            if normalized:
-                paths.add(normalized)
-                break
+            candidate = HOME / raw_path
+        try:
+            rel = candidate.relative_to(wd_path)
+        except ValueError:
+            continue
+        normalized = _normalize_material_rel(str(rel))
+        if normalized:
+            paths.add(normalized)
     return True, paths
 
 
-def capture_material_snapshot(wd, topic, stage, run_id, archive_root):
-    """派发时为当前阶段绑定实际内联材料与工作稿的路径和内容摘要；后续核验只接受这一版本。"""
+def _sanitize_dispatch_prompt_text(text):
+    return re.sub(r"[\x00-\x09\x0b-\x1f\x7f]", "", str(text or ""))
+
+
+def capture_material_snapshot(wd, topic, stage, run_id, archive_root, prompt=None):
+    """派发时绑定进入可信席位提示的实际内联材料与工作稿路径及内容摘要；后续核验只接受这一版本。"""
     if (not wd or not isinstance(topic, dict) or topic.get("id") is None or not topic.get("publicId")
             or stage not in ("r2", "r3", "r4")
             or not isinstance(run_id, str) or not run_id.strip() or len(run_id) > 200
@@ -10819,8 +10827,9 @@ def capture_material_snapshot(wd, topic, stage, run_id, archive_root):
         return None
     root = tuple(archive_root)
     args_present, context_paths = _context_paths_from_archive(wd, root)
-    # 无法证明实际内联（args 缺失或不可解析）时不得退回磁盘上任意文件，按未内联处理。
+    # 无法证明实际内联（args 缺失/不可解析或未出现在本次实际派发提示中）时按未内联处理。
     inlined = context_paths if args_present else set()
+    prompt_text = _sanitize_dispatch_prompt_text(prompt) if isinstance(prompt, str) else ""
     materials = {}
     for role in ("body", "evidence", "brief"):
         rel = f"sota/{stage}-{role}.md"
@@ -10829,6 +10838,9 @@ def capture_material_snapshot(wd, topic, stage, run_id, archive_root):
         try:
             text = safe_read(wd, *split_rel(rel), errors="strict")
         except Exception:
+            continue
+        content = _sanitize_dispatch_prompt_text(text).strip()
+        if not prompt_text or not content or content not in prompt_text:
             continue
         materials[rel] = {"sha256": _sha256_text(text), "role": role}
     manuscript = None
@@ -10976,22 +10988,37 @@ def resolve_stage_report_file(wd, stage, result):
     return _normalize_material_rel(report)
 
 
-def manuscript_snapshot(wd, stage, result):
-    """稿件快照按内容摘要计算：路径变化、缺失字段或新出现的材料键不算修订。"""
-    report_file = resolve_stage_report_file(wd, stage, result)
-    report_sha = None
-    if report_file and wd:
-        try:
-            report_sha = _sha256_text(safe_read(wd, *split_rel(report_file), errors="strict"))
-        except Exception:
+def manuscript_snapshot(wd, stage, result, material_binding=None):
+    """稿件快照按内容摘要计算：优先采用派发时绑定的实际送审版本；缺失/漂移不得提供变化依据。"""
+    if isinstance(material_binding, dict):
+        manuscript = material_binding.get("manuscript") if isinstance(material_binding.get("manuscript"), dict) else None
+        report_file = manuscript.get("path") if manuscript else None
+        report_sha = manuscript.get("sha256") if manuscript else None
+        if not (isinstance(report_sha, str) and re.fullmatch(r"[0-9a-f]{64}", report_sha)):
             report_sha = None
-    materials = {}
-    roles = list(R4_MATERIALS) if stage in ("r4", RESUME_REVISION) else []
-    for name in roles:
-        try:
-            materials[name] = _sha256_text(safe_read(wd, "sota", name, errors="strict"))
-        except Exception:
-            continue
+        materials = {}
+        bound_materials = material_binding.get("materials")
+        for rel, entry in (bound_materials.items() if isinstance(bound_materials, dict) else []):
+            if not isinstance(rel, str) or not isinstance(entry, dict):
+                continue
+            sha = entry.get("sha256")
+            if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha):
+                materials[rel.rsplit("/", 1)[-1]] = sha
+    else:
+        report_file = resolve_stage_report_file(wd, stage, result)
+        report_sha = None
+        if report_file and wd:
+            try:
+                report_sha = _sha256_text(safe_read(wd, *split_rel(report_file), errors="strict"))
+            except Exception:
+                report_sha = None
+        materials = {}
+        roles = list(R4_MATERIALS) if stage in ("r4", RESUME_REVISION) else []
+        for name in roles:
+            try:
+                materials[name] = _sha256_text(safe_read(wd, "sota", name, errors="strict"))
+            except Exception:
+                continue
     content = {"reportSha256": report_sha, "materials": {k: v for k, v in materials.items() if v is not None}}
     digest = None
     if report_sha is not None or content["materials"]:
@@ -11399,7 +11426,38 @@ def _material_text_from(value):
     return ""
 
 
-def _quote_claim_compatible(parent_span, parent_quote, current_span, current_quote):
+def _strip_quote_locator(quote, anchor_id=None):
+    text = str(quote or "").strip()
+    if valid_claim_anchor_id(anchor_id or "") and text.count(anchor_id) == 1:
+        text = text.replace(anchor_id, " ", 1)
+    for pattern in (
+        r"^(?:条款|附录|证据|条目)\s*[A-Za-z]{0,16}[-_.]?\d+(?:[._/-]\d+)*[A-Za-z]?(?:[条款项])?\s*",
+        r"^第[一二三四五六七八九十百千零〇0-9]+[条章节项款](?:第[一二三四五六七八九十百千零〇0-9]+[款项目])?\s*",
+    ):
+        text = re.sub(pattern, "", text, count=1)
+    return text
+
+
+def _quote_local_edit_compatible(parent_quote, current_quote, anchor_id=None):
+    """不同引文仅在开头主体保持显著连续前缀的局部修改下可视为同一论断；整题替换保守拒绝。"""
+    p_key = _claim_atom_key(_strip_quote_locator(parent_quote, anchor_id))
+    c_key = _claim_atom_key(_strip_quote_locator(current_quote, anchor_id))
+    if not p_key or not c_key:
+        return False
+    if p_key == c_key:
+        return True
+    shorter = min(len(p_key), len(c_key))
+    if shorter < 2:
+        return False
+    prefix = 0
+    for left, right in zip(p_key, c_key):
+        if left != right:
+            break
+        prefix += 1
+    return prefix >= 2 and prefix * 2 >= shorter
+
+
+def _quote_claim_compatible(parent_span, parent_quote, current_span, current_quote, anchor_id=None):
     """同一句/段可含并列论断时，具体引文必须唯一绑定到同一从句原子或整段文本。"""
     if not parent_span or not current_span or not parent_quote or not current_quote:
         return False
@@ -11411,6 +11469,8 @@ def _quote_claim_compatible(parent_span, parent_quote, current_span, current_quo
         return False
     if parent_quote_k == current_quote_k:
         return True
+    if not _quote_local_edit_compatible(parent_quote, current_quote, anchor_id):
+        return False
     parent_whole = parent_quote_k == parent_span_k
     current_whole = current_quote_k == current_span_k
     if parent_whole or current_whole:
@@ -11462,7 +11522,7 @@ def claim_anchor_matches(parent_anchor, observation):
         return False
     if parent_span.count(parent_quote) != 1 or current_span.count(current_quote) != 1:
         return False
-    return _quote_claim_compatible(parent_span, parent_quote, current_span, current_quote)
+    return _quote_claim_compatible(parent_span, parent_quote, current_span, current_quote, anchor_id)
 
 
 def _span_lines_bounds(span):
@@ -11588,8 +11648,9 @@ def span_lineage(parent_anchor, observation):
         if not (parent_quote == current_quote and parent_text.count(parent_quote) == 1
                 and current_text.count(current_quote) == 1):
             return False
-    # 同一句内的并列论断（逗号/顿号分隔）必须唯一绑定到同一从句，不按整句或行位置合并。
-    if not _quote_claim_compatible(parent_text, parent_quote, current_text, current_quote):
+    # 同一句内的并列论断（逗号/顿号分隔）必须唯一绑定到同一从句，且改稿须为局部修改。
+    anchor_id = (parent_anchor or {}).get("claimAnchorId") or (observation or {}).get("claimAnchorId") or None
+    if not _quote_claim_compatible(parent_text, parent_quote, current_text, current_quote, anchor_id):
         return False
     # 同句局部修订必须落在真实 diff 映射的同一局部块内。
     return _line_range_has_lineage(parent_lines, current_lines, p_bounds, c_bounds)
@@ -11706,8 +11767,8 @@ class StrongBlockerTracker:
         self.attempt_id = None
         self.trust_cache = {}
         self.formal_valid = _formal_review_valid(verdict)
-        self.manuscript = manuscript_snapshot(wd, stage, result)
         self.material_binding = _material_binding_for(wd, topic, stage, control, self.archive_parts)
+        self.manuscript = manuscript_snapshot(wd, stage, result, self.material_binding)
 
     def _trust_for(self, row):
         key = (row["seat"], row["seatIndex"])
@@ -13036,14 +13097,15 @@ def r4_cycle_result_ack_accepted(response, payload=None):
             break
     if not isinstance(ack, dict) or ack.get("accepted") is not True:
         return False
-    if isinstance(payload, dict):
-        for field in ("startEventId", "originResumeEventId", "dispatchResumeEventId",
-                      "autoNo", "executionMode"):
-            if field not in ack:
-                return False
-            expected, actual = payload.get(field), ack.get(field)
-            if actual != expected or type(actual) is not type(expected):
-                return False
+    if not isinstance(payload, dict):
+        return False
+    for field in ("startEventId", "originResumeEventId", "dispatchResumeEventId",
+                  "autoNo", "executionMode"):
+        if field not in ack:
+            return False
+        expected, actual = payload.get(field), ack.get(field)
+        if actual != expected or type(actual) is not type(expected):
+            return False
     return True
 
 
@@ -15727,7 +15789,7 @@ class CouncilDispatch:
                     try:
                         capture_material_snapshot(
                             self.wd, getattr(self.worker, "topic", None), self.stage,
-                            self.run_id, tuple(parts))
+                            self.run_id, tuple(parts), prompt=payload.get("prompt"))
                     except Exception:
                         pass
                     self._material_snapshot_captured = True
