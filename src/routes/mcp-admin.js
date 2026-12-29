@@ -5,13 +5,14 @@ import { html } from '../lib/html.js';
 import { BriefingOAuthError } from '../services/briefing-oauth.js';
 import { validateCallbackLines } from './briefing-oauth.js';
 import { filterGrants, mergeMcpClients, parseClientFilter, sanitizeClientFilter, serviceSummary, clientsForService } from '../lib/mcp-admin.js';
+import { REPORT_BUSINESS_SCOPES } from '../services/report-oauth.js';
 import {
   mcpTopTabs, serviceTabs, mcpOverviewBody, mcpServiceOverviewBody, reportCategoriesPanel,
   mcpAuthorizationsBody, mcpAccessClientsBody, mcpClientsBody, mcpReportSettingsBody,
 } from '../views/mcp.js';
 
 const BRIEFING_SCOPES = ['briefings:submit', 'briefings:read-own'];
-const REPORT_SCOPES = ['reports:publish', 'reports:read'];
+const REPORT_SCOPES = REPORT_BUSINESS_SCOPES;
 
 export function registerMcpAdmin(admin, {
   oauth, reportOauth, briefings, store, ctx = () => ({}),

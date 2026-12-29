@@ -1,6 +1,6 @@
 # 架构与流程
 
-> 版本 v1.83.1 · 更新日期 2026-12-26 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.90.0 · 更新日期 2026-12-29 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 站点的设计要点、报告发布流程、格式选择与视觉规范。总体结构图与组件职责见 [README §2 架构总览](../README.md#2-架构总览)。
 
@@ -8,6 +8,7 @@
 
 - **应用**：Fastify 5；页面在服务端用模板渲染，前端只有少量原生 JavaScript，不依赖外部 CDN（Mermaid 随镜像分发，只在含图表的页面按需加载）。
 - **存储**：单个 SQLite 文件，WAL 模式；报告、版本、规则、审计记录、议题都在其中。备份使用 `VACUUM INTO` 生成一致性快照。
+- **报告 MCP OAuth 与私有读取范围**：报告资源（`/mcp/reports`）在共享 OAuth 核心上使用独立策略：支持 `reports:publish`、`reports:read`、`reports:private:read` 与 `offline_access`，其中省略 scope 的授权请求缺省仍为 `reports:publish reports:read`，发现文档与默认 401 挑战才列出完整集合；`reports:private:read` 依赖 `reports:read`，同意页仅在客户端请求时展示独立复选框且默认不勾选，经管理员 TOTP 与显式勾选后写入 grant，consent 与 refresh 均校验组合，旧 grant/token 不自动扩权，撤销按整条 grant 生效。工具执行前再次 `revalidate` 当前访问令牌并以返回的最新身份派生受控读取范围；`report-read.js` 将报告 MCP 的公开/双读范围交给 `store.js` 的固定 SQL 条件，统一要求 `status = 'published'`、当前版本存在且属于本报告（`v.id = r.current_version_id` 且 `v.report_id = r.id`）及允许的 `visibility`，并同步约束 total、分页、片段二次读取、目录/正文与同组关联；未知受控范围值 fail-closed，禁止 `publicOnly: false` 或全库后过滤。`report-read.js` 的其他调用（执行器内部只读路由）缺省保持公开限定与 `visibleContentOnly`/`excludeReportId`，MCP 响应在白名单 DTO 中增加 `visibility`；私密网页口令、公开页面/列表/搜索/RSS/sitemap、缓存与发布工具拒绝私有目标的边界不变。
 - **简报来源与接入**：来源名单独立存于 `briefing_channels`，`channel_key` 为稳定身份；每个系列在 `briefing_feeds.transports` 保存允许的 MCP／HTTP 写入方式。提交必须同时满足系列和凭据的协议权限，来源品牌不决定通道。MCP 支持固定令牌与 OAuth，OAuth 客户端的受信回调独立于来源配置，管理员批准同一来源下的具体系列与权限。v11 数据迁移保留预置来源键和旧系列双协议能力；v12 增加客户端认证方式、密钥摘要及令牌级权限范围，旧客户端仍使用 none，旧 access 按原授权范围校验。普通报告与讨论执行器不受影响。
 - **列表查询**：首页分组与平铺均在 SQLite 中分页，不截断报告总量；分组模式先在完整筛选结果中选择主报告，再读取当前页及其关联成员。分组信息与可见成员数量批量查询，查询次数不随分组数量增长；同日期报告按 ID 保持稳定顺序，异常页码会归一并限制在有效页数内。
 - **短链接**：每篇报告建档时分配随机短码（迁移 v18 的 `reports.short_code`，存量报告启动时补齐），`/s/<短码>` 以 302 跳到当前链接标识对应的 `/r/` 地址，访问控制仍在 `/r/` 处理；修改链接标识不影响已分享的短链接。报告页“分享”卡片给出短链接与二维码。

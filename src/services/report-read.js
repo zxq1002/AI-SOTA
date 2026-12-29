@@ -1,9 +1,12 @@
-// 报告 MCP 公开报告只读检索服务：
-// 复用 store 的公开过滤、搜索、分组与片段能力，以及 markdown.js / inline-images.js 的
+// 报告只读检索服务（报告 MCP 与执行器内部只读路由共用）：
+// 复用 store 的受控过滤、搜索、分组与片段能力，以及 markdown.js / inline-images.js 的
 // 同一解析链路，统一完成参数校验、白名单 DTO、版本一致性、紧急禁图、章节截取与字符续读。
-import { normCategory, VISIBLE_SEARCH_TEXT } from './store.js';
+// 报告 MCP 通过受控 readScope 选择公开或公开+已上架私有；其他调用缺省维持公开范围。
+import { normCategory, VISIBLE_SEARCH_TEXT, MCP_REPORT_READ_SCOPES } from './store.js';
 import { extractMarkdownSection } from '../lib/markdown.js';
 import { inspectMarkdownInlineImages } from '../lib/inline-images.js';
+
+export { MCP_REPORT_READ_SCOPES };
 
 const MAX_QUERY_LENGTH = 80;
 const MAX_SLUG_LENGTH = 200;
@@ -31,6 +34,27 @@ function failer(deps) {
 function excludeReportIdOf(deps) {
   const value = deps?.excludeReportId;
   return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+function readScopeOf(deps) {
+  const value = deps?.readScope;
+  if (value === undefined) return undefined;
+  if (value === MCP_REPORT_READ_SCOPES.public || value === MCP_REPORT_READ_SCOPES.publicPrivate) return value;
+  throw new Error('Invalid report read scope');
+}
+
+function allowsPrivate(scope) {
+  return scope === MCP_REPORT_READ_SCOPES.publicPrivate;
+}
+
+function visibilityAllowed(row, scope) {
+  if (!row) return false;
+  if (row.visibility === 'public') return true;
+  return allowsPrivate(scope) && row.visibility === 'private';
+}
+
+function visibilityOf(row) {
+  return row.visibility === 'private' ? 'private' : 'public';
 }
 
 function asArgs(args, fail) {
@@ -116,7 +140,7 @@ function groupView(origin, group) {
   return { slug: group.slug, title: group.title, url: groupUrl(origin, group.slug) };
 }
 
-function summaryItem(store, row, origin, groupMap, { query, includeSnippet = false, visibleContentOnly = false } = {}) {
+function summaryItem(store, row, origin, groupMap, { query, includeSnippet = false, visibleContentOnly = false, readScope, includeVisibility = false } = {}) {
   const group = row.group_id ? groupMap.get(row.group_id) : null;
   return {
     slug: row.slug,
@@ -124,6 +148,7 @@ function summaryItem(store, row, origin, groupMap, { query, includeSnippet = fal
     category: row.category,
     tags: tagList(row.tags),
     summary: row.summary || '',
+    ...(includeVisibility ? { visibility: visibilityOf(row) } : {}),
     published_at: row.published_at || null,
     updated_at: row.cur_created_at || row.updated_at || '',
     current_version: currentVersion(row),
@@ -133,6 +158,7 @@ function summaryItem(store, row, origin, groupMap, { query, includeSnippet = fal
       snippet: store.snippet(row.id, query, {
         visibleContentOnly,
         ...(visibleContentOnly && row[VISIBLE_SEARCH_TEXT] !== undefined ? { visibleText: row[VISIBLE_SEARCH_TEXT] } : {}),
+        ...(readScope !== undefined ? { mcpReadScope: readScope, currentVersionId: row.current_version_id } : {}),
       }),
     } : {}),
     url: publicUrl(origin, row.slug),
@@ -163,6 +189,7 @@ export function searchReports(deps, args = {}) {
   const fail = failer(deps);
   const { store } = deps;
   const origin = deps.origin || '';
+  const readScope = readScopeOf(deps);
   const input = asArgs(args, fail);
   rejectUnknown(input, ['query', 'category', 'tag', 'page', 'limit'], fail);
   const query = requiredString(input, 'query', MAX_QUERY_LENGTH, fail);
@@ -172,12 +199,15 @@ export function searchReports(deps, args = {}) {
   const excludeReportId = excludeReportIdOf(deps);
   const visibleContentOnly = deps?.visibleContentOnly === true;
   const result = store.listReports({
-    publicOnly: true, q: query, category, tag, page, pageSize: limit, clampPage: false,
+    ...(readScope !== undefined ? { mcpReadScope: readScope } : { publicOnly: true }),
+    q: query, category, tag, page, pageSize: limit, clampPage: false,
     ...(excludeReportId !== null ? { excludeReportId } : {}),
     ...(visibleContentOnly ? { visibleContentOnly: true } : {}),
   });
   const groupMap = store.getGroupsByIds(result.rows.map((row) => row.group_id).filter(Boolean));
-  const items = result.rows.map((row) => summaryItem(store, row, origin, groupMap, { query, includeSnippet: true, visibleContentOnly }));
+  const items = result.rows.map((row) => summaryItem(store, row, origin, groupMap, {
+    query, includeSnippet: true, visibleContentOnly, readScope, includeVisibility: readScope !== undefined,
+  }));
   return pageResult(result, limit, items);
 }
 
@@ -186,6 +216,7 @@ export function listRecentReports(deps, args = {}) {
   const { store } = deps;
   const origin = deps.origin || '';
   const clock = typeof deps.clock === 'function' ? deps.clock : Date.now;
+  const readScope = readScopeOf(deps);
   const input = asArgs(args, fail);
   rejectUnknown(input, ['days', 'time_basis', 'category', 'tag', 'page', 'limit'], fail);
   const days = integerArg(input, 'days', { min: MIN_DAYS, max: MAX_DAYS, fallback: DEFAULT_DAYS }, fail);
@@ -196,10 +227,13 @@ export function listRecentReports(deps, args = {}) {
   const { page, limit } = pageArgs(input, fail);
   const since = new Date(Number(clock()) - days * DAY_MS).toISOString();
   const result = store.listReports({
-    publicOnly: true, since, timeBasis, category, tag, page, pageSize: limit, clampPage: false,
+    ...(readScope !== undefined ? { mcpReadScope: readScope } : { publicOnly: true }),
+    since, timeBasis, category, tag, page, pageSize: limit, clampPage: false,
   });
   const groupMap = store.getGroupsByIds(result.rows.map((row) => row.group_id).filter(Boolean));
-  const items = result.rows.map((row) => summaryItem(store, row, origin, groupMap));
+  const items = result.rows.map((row) => summaryItem(store, row, origin, groupMap, {
+    readScope, includeVisibility: readScope !== undefined,
+  }));
   return pageResult(result, limit, items);
 }
 
@@ -207,28 +241,32 @@ export function getReportOutline(deps, args = {}) {
   const fail = failer(deps);
   const { store } = deps;
   const origin = deps.origin || '';
+  const readScope = readScopeOf(deps);
+  const includeVisibility = readScope !== undefined;
   const input = asArgs(args, fail);
   rejectUnknown(input, ['slug'], fail);
   const slug = requiredString(input, 'slug', MAX_SLUG_LENGTH, fail);
   const excludeReportId = excludeReportIdOf(deps);
   const row = store.getReportBySlug(slug);
-  if (!row || row.status !== 'published' || row.visibility !== 'public' || !row.current_version_id) {
+  if (!row || row.status !== 'published' || !visibilityAllowed(row, readScope) || !row.current_version_id) {
     fail(404, 'not_found', 'Report not found');
   }
   if (excludeReportId !== null && row.id === excludeReportId) {
     fail(404, 'not_found', 'Report not found');
   }
   const version = store.getVersionById(row.current_version_id);
-  if (!version) fail(404, 'not_found', 'Report not found');
+  if (!version || version.report_id !== row.id) fail(404, 'not_found', 'Report not found');
   const groupMap = row.group_id ? store.getGroupsByIds([row.group_id]) : new Map();
   const group = row.group_id ? groupMap.get(row.group_id) : null;
   const related = row.group_id
-    ? store.groupMembers(row.group_id, { publicOnly: true })
-      .filter((member) => member.id !== row.id && member.id !== excludeReportId && member.status === 'published' && member.visibility === 'public')
+    ? store.groupMembers(row.group_id, readScope !== undefined ? { mcpReadScope: readScope } : { publicOnly: true })
+      .filter((member) => member.id !== row.id && member.id !== excludeReportId
+        && member.status === 'published' && visibilityAllowed(member, readScope))
       .map((member) => ({
         slug: member.slug,
         title: member.title,
         category: member.category,
+        ...(includeVisibility ? { visibility: visibilityOf(member) } : {}),
         published_at: member.published_at || null,
         updated_at: member.cur_created_at || member.updated_at || '',
         url: publicUrl(origin, member.slug),
@@ -240,6 +278,7 @@ export function getReportOutline(deps, args = {}) {
     category: row.category,
     tags: tagList(row.tags),
     summary: row.summary || '',
+    ...(includeVisibility ? { visibility: visibilityOf(row) } : {}),
     published_at: row.published_at || null,
     updated_at: row.cur_created_at || row.updated_at || '',
     current_version: currentVersion(row, version),
@@ -255,6 +294,8 @@ export function getReport(deps, args = {}) {
   const fail = failer(deps);
   const { store } = deps;
   const origin = deps.origin || '';
+  const readScope = readScopeOf(deps);
+  const includeVisibility = readScope !== undefined;
   const input = asArgs(args, fail);
   rejectUnknown(input, ['slug', 'section', 'expected_version', 'offset', 'max_chars'], fail);
   const slug = requiredString(input, 'slug', MAX_SLUG_LENGTH, fail);
@@ -272,14 +313,14 @@ export function getReport(deps, args = {}) {
 
   const excludeReportId = excludeReportIdOf(deps);
   const row = store.getReportBySlug(slug);
-  if (!row || row.status !== 'published' || row.visibility !== 'public' || !row.current_version_id) {
+  if (!row || row.status !== 'published' || !visibilityAllowed(row, readScope) || !row.current_version_id) {
     fail(404, 'not_found', 'Report not found');
   }
   if (excludeReportId !== null && row.id === excludeReportId) {
     fail(404, 'not_found', 'Report not found');
   }
   const version = store.getVersionById(row.current_version_id);
-  if (!version) fail(404, 'not_found', 'Report not found');
+  if (!version || version.report_id !== row.id) fail(404, 'not_found', 'Report not found');
   const current = currentVersion(row, version);
   if (expectedVersion !== undefined && expectedVersion !== version.seq) {
     fail(409, 'version_changed', 'Report version changed; call get_report_outline again', -32000, { current_version: current });
@@ -321,6 +362,7 @@ export function getReport(deps, args = {}) {
   return {
     slug: row.slug,
     title: row.title,
+    ...(includeVisibility ? { visibility: visibilityOf(row) } : {}),
     current_version: current,
     url: publicUrl(origin, row.slug),
     ...(matched ? {

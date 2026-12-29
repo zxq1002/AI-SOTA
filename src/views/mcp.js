@@ -2,8 +2,10 @@
 import { html, raw, dateTime } from '../lib/html.js';
 import { callbackCandidateKey } from '../services/briefing-oauth.js';
 import { REPORT_MCP_TOOL_REGISTRY, REPORT_MCP_TOOLS } from '../content/report-mcp-tools.js';
+import { reportScopeLabel } from './report-oauth.js';
 
 const csrfField = (csrf) => html`<input type="hidden" name="_csrf" value="${csrf}">`;
+export const REPORT_SCOPE_GUIDE = 'reports:publish 发布报告解读（仅可更新公开解读，私有报告始终拒绝） · reports:read 检索和阅读公开报告、查询格式规约与报告状态 · reports:private:read 读取已上架私密报告（需基础读取）（仅在 OAuth 同意页显式勾选并经 TOTP 确认后授予，撤销需整条吊销授权）';
 const at = (ms) => ms ? `${dateTime(new Date(ms).toISOString())}（北京时间）` : '—';
 const badge = (ok, on, off) => html`<span class="badge ${ok ? 'ok' : 'off'}">${ok ? on : off}</span>`;
 const clientHref = (id) => `/admin/mcp/clients#client-${encodeURIComponent(id)}`;
@@ -55,6 +57,7 @@ export function mcpOverviewBody({ briefing, report, autoPublish, sourceCount, fi
       lines: [
         ['OAuth', `客户端 ${report.summary.clients} · 现存授权 ${report.summary.existing} · 待兑换 ${report.summary.awaiting} · 最近令牌 ${at(report.summary.lastTokenAt)}`],
         ['已开放分类', '报告解读（interpretation）'],
+        ['权限说明', REPORT_SCOPE_GUIDE],
         ['自动上架', badge(autoPublish, '已开启', '已关闭')],
       ],
       actions: [['/admin/mcp/reports', '进入服务', true], ['/admin/mcp/reports/authorizations', '授权管理'], ['/admin/mcp/reports/settings', '发布设置'], ['/admin/mcp/reports/clients', '接入客户端']],
@@ -75,6 +78,7 @@ export function mcpServiceOverviewBody({ service, resource, scopes, enabled = tr
       scopes,
       lines: [
         ['OAuth', `客户端 ${summary.clients} · 现存授权 ${summary.existing} · 待兑换 ${summary.awaiting} · 最近令牌 ${at(summary.lastTokenAt)}`],
+        ...(service === 'report' ? [['权限说明', REPORT_SCOPE_GUIDE]] : []),
         ...extra,
       ],
       actions: [[`${base}/authorizations`, '授权管理', true], [`${base}/clients`, '接入客户端'], ['/admin/mcp/clients', '共享客户端与回调']],
@@ -101,7 +105,7 @@ export function reportCategoriesPanel({ registry = REPORT_MCP_TOOL_REGISTRY, too
     ${categories.map((entry) => {
       const categoryTools = tools.filter((tool) => entry.tools.includes(tool.name));
       return html`<article class="oauth-connection"><div class="page-head"><strong>${entry.category === 'interpretation' ? '报告解读' : entry.category}</strong>${badge(true, '已开放', '')}</div>
-        <dl class="oauth-facts"><dt>分类标识</dt><dd><code>${entry.category}</code></dd><dt>工具</dt><dd>${joinCodes(categoryTools.map((tool) => tool.name))}</dd><dt>通用工具</dt><dd>${commonTools}</dd><dt>权限</dt><dd><code>reports:publish</code> · <code>reports:read</code></dd></dl></article>`;
+        <dl class="oauth-facts"><dt>分类标识</dt><dd><code>${entry.category}</code></dd><dt>工具</dt><dd>${joinCodes(categoryTools.map((tool) => tool.name))}</dd><dt>通用工具</dt><dd>${commonTools}</dd><dt>权限</dt><dd>分类发布 <code>reports:publish</code> · 通用读取 <code>reports:read</code> · 私密读取（需通用读取） <code>reports:private:read</code></dd></dl></article>`;
     })}
   </section>`;
 }
@@ -109,8 +113,8 @@ export function reportCategoriesPanel({ registry = REPORT_MCP_TOOL_REGISTRY, too
 function permissionName(service, scope) {
   const names = service === 'briefing'
     ? { 'briefings:submit': '提交简报', 'briefings:read-own': '查询自身简报', offline_access: '离线刷新' }
-    : { 'reports:publish': '发布报告', 'reports:read': '查询格式规约与报告状态', offline_access: '离线刷新' };
-  return names[scope] || scope;
+    : null;
+  return names ? names[scope] || scope : reportScopeLabel(scope);
 }
 const REVOCATION_REASONS = {
   authorization_code_replay: '检测到授权码重复使用，请重新授权',
@@ -146,8 +150,9 @@ export function mcpAuthorizationsBody({ service, enabled, resource, grants, clie
   return html`
     ${message ? html`<p class="flash error" role="alert">${message}</p>` : ''}
     <div class="page-head"><div><h1>${service === 'briefing' ? '科技资讯简报 MCP · 授权管理' : '报告发布 MCP · 授权管理'}</h1><p>授权确认与吊销按服务隔离；客户端注册与回调信任在共享页维护。</p></div><a class="btn" href="/admin/mcp/clients">客户端与回调</a></div>
-    <section class="panel"><h2>连接地址</h2><p class="desc">${service === 'briefing' ? '科技资讯简报 MCP 的 OAuth 资源地址。实际权限由管理员批准的来源与系列决定。' : '报告发布 MCP 的 OAuth 资源地址。授权由管理员在确认页批准。'}</p>
+    <section class="panel"><h2>连接地址</h2><p class="desc">${service === 'briefing' ? '科技资讯简报 MCP 的 OAuth 资源地址。实际权限由管理员批准的来源与系列决定。' : '报告发布 MCP 的 OAuth 资源地址。授权由管理员在确认页批准；reports:private:read 可读取全部已上架私密报告，需同时具备 reports:read，仅在同意页显式勾选并经 TOTP 确认后授予，撤销须整条吊销该授权。'}</p>
       ${enabled ? html`<div class="token-once">${resource}</div>` : html`<p class="flash error" role="alert">尚未配置可信的 HTTPS 站点地址，OAuth 连接暂不可用。</p>`}
+      ${service === 'report' ? html`<p class="hint">授权记录按实际 grant 展示权限；旧授权不含 reports:private:read 时仅能读取公开报告，如需私有权限须重新授权；去掉长期私有权限须吊销整条授权。</p>` : ''}
     </section>
     ${clientFilterProvided ? (clientFilterInvalid ? html`<p class="flash">筛选参数无效，已显示空结果 · <a href="${base}/authorizations">清除筛选</a></p>` : html`<p class="flash">正在筛选客户端：<strong>${clientName || clientFilter}</strong> · <code>${clientFilter}</code> · <a href="${base}/authorizations">清除筛选</a></p>`) : ''}
     <section class="panel"><h2>授权记录</h2><p class="desc">公开客户端刷新时轮换 refresh token 并严格检测重放；机密客户端保持同一 refresh token 并滑动过期。授权确认页需 TOTP。</p>

@@ -310,6 +310,116 @@ test('私密报告：口令至少 8 位，口令页不显示标题且不缓存�
   assert.equal(res.statusCode, 429, '分布式猜测也会被单篇上限拦截');
 });
 
+test('报告 MCP 私有读取授权不改变公开面：/r/:slug 仍需口令、公开聚合不含私有且 MCP 不生成解锁 Cookie', async () => {
+  const { app } = await makeApp();
+  const title = '私密边界标题QZ';
+  const bodyToken = 'MCP_PRIVATE_BOUNDARY_QZ_TOKEN';
+  const slug = 'private-boundary-323';
+  const draft = app.store.createDraft({
+    sourceName: `${slug}.md`, raw: `# ${title}\n\n## 背景\n\n${bodyToken} 私密正文。`,
+    origin: 'web', actor: 'admin',
+    overrides: { title, summary: '私密摘要', category: 'external', visibility: 'private', slug, tags: '私密边界' },
+  });
+  const report = app.store.commitDraft(draft.id, { publish: true, password: 'private-pass-123' }, 'admin').report;
+  assert.equal(report.visibility, 'private');
+  const gid = app.store.saveGroup({ title: '私有边界分组' }, 'admin');
+  app.store.setReportGroup(report.id, gid, null, 'admin');
+  const group = app.store.getGroup(gid);
+
+  const redirectUri = 'https://chatgpt.com/connector_platform_oauth_redirect';
+  const verifier = 'b'.repeat(43);
+  const resource = 'https://reports.test/mcp/reports';
+  app.reportOAuth.openRegistration();
+  const client = app.reportOAuth.register({
+    client_name: '私有读取边界客户端', redirect_uris: [redirectUri], token_endpoint_auth_method: 'none',
+  }, { ip: '127.0.0.1' });
+  const request = app.reportOAuth.authorize({
+    client_id: client.client_id, redirect_uri: redirectUri, response_type: 'code', resource,
+    scope: 'reports:read reports:private:read offline_access',
+    code_challenge: createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256',
+  }, { ip: '127.0.0.1' });
+  app.reportOAuth.requestForSession(request.id, 's');
+  const approved = app.reportOAuth.consent(request.id, {
+    sessionId: 's', approve: true, scopes: ['reports:read', 'reports:private:read'], offlineAccess: true, totpVerified: true,
+  });
+  const oauthToken = app.reportOAuth.token({
+    grant_type: 'authorization_code', client_id: client.client_id, resource, redirect_uri: redirectUri,
+    code: new URL(approved.redirect).searchParams.get('code'), code_verifier: verifier,
+  }, { ip: '127.0.0.1' });
+
+  const mcpCall = (name, args) => app.inject({
+    method: 'POST', url: '/mcp/reports',
+    headers: {
+      host: 'reports.test', 'x-forwarded-proto': 'https', 'content-type': 'application/json',
+      accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2026-07-28',
+      'mcp-method': 'tools/call', 'mcp-name': name, authorization: `Bearer ${oauthToken.access_token}`,
+    },
+    payload: {
+      jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: {
+        name, arguments: args,
+        _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {} },
+      },
+    },
+  });
+  const search = await mcpCall('search_reports', { query: bodyToken });
+  assert.equal(search.statusCode, 200, search.body);
+  const searchValue = search.json().result.structuredContent;
+  assert.equal(searchValue.total, 1);
+  assert.equal(searchValue.items[0].slug, slug);
+  assert.equal(searchValue.items[0].visibility, 'private');
+  assert.equal(search.headers['set-cookie'], undefined, 'MCP 响应不得生成解锁 Cookie');
+  assert.match(search.headers['cache-control'], /no-store/);
+  const read = await mcpCall('get_report', { slug });
+  assert.equal(read.statusCode, 200, read.body);
+  const readValue = read.json().result.structuredContent;
+  assert.equal(readValue.visibility, 'private');
+  assert.ok(readValue.content.includes(bodyToken));
+  assert.equal(read.headers['set-cookie'], undefined, '读取私有正文不生成解锁 Cookie');
+
+  // 未解锁浏览器仍只能看到口令页，且不泄露标题与正文
+  const page = await app.inject({ url: `/r/${slug}` });
+  assert.equal(page.statusCode, 200);
+  assert.ok(!page.body.includes(title));
+  assert.ok(!page.body.includes(bodyToken));
+  assert.match(page.headers['cache-control'], /no-store/);
+  assert.equal(page.headers['set-cookie'], undefined);
+  for (const url of ['/', '/feed.xml']) {
+    const res = await app.inject({ url });
+    assert.equal(res.statusCode, 200, url);
+    assert.ok(!res.body.includes(title), `${url} 不得出现私密标题`);
+    assert.ok(!res.body.includes(bodyToken), `${url} 不得出现私密正文`);
+  }
+  const siteSearch = await app.inject({ url: `/?q=${encodeURIComponent(bodyToken)}` });
+  assert.equal(siteSearch.statusCode, 200);
+  assert.ok(!siteSearch.body.includes(title), '站内搜索不得返回私密标题');
+  assert.ok(!siteSearch.body.includes(`/r/${slug}`), '站内搜索不得出现私密报告链接');
+  const groupPage = await app.inject({ url: `/g/${encodeURIComponent(group.slug)}` });
+  assert.equal(groupPage.statusCode, 404, '只有私密成员的分组页不公开');
+  assert.ok(!groupPage.body.includes(title) && !groupPage.body.includes(bodyToken));
+  const sitemap = await app.inject({ url: '/sitemap.xml' });
+  assert.equal(sitemap.statusCode, 200);
+  assert.ok(!sitemap.body.includes(slug), 'sitemap 不列私密报告');
+
+  // 原有口令解锁流程仍有效；MCP 授权不改变报告状态
+  const unlock = await app.inject({
+    method: 'POST', url: `/r/${slug}/unlock`,
+    headers: { 'content-type': 'application/x-www-form-urlencoded', host: 'reports.test' },
+    payload: 'password=private-pass-123',
+  });
+  assert.equal(unlock.statusCode, 303);
+  const cookie = unlock.cookies.find((c) => c.name === `rs_u${report.id}`);
+  assert.ok(cookie, '口令解锁仍签发访问 Cookie');
+  const unlocked = await app.inject({ url: `/r/${slug}`, cookies: { [cookie.name]: cookie.value } });
+  assert.equal(unlocked.statusCode, 200);
+  assert.ok(unlocked.body.includes(title));
+  assert.ok(unlocked.body.includes(bodyToken));
+  assert.match(unlocked.headers['cache-control'], /no-store/);
+  const after = app.store.getReport(report.id);
+  assert.equal(after.visibility, 'private');
+  assert.equal(after.status, 'published');
+});
+
 test('公开搜索与接口认证失败限流', async () => {
   const { app } = await makeApp({ searchRatePerMin: 3 });
   const codes = [];

@@ -33,14 +33,14 @@ async function setup(t) {
     oauth.openRegistration();
     return oauth.register({ redirect_uris: [redirectUri], client_name: 'MCP 测试客户端', token_endpoint_auth_method: 'none' }, { ip: '127.0.0.1' });
   };
-  const authorizeReport = (client) => {
+  const authorizeReport = (client, { requested = ['reports:publish', 'reports:read'], approved = requested, offline = true } = {}) => {
     const request = app.reportOAuth.authorize({
       client_id: client.client_id, redirect_uri: redirectUri, response_type: 'code', resource: app.reportOAuth.resource,
-      scope: 'reports:publish reports:read offline_access', code_challenge: challenge, code_challenge_method: 'S256',
+      scope: [...requested, ...(offline ? ['offline_access'] : [])].join(' '), code_challenge: challenge, code_challenge_method: 'S256',
     }, { ip: '127.0.0.1' });
     app.reportOAuth.requestForSession(request.id, 'admin-session');
     return app.reportOAuth.consent(request.id, {
-      sessionId: 'admin-session', approve: true, scopes: ['reports:publish', 'reports:read'], offlineAccess: true, totpVerified: true,
+      sessionId: 'admin-session', approve: true, scopes: approved, offlineAccess: offline, totpVerified: true,
     });
   };
   const authorizeBriefing = (client) => {
@@ -80,6 +80,11 @@ test('MCP 总览与共享客户端：报告/简报授权计数、待兑换、最
   assert.match(reportOverview, /已开放分类/);
   assert.match(reportOverview, /报告解读/);
   assert.match(reportOverview, /get_interpretation_format_spec/);
+  assert.match(reportOverview, /reports:private:read/);
+  assert.match(reportOverview, /读取已上架私密报告（需基础读取）/);
+  assert.match(reportOverview, /整条吊销/);
+  assert.match(overview, /reports:private:read/);
+  assert.match(overview, /读取已上架私密报告（需基础读取）/);
   assert.match((await s.get('/admin/mcp/briefings')).body, /固定令牌/);
 
   const clients = (await s.get('/admin/mcp/clients')).body;
@@ -102,6 +107,20 @@ test('MCP 总览与共享客户端：报告/简报授权计数、待兑换、最
   assert.match(filtered, /清除筛选/);
   assert.match(filtered, /待兑换：授权码/);
   assert.match(filtered, /href="\/admin\/mcp\/clients#client-/);
+  assert.match(filtered, /检索和阅读公开报告、查询格式规约与报告状态/);
+  assert.ok(!filtered.includes('读取已上架私密报告（需基础读取）'), '旧授权不得暗示已批准私有读');
+  assert.match(filtered, /撤销须整条吊销该授权/);
+  // 新批准私有读的授权才展示私有权限与中文标签
+  const privateClient = s.register(s.app.reportOAuth);
+  const dualApproved = s.authorizeReport(privateClient, {
+    requested: ['reports:read', 'reports:private:read'],
+    approved: ['reports:read', 'reports:private:read'],
+  });
+  const dualView = (await s.get(`/admin/mcp/reports/authorizations?client=${encodeURIComponent(privateClient.client_id)}`)).body;
+  assert.ok(dualView.includes(dualApproved.grantId));
+  assert.match(dualView, /检索和阅读公开报告、查询格式规约与报告状态/);
+  assert.match(dualView, /读取已上架私密报告（需基础读取）/);
+  assert.match(dualView, /旧授权不含 reports:private:read/);
 });
 
 test('报告授权兑换后最近令牌更新，待兑换归零；服务卡不展示可调用结论', async (t) => {
@@ -329,7 +348,7 @@ test('报告发布 MCP 页面通用工具按注册表展示全部工具且与分
   assert.ok(!commonRow.includes('publish_interpretation_report'));
   const toolsRow = panel.match(/<dt>工具<\/dt><dd>([\s\S]*?)<\/dd>/)?.[1];
   assert.equal(toolsRow, '<code>get_interpretation_format_spec</code> <code>publish_interpretation_report</code>');
-  assert.match(panel, /<dt>权限<\/dt><dd><code>reports:publish<\/code> · <code>reports:read<\/code><\/dd>/);
+  assert.match(panel, /<dt>权限<\/dt><dd>分类发布 <code>reports:publish<\/code> · 通用读取 <code>reports:read<\/code> · 私密读取（需通用读取） <code>reports:private:read<\/code><\/dd>/);
 });
 
 test('reportCategoriesPanel 动态派生通用工具：注册表增删、声明顺序、去重与未定义过滤', () => {

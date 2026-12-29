@@ -274,7 +274,7 @@ test('认证与挑战：缺凭证/错前缀 401 带报告资源挑战头；简�
   assert.equal(none.statusCode, 401);
   const challengeHeader = none.headers['www-authenticate'];
   assert.ok(challengeHeader.includes('resource_metadata="https://reports.test/.well-known/oauth-protected-resource/mcp/reports"'));
-  assert.ok(challengeHeader.includes('reports:publish reports:read offline_access'), challengeHeader);
+  assert.ok(challengeHeader.includes('reports:publish reports:read reports:private:read offline_access'), challengeHeader);
   const briefingToken = `${'bsa_'}${'x'.repeat(43)}`;
   const wrong = await f.rpc('tools/list', {}, { token: briefingToken });
   assert.equal(wrong.statusCode, 401);
