@@ -2708,6 +2708,27 @@ class ReviewBlockingRegressionTests(TrackingBase):
             run_case(f"suffix-claim-shrink-{suffix}", suffix_attack, default_parent,
                      suffix_quote, "条款 C-03 默认阈值为 80%。",
                      anchor, target_object="阈值")
+        # 对完整引文做双向验证，每次均检查延续和已闭环重开，不允许限定语掩盖另一断言。
+        base_quote = "条款 C-03 默认阈值为 80%。"
+        variants = (
+            "在生产和测试环境下，默认阈值为 80%，超限即熔断",
+            "默认阈值为 80%，适用于生产与测试，上限超时熔断",
+            "默认阈值为 80%，上限与告警解耦",
+            "在生产与测试环境下，默认阈值为 80%，上限超时熔断",
+            "默认阈值为 80% 并标注来源并关闭熔断",
+            "默认阈值为 80%，适用于生产并关闭熔断",
+            "默认阈值为 80% 与超限即熔断",
+            "默认阈值为 80%，适用于生产和超限熔断",
+            "默认阈值为 80% 并标注来源与关闭熔断",
+            "上限超时熔断并在生产环境下，默认阈值为 80%",
+        )
+        for index, variant in enumerate(variants):
+            quote = f"条款 C-03 {variant}。"
+            report = default_parent.replace(base_quote, quote)
+            for anchor in ("C-03", None):
+                label = f"mixed-{index}-{anchor}"
+                run_case(label + "-add", default_parent, report, base_quote, quote, anchor)
+                run_case(label + "-remove", report, default_parent, quote, base_quote, anchor)
         cn_parent = "# 合成报告\n## 条款\n条款 C-03 请求延迟第95百分位阈值为 80 ms。\n"
         cn_new = "# 合成报告\n## 条款\n条款 C-03 请求延迟第99百分位阈值为 95 ms。\n"
         run_case("cn-percentile-anchor", cn_parent, cn_new,
@@ -2721,6 +2742,17 @@ class ReviewBlockingRegressionTests(TrackingBase):
         run_case("cn-fenwei-anchor", cn_fenwei_parent, cn_fenwei_new,
                  "条款 C-03 请求延迟 95 分位阈值为 80 ms。",
                  "条款 C-03 请求延迟 99 分位阈值为 95 ms。", "C-03", target_object="请求延迟")
+
+    def test_quote_extensions_require_complete_local_qualifiers(self):
+        for base, extended in (
+            ("默认阈值为 80%", "在生产和测试环境下，默认阈值为 85%"),
+            ("默认阈值为 80%", "默认阈值为 80%，适用于生产与测试"),
+            ("要求提供证据", "要求提供证据并标注来源并注明版本"),
+            ("要求提供证据并标注采集日期", "要求提供证据并标注采集日期与版本"),
+        ):
+            for old, new in ((base, extended), (extended, base)):
+                with self.subTest(old=old, new=new):
+                    self.assertTrue(worker._quote_local_edit_compatible(old, new))
 
     def test_quote_front_qualifier_and_value_revision_continue(self):
         worker.strong_blocker_ledger_path(self.topic).unlink(missing_ok=True)

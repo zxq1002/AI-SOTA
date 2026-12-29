@@ -11572,159 +11572,67 @@ def _claim_scan_tokens(quote, anchor_id=None):
     return _claim_tokens_from_prepared(_claim_prepared_raw(quote, anchor_id))
 
 
-def _claim_tokens_with_clause_ids(quote, anchor_id=None):
-    raw = _claim_prepared_raw(quote, anchor_id)
-    tokens, clause_ids = [], []
-    for clause_id, part in enumerate(re.split(r"[，,；;。！？!?]", raw)):
-        part_tokens, _ = _claim_tokens_from_prepared(part)
-        tokens.extend(part_tokens)
-        clause_ids.extend([clause_id] * len(part_tokens))
-    return tokens, clause_ids
-
-
 def _claim_edit_tokens(quote, anchor_id=None):
     return _claim_scan_tokens(quote, anchor_id)[0]
 
 
-def _claim_edit_core(quote, anchor_id=None):
-    return "|".join(_claim_edit_tokens(quote, anchor_id))
+def _claim_edit_form(quote, anchor_id):
+    """保留从句、连接词及数值位置。仅独立数值可变，P95 等指标仍按原文比较。"""
+    raw = _claim_prepared_raw(quote, anchor_id)
+    raw = re.sub(r"[a-z][a-z0-9]*|\d+(?:\.\d+)?",
+                 lambda m: "0" if m[0][0].isdigit() else m[0], raw)
+    return re.sub(r"\s+", "", raw).removesuffix("。").translate(str.maketrans("和与及", "、、、"))
+
+
+# 只接受可完整解析的范围和证据字段。词表外表达保留为待核实冲突，
+# 不根据长度、部分动词或其它从句的连接词推断它是限定语。
+_CLAIM_ENV = r"(?:生产|测试|预发|开发|线上|线下|灰度|沙箱)"
+_CLAIM_SCOPE = rf"{_CLAIM_ENV}(?:、{_CLAIM_ENV})*(?:环境|部署)?"
+_CLAIM_PREFIX = re.compile(rf"(?:在?{_CLAIM_SCOPE}(?:下|中|内)?,?)?")
+_CLAIM_SCOPE_SUFFIX = re.compile(rf"(?:仅?适用于|限于|用于){_CLAIM_SCOPE}")
+_CLAIM_FIELD = r"(?:来源|出处|一手来源|采集日期|采集范围|版本日期|版本号|版本|日期|责任方|责任人|时间戳)"
+_CLAIM_FIELDS = rf"{_CLAIM_FIELD}(?:、{_CLAIM_FIELD})*"
+_CLAIM_ANNOTATION = re.compile(
+    rf"(?:标注|注明|说明|记录|补充|附加|附上|保留|列出|明确|采集|核实){_CLAIM_FIELDS}")
+
+
+def _claim_suffix_allowed(core, suffix):
+    if not suffix:
+        return True
+    for index, clause in enumerate(suffix.split(",")):
+        # 首个逗号之前仍在原从句中。只有原字段列表可直接续接名词。
+        if index and not clause:
+            return False
+        head, *annotations = clause.split("并")
+        if head.startswith("、") and index == 0:
+            if not re.search(_CLAIM_FIELD + r"$", core) or not re.fullmatch(_CLAIM_FIELDS, head[1:]):
+                return False
+        elif head and not _CLAIM_SCOPE_SUFFIX.fullmatch(head):
+            return False
+        if not all(_CLAIM_ANNOTATION.fullmatch(part) for part in annotations):
+            return False
+    return True
 
 
 def _quote_local_edit_compatible(parent_quote, current_quote, anchor_id=None):
-    """仅当去定位并保留指标标识数字、忽略独立数值与连接词后的论断主体完整保留于另一引文时视为同一论断；
-    不以公共前缀/相似度比例放行，扩展引文若新增独立指标/断言标记或独立数值个数也保守拒绝。"""
-    p_tokens, p_numbers = _claim_scan_tokens(parent_quote, anchor_id)
-    c_tokens, c_numbers = _claim_scan_tokens(current_quote, anchor_id)
-    if not p_tokens or not c_tokens:
+    """双向要求原论断唯一保留，且两侧新增内容均有明确的局部解释。"""
+    old = _claim_edit_form(parent_quote, anchor_id)
+    new = _claim_edit_form(current_quote, anchor_id)
+    core, expanded = sorted((old, new), key=len)
+    old_tokens, old_numbers = _claim_scan_tokens(parent_quote, anchor_id)
+    new_tokens, new_numbers = _claim_scan_tokens(current_quote, anchor_id)
+    if not old_tokens or not new_tokens or len(old_numbers) != len(new_numbers):
         return False
-    if len(p_numbers) != len(c_numbers):
+    if len(old_numbers) > 1 and old_numbers != new_numbers:
         return False
-    if p_tokens == c_tokens:
-        return True
-    if len(p_tokens) <= len(c_tokens):
-        shorter_tokens, longer_tokens, shorter_raw_obj, longer_raw_obj = (
-            p_tokens, c_tokens, parent_quote, current_quote)
-    else:
-        shorter_tokens, longer_tokens, shorter_raw_obj, longer_raw_obj = (
-            c_tokens, p_tokens, current_quote, parent_quote)
-    occurrences = _token_occurrences(longer_tokens, shorter_tokens)
-    if len(occurrences) != 1:
+    shorter, longer = sorted((old_tokens, new_tokens), key=len)
+    if len(_token_occurrences(longer, shorter)) != 1:
         return False
-    offset = occurrences[0]
-    extra_before = longer_tokens[:offset]
-    extra_after = longer_tokens[offset + len(shorter_tokens):]
-    extra_tokens = extra_before + extra_after
-    if any(re.fullmatch(r"[a-z][a-z0-9]*[0-9][a-z0-9]*", token) for token in extra_tokens):
+    start = expanded.find(core)
+    if start < 0 or expanded.find(core, start + 1) >= 0:
         return False
-    predicate_chars = set(
-        "由为是有可需应必将设配管规则阈值指策略缺问风险执行令请使效要求得能会须"
-        "降升增减变化提高低扩缩改善优劣势强弱快慢多少长短")
-    if any(token in predicate_chars for token in extra_tokens):
-        return False
-    if len(shorter_tokens) >= 2:
-        shorter_pairs = {tuple(shorter_tokens[i:i + 2]) for i in range(len(shorter_tokens) - 1)}
-        extra_pairs = set()
-        for side in (extra_before, extra_after):
-            if len(side) >= 2:
-                extra_pairs.update(tuple(side[i:i + 2]) for i in range(len(side) - 1))
-        if shorter_pairs & extra_pairs:
-            # 新增/删减部分重复使用原论断主体二元组，视为并列或独立的另一论断。
-            return False
-    shorter_raw = _normalize_claim_text(_strip_quote_locator(shorter_raw_obj, anchor_id))
-    longer_raw = _normalize_claim_text(_strip_quote_locator(longer_raw_obj, anchor_id))
-    for marker in ("且", "另", "同时", "另外", "此外", "；", ";"):
-        if longer_raw.count(marker) > shorter_raw.count(marker):
-            return False
-    if longer_raw.count("。") > shorter_raw.count("。"):
-        return False
-    qualifier_starts = (
-        ("适", "用", "于"), ("适", "用"), ("仅", "适", "用"), ("限", "于"),
-        ("用", "于"), ("以", "便"), ("其", "中"),
-    )
-    qualifier_verbs = (
-        ("标", "注"), ("注", "明"), ("说", "明"), ("记", "录"), ("补", "充"),
-        ("附", "加"), ("附", "上"), ("保", "留"), ("列", "出"), ("明", "确"),
-        ("采", "集"), ("核", "实"),
-    )
-
-    def starts_qualifier(tokens):
-        return any(tuple(tokens[:len(prefix)]) == prefix for prefix in qualifier_starts)
-
-    connector_increase = any(
-        longer_raw.count(conn) > shorter_raw.count(conn) for conn in ("与", "和", "及", "、"))
-
-    def prefix_clause_allowed(tokens):
-        if not tokens:
-            return True
-        if any(token in predicate_chars for token in tokens):
-            return False
-        return len(tokens) >= 2 and tokens[-1] in ("下", "时", "中", "内", "后", "前", "上", "外")
-
-    def suffix_clause_allowed(tokens, allow_noun=False):
-        if not tokens:
-            return True
-        if any(token in predicate_chars for token in tokens):
-            return False
-        if starts_qualifier(tokens):
-            return True
-        if tokens[0] == "并" and len(tokens) > 1:
-            return any(tuple(tokens[1:1 + len(verb)]) == verb for verb in qualifier_verbs)
-        return bool(allow_noun and len(tokens) <= 6)
-
-    comma_added = ((longer_raw.count("，") + longer_raw.count(","))
-                   > (shorter_raw.count("，") + shorter_raw.count(",")))
-    longer_with_clauses, clause_ids = _claim_tokens_with_clause_ids(
-        longer_raw_obj, anchor_id)
-    if longer_with_clauses != longer_tokens:
-        return False
-    short_start = offset
-    short_end = offset + len(shorter_tokens)
-
-    def clause_chunks(start, end):
-        chunks, current, current_id = [], [], None
-        for index in range(start, end):
-            cid = clause_ids[index]
-            if current and cid != current_id:
-                chunks.append((current_id, current))
-                current = []
-            if not current:
-                current_id = cid
-            current.append(longer_tokens[index])
-        if current:
-            chunks.append((current_id, current))
-        return chunks
-
-    if comma_added:
-        before_edge = clause_ids[short_start] if short_start < len(clause_ids) else None
-        after_edge = clause_ids[short_end - 1] if short_end > 0 else None
-        # 仅核验完整的新增从句；与短引文同处一个原从句内的词元属于原句局部修改。
-        for cid, chunk in clause_chunks(0, short_start):
-            if cid != before_edge and not prefix_clause_allowed(chunk):
-                return False
-        for cid, chunk in clause_chunks(short_end, len(longer_tokens)):
-            if cid != after_edge and not suffix_clause_allowed(chunk, allow_noun=connector_increase):
-                return False
-    if extra_before:
-        # 无逗号前置连接词（如“并”）分隔的从句逐段核验，不能以首个限定语涵盖后续独立断言。
-        segments, current = [], []
-        for token in extra_before:
-            if token in ("并", "且"):
-                if current:
-                    segments.append(current)
-                    current = []
-            else:
-                current.append(token)
-        if current:
-            segments.append(current)
-        if not all(prefix_clause_allowed(segment) for segment in segments):
-            return False
-    if extra_after:
-        if extra_after[0] == "并":
-            if not suffix_clause_allowed(extra_after):
-                return False
-        elif not suffix_clause_allowed(extra_after, allow_noun=connector_increase):
-            return False
-    return True
+    return (_CLAIM_PREFIX.fullmatch(expanded[:start]) is not None
+            and _claim_suffix_allowed(core, expanded[start + len(core):]))
 
 
 def _token_occurrences(seq, needle):
