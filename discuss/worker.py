@@ -9880,7 +9880,23 @@ def stage_execution_state_path(topic):
 
 def _stage_execution_batch(record):
     return (record.get("startEventId"), record.get("dispatchResumeEventId"),
-            record.get("originResumeEventId"))
+            record.get("originResumeEventId"), record.get("guidanceId"),
+            record.get("queuedAt"))
+
+
+def _execution_batch_from_topic(topic, identity=None):
+    """本次实际执行批次：自动周期身份之外，人工 requeue/r4 还绑定当前 resumeGuidance.id 与 queuedAt。"""
+    source = topic if isinstance(topic, dict) else {}
+    cycle = identity if isinstance(identity, dict) else (r4_cycle_identity(source) or {})
+    guidance = source.get("resumeGuidance") if isinstance(source.get("resumeGuidance"), dict) else {}
+    guidance_id = guidance.get("id")
+    if type(guidance_id) is not int or isinstance(guidance_id, bool):
+        guidance_id = None
+    queued_at = source.get("queuedAt")
+    if not isinstance(queued_at, str) or not queued_at.strip():
+        queued_at = None
+    return (cycle.get("startEventId"), cycle.get("dispatchResumeEventId"),
+            cycle.get("originResumeEventId"), guidance_id, queued_at)
 
 
 def read_stage_execution_records(topic):
@@ -9906,11 +9922,15 @@ def read_stage_execution_records(topic):
             continue
         if any(value is not None and (type(value) is not int or isinstance(value, bool))
                for value in (record.get("startEventId"), record.get("dispatchResumeEventId"),
-                             record.get("originResumeEventId"))):
+                             record.get("originResumeEventId"), record.get("guidanceId"))):
             continue
+        queued_at = record.get("queuedAt")
+        if queued_at is not None and (not isinstance(queued_at, str) or len(queued_at) > 80):
+            queued_at = None
         records.append({"stage": stage, "startEventId": record.get("startEventId"),
                         "originResumeEventId": record.get("originResumeEventId"),
                         "dispatchResumeEventId": record.get("dispatchResumeEventId"),
+                        "guidanceId": record.get("guidanceId"), "queuedAt": queued_at,
                         "reportSha256": sha,
                         "recordedAt": record.get("recordedAt") if isinstance(record.get("recordedAt"), str) else now_iso()})
     return records
@@ -10262,39 +10282,114 @@ def _seat_final_vote(verdict, row):
     return None, False
 
 
-def _archive_parts(wd, stage, result, verdict):
-    parts = None
-    if isinstance(verdict, dict):
-        summary = verdict.get("summary")
-        if isinstance(summary, str):
+def _summary_parts(wd, summary):
+    """把 verdict.summary 规范化为讨论目录内相对路径组件；不在讨论目录内或非法时返回 None。"""
+    if not isinstance(summary, str) or not summary.strip():
+        return None
+    try:
+        p = Path(summary.strip())
+        if p.is_absolute():
             try:
-                sp = split_rel(summary)
-                if sp and sp[-1] == "summary.json":
-                    parts = tuple(sp[:-2] if len(sp) >= 3 and sp[-2] == "result" else sp[:-1])
-            except Exception:
-                parts = None
-        if parts is None:
-            source = verdict.get("_source")
-            if isinstance(source, str):
+                rel = p.relative_to(Path(wd))
+            except ValueError:
                 try:
-                    sp = split_rel(source)
-                    if sp and sp[-1] == "verdict.json":
-                        parts = tuple(sp[:-1])
-                except Exception:
-                    parts = None
-    if parts is None and isinstance(result, dict) and isinstance(result.get("archive_dir"), str):
+                    rel = p.relative_to(HOME)
+                except ValueError:
+                    return None
+            sp = split_rel(str(rel))
+        else:
+            sp = split_rel(summary.strip())
+    except Exception:
+        return None
+    if not sp or sp[-1] != "summary.json":
+        return None
+    return tuple(sp)
+
+
+def _archive_root_from_summary_parts(sp, stage):
+    if not sp or sp[-1] != "summary.json":
+        return None
+    if len(sp) >= 4 and sp[0] == "runs" and sp[2] == "result":
+        return tuple(sp[:2])
+    if len(sp) >= 3 and sp[0] == "runs" and re.fullmatch(rf"{stage}-\d+", sp[1]):
+        return tuple(sp[:2])
+    if len(sp) >= 3 and sp[0] == review_dir(stage) and sp[1] == "run":
+        return tuple(sp[:2])
+    return None
+
+
+def _archive_root_parts(wd, stage, result, verdict):
+    """返回正式归档根目录（含 verdict.json 与 result/<subrun>/ 运行产物）；冲突或缺失返回 None。"""
+    candidates = []
+    if isinstance(verdict, dict):
+        source = verdict.get("_source")
+        if isinstance(source, str):
+            try:
+                sp = split_rel(source)
+                if sp and sp[-1] == "verdict.json":
+                    candidates.append(tuple(sp[:-1]))
+            except Exception:
+                pass
+    if isinstance(result, dict) and isinstance(result.get("archive_dir"), str):
         try:
-            parts = tuple(split_rel(result["archive_dir"]))
+            declared = tuple(split_rel(result["archive_dir"]))
+            if declared and (declared == (review_dir(stage), "run")
+                             or (len(declared) == 2 and declared[0] == "runs"
+                                 and re.fullmatch(rf"{stage}-\d+", declared[1]))):
+                candidates.append(declared)
         except Exception:
-            parts = None
-    if parts is None and wd:
+            pass
+    if isinstance(verdict, dict):
+        sp = _summary_parts(wd, verdict.get("summary"))
+        root = _archive_root_from_summary_parts(sp, stage) if sp else None
+        if root:
+            candidates.append(root)
+    if candidates:
+        first = candidates[0]
+        if any(part != first for part in candidates[1:]):
+            return None
+        return first
+    if wd:
         try:
             latest = latest_council_archive(wd, stage)
         except Exception:
             latest = None
         if latest:
-            parts = tuple(latest)
-    return parts
+            return tuple(latest)
+    return None
+
+
+def _run_root_parts(wd, archive_root, verdict):
+    """返回 verdict.summary 所在运行产物目录（含 summary.json、席位原文与 synthesis.md）；
+    必须位于归档根内；无 summary 字段的原生格式回退到归档根。"""
+    if not archive_root:
+        return None
+    summary = verdict.get("summary") if isinstance(verdict, dict) else None
+    if summary is None or (isinstance(summary, str) and not summary.strip()):
+        return tuple(archive_root)
+    sp = _summary_parts(wd, summary)
+    if not sp:
+        return None
+    run_root = sp[:-1]
+    if (len(run_root) < len(archive_root)
+            or tuple(run_root[:len(archive_root)]) != tuple(archive_root)):
+        return None
+    return tuple(run_root)
+
+
+def _run_artifact_bases(wd, archive_root, verdict):
+    """运行产物可能所在目录：真实布局为 result/<subrun>，兼容旧二层 result 布局回退到归档根。"""
+    run_root = _run_root_parts(wd, archive_root, verdict)
+    if not run_root:
+        return []
+    bases = [tuple(run_root)]
+    if tuple(run_root) == tuple(archive_root) + ("result",):
+        bases.append(tuple(archive_root))
+    return bases
+
+
+def _archive_parts(wd, stage, result, verdict):
+    return _archive_root_parts(wd, stage, result, verdict)
 
 
 def _phase_dir_name(phase):
@@ -10305,6 +10400,20 @@ def _phase_dir_name(phase):
 
 def _seat_source_parts(archive_parts, phase, row):
     return (*archive_parts, _phase_dir_name(phase), f"{row['seatIndex']:02d}-{persona_slug(row.get('persona'))}.md")
+
+
+def _seat_source_text(wd, run_bases, phase, row):
+    if not run_bases:
+        return None, None, None
+    bases = run_bases if isinstance(run_bases, list) else [run_bases]
+    for base in bases:
+        parts = _seat_source_parts(tuple(base), phase, row)
+        try:
+            text = safe_read(wd, *parts, errors="strict")
+        except Exception:
+            continue
+        return text, "/".join(parts), _sha256_text(text)
+    return None, None, None
 
 
 def _copy_lists(value):
@@ -10459,7 +10568,8 @@ def _r4_expected_seat_plan(model_config, verdict):
 
 
 def _r4_formal_manifest(wd, archive_parts, verdict, model_config=None):
-    """完整正式归档清单与身份核对；任何必需件缺失、失效、漂移或读取截断一律返回 None。"""
+    """完整正式归档清单与身份核对；archive_parts 是含 verdict.json 的归档根，
+    运行产物（summary/席位原文/综合稿）位于其内由 verdict.summary 导出的运行目录。"""
     if not wd or not archive_parts or not isinstance(verdict, dict):
         return None
     if not (verdict.get("complete") is True or verdict.get("collected_only") is True):
@@ -10468,33 +10578,25 @@ def _r4_formal_manifest(wd, archive_parts, verdict, model_config=None):
         return None
     if verdict.get("status") not in (None, "completed") or verdict.get("plugin_exit") not in (None, 0):
         return None
-    manifest = compute_archive_manifest(wd, archive_parts)
+    archive_root = tuple(archive_parts)
+    bases = _run_artifact_bases(wd, archive_root, verdict)
+    if not bases:
+        return None
+    run_root = bases[0]
+    manifest = compute_archive_manifest(wd, archive_root)
     if manifest is None:
         return None
-    roots = [tuple(archive_parts)]
-    if archive_parts[-1] != "result":
-        roots.append(tuple(archive_parts) + ("result",))
-    summary_ok = False
-    for base in roots:
-        try:
-            parsed = json.loads(safe_read(wd, *base, "summary.json", errors="strict"))
-            if isinstance(parsed, dict):
-                summary_ok = True
-                break
-        except Exception:
-            continue
-    if not summary_ok:
+    try:
+        parsed = json.loads(safe_read(wd, *run_root, "summary.json", errors="strict"))
+        if not isinstance(parsed, dict):
+            return None
+    except Exception:
         return None
-    verdict_ok = False
-    for base in roots:
-        try:
-            disk = json.loads(safe_read(wd, *base, "verdict.json", errors="strict"))
-        except Exception:
-            continue
-        if _r4_verdict_core_matches(disk, verdict):
-            verdict_ok = True
-            break
-    if not verdict_ok:
+    try:
+        disk = json.loads(safe_read(wd, *archive_root, "verdict.json", errors="strict"))
+    except Exception:
+        return None
+    if not _r4_verdict_core_matches(disk, verdict):
         return None
     plan = _r4_expected_seat_plan(model_config, verdict)
     if not plan:
@@ -10519,36 +10621,30 @@ def _r4_formal_manifest(wd, archive_parts, verdict, model_config=None):
         expected_rows = [row for row in plan if row["index"] not in allowed_missing]
         if not expected_rows:
             return None
-        found = False
-        for base in roots:
-            count = 0
-            for row in expected_rows:
-                parts = (*base, directory, f"{row['index']:02d}-{persona_slug(row['persona'])}.md")
-                try:
-                    safe_read(wd, *parts, errors="strict")
-                    count += 1
-                except Exception:
-                    continue
-            if count == len(expected_rows):
-                found = True
+        found_base = False
+        for base in bases:
+            if all(_safe_exists(wd, *base, directory,
+                                f"{row['index']:02d}-{persona_slug(row['persona'])}.md")
+                   for row in expected_rows):
+                found_base = True
                 break
-        if not found:
+        if not found_base:
             return None
     if complete:
-        synthesis_ok = False
-        for base in roots:
-            try:
-                safe_read(wd, *base, "synthesis.md", errors="strict")
-                synthesis_ok = True
-                break
-            except Exception:
-                continue
-        if not synthesis_ok:
+        if not any(_safe_exists(wd, *base, "synthesis.md") for base in bases):
             return None
     return manifest
 
 
-def _seat_dispatch_trust(wd, archive_parts, row, verdict, control):
+def _safe_exists(wd, *parts):
+    try:
+        safe_read(wd, *parts, errors="strict")
+        return True
+    except Exception:
+        return False
+
+
+def _seat_dispatch_trust(wd, run_bases, row, verdict, control):
     """返回该强席本次表决的可信度与原文定位；只有 CouncilDispatch.verify 产物才算可信。"""
     untrusted = {"trust": "untrusted_workspace", "attemptId": None, "phase": None, "sourceFile": None,
                  "sourceSha256": None, "sourceText": None}
@@ -10572,25 +10668,41 @@ def _seat_dispatch_trust(wd, archive_parts, row, verdict, control):
     artifact_key = {"responses": "independent-advice", "critiques": "cross-critique",
                     "revisions": "revision-after-critique"}[final_phase]
     artifacts = proof.get("artifactSha256")
-    if not isinstance(artifacts, dict) or not isinstance(artifacts.get(artifact_key), str) or not archive_parts:
+    if not isinstance(artifacts, dict) or not isinstance(artifacts.get(artifact_key), str) or not run_bases:
+        return untrusted
+    if isinstance(run_bases, tuple) and run_bases and isinstance(run_bases[0], str):
+        run_bases = [run_bases]
+    if not isinstance(run_bases, list) or not run_bases:
         return untrusted
     if not re.fullmatch(r"[0-9a-f]{64}", artifacts.get(artifact_key) or ""):
         return untrusted
     final_text, final_file, final_sha = None, None, None
-    for key, digest in artifacts.items():
-        if key not in COUNCIL_PHASE_FILES or key == "chair-synthesis" or not isinstance(digest, str):
-            return untrusted
-        try:
-            parts = (*archive_parts, COUNCIL_PHASE_FILES[key],
-                     f"{row['seatIndex']:02d}-{persona_slug(row.get('persona'))}.md")
-            text = safe_read(wd, *parts, errors="strict")
-        except Exception:
-            return untrusted
-        actual = _sha256_text(text)
-        if actual != digest.lower():
-            return untrusted
-        if key == artifact_key:
-            final_text, final_file, final_sha = text, "/".join(parts), actual
+    for base in run_bases:
+        if not isinstance(base, (tuple, list)) or not base:
+            continue
+        base = tuple(base)
+        matched = True
+        trial = None
+        for key, digest in artifacts.items():
+            if key not in COUNCIL_PHASE_FILES or key == "chair-synthesis" or not isinstance(digest, str):
+                matched = False
+                break
+            try:
+                parts = (*base, COUNCIL_PHASE_FILES[key],
+                         f"{row['seatIndex']:02d}-{persona_slug(row.get('persona'))}.md")
+                text = safe_read(wd, *parts, errors="strict")
+            except Exception:
+                matched = False
+                break
+            actual = _sha256_text(text)
+            if actual != digest.lower():
+                matched = False
+                break
+            if key == artifact_key:
+                trial = (text, "/".join(parts), actual)
+        if matched and trial is not None:
+            final_text, final_file, final_sha = trial
+            break
     if final_text is None:
         return untrusted
     run_id = getattr(control, "run_id", None)
@@ -10658,8 +10770,158 @@ def _allowed_blocking_material_paths(wd, stage, result, role):
     return paths
 
 
-def _read_blocking_material(wd, stage, result, item, role):
-    """仅从调度器确认的送审材料路径读取；返回 (rel, text, sha, problem)。"""
+MATERIAL_SNAPSHOT_VERSION = 1
+MATERIAL_SNAPSHOT_MAX_RECORDS = 32
+
+
+def _context_paths_from_archive(wd, archive_root):
+    """从正式归档 plan/args.json 提取实际 --context-file 内联材料；返回 (文件存在, 归一化相对路径集合)。"""
+    try:
+        raw = safe_read(wd, *archive_root, "plan", "args.json", errors="strict")
+    except FileNotFoundError:
+        return False, None
+    except Exception:
+        return True, set()
+    try:
+        args = json.loads(raw)
+    except (TypeError, ValueError):
+        return True, set()
+    if not isinstance(args, list) or any(not isinstance(item, str) for item in args):
+        return True, set()
+    paths = set()
+    wd_path = Path(wd)
+    for index, arg in enumerate(args[:-1]):
+        if arg != "--context-file":
+            continue
+        value = args[index + 1].strip()
+        if not value:
+            continue
+        raw_path = Path(value)
+        candidates = [raw_path] if raw_path.is_absolute() else [wd_path / raw_path, HOME / raw_path]
+        for candidate in candidates:
+            try:
+                rel = candidate.relative_to(wd_path)
+            except ValueError:
+                continue
+            normalized = _normalize_material_rel(str(rel))
+            if normalized:
+                paths.add(normalized)
+                break
+    return True, paths
+
+
+def capture_material_snapshot(wd, topic, stage, run_id, archive_root):
+    """派发时为当前阶段绑定实际内联材料与工作稿的路径和内容摘要；后续核验只接受这一版本。"""
+    if (not wd or not isinstance(topic, dict) or topic.get("id") is None or not topic.get("publicId")
+            or stage not in ("r2", "r3", "r4")
+            or not isinstance(run_id, str) or not run_id.strip() or len(run_id) > 200
+            or not archive_root):
+        return None
+    root = tuple(archive_root)
+    args_present, context_paths = _context_paths_from_archive(wd, root)
+    # 归档参数文件存在却不可解析时按“未证明内联”处理，不退回磁盘上任意文件。
+    inlined = context_paths if args_present else None
+    materials = {}
+    for role in ("body", "evidence", "brief"):
+        rel = f"sota/{stage}-{role}.md"
+        if inlined is not None and rel not in inlined:
+            continue
+        try:
+            text = safe_read(wd, *split_rel(rel), errors="strict")
+        except Exception:
+            continue
+        materials[rel] = {"sha256": _sha256_text(text), "role": role}
+    manuscript = None
+    report_rel = resolve_stage_report_file(wd, stage, None)
+    if report_rel:
+        try:
+            report_text = safe_read(wd, *split_rel(report_rel), errors="strict")
+        except Exception:
+            report_text = None
+        if report_text is not None:
+            manuscript = {"path": report_rel, "sha256": _sha256_text(report_text)}
+    record = {
+        "version": MATERIAL_SNAPSHOT_VERSION, "stage": stage, "runId": run_id,
+        "archiveRoot": list(root), "materials": materials, "manuscript": manuscript,
+        "inlineContextKnown": inlined is not None, "inlined": sorted(inlined) if inlined is not None else None,
+        "capturedAt": now_iso(),
+    }
+    try:
+        path = _private_state_path("material-snapshots", topic)
+        try:
+            data = _read_private_json(path)
+        except Exception:
+            data = None
+        if (not isinstance(data, dict) or data.get("version") != MATERIAL_SNAPSHOT_VERSION
+                or data.get("topicKey") != _topic_key(topic) or not isinstance(data.get("snapshots"), dict)):
+            data = {"version": MATERIAL_SNAPSHOT_VERSION, "topicKey": _topic_key(topic), "snapshots": {}}
+        data["snapshots"][f"{stage}|{run_id}"] = record
+        keys = list(data["snapshots"].keys())
+        if len(keys) > MATERIAL_SNAPSHOT_MAX_RECORDS:
+            for key in keys[:len(keys) - MATERIAL_SNAPSHOT_MAX_RECORDS]:
+                data["snapshots"].pop(key, None)
+        _write_private_json_atomic(path, data)
+        return record
+    except Exception:
+        return None
+
+
+def load_material_snapshot(topic, stage, run_id=None, archive_root=None):
+    if not isinstance(topic, dict) or topic.get("id") is None or not topic.get("publicId"):
+        return None
+    try:
+        data = _read_private_json(_private_state_path("material-snapshots", topic))
+    except Exception:
+        return None
+    if (not isinstance(data, dict) or data.get("version") != MATERIAL_SNAPSHOT_VERSION
+            or data.get("topicKey") != _topic_key(topic) or not isinstance(data.get("snapshots"), dict)):
+        return None
+    wanted_root = list(archive_root) if archive_root else None
+    match = None
+    for record in data["snapshots"].values():
+        if (not isinstance(record, dict) or record.get("version") != MATERIAL_SNAPSHOT_VERSION
+                or record.get("stage") != stage):
+            continue
+        if wanted_root is not None and record.get("archiveRoot") != wanted_root:
+            continue
+        if run_id is not None and record.get("runId") != run_id:
+            continue
+        match = record
+    if not isinstance(match, dict):
+        return None
+    materials = match.get("materials")
+    if not isinstance(materials, dict):
+        return None
+    clean_materials = {}
+    for rel, entry in materials.items():
+        if (not isinstance(rel, str) or not isinstance(entry, dict)
+                or not isinstance(entry.get("sha256"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])):
+            return None
+        clean_materials[rel] = {"sha256": entry["sha256"], "role": entry.get("role")}
+    manuscript = match.get("manuscript")
+    if manuscript is not None:
+        if (not isinstance(manuscript, dict) or not isinstance(manuscript.get("path"), str)
+                or not isinstance(manuscript.get("sha256"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", manuscript["sha256"])):
+            return None
+        manuscript = {"path": manuscript["path"], "sha256": manuscript["sha256"]}
+    return {
+        "stage": stage, "runId": match.get("runId"), "archiveRoot": list(match.get("archiveRoot") or []),
+        "materials": clean_materials, "manuscript": manuscript,
+        "inlineContextKnown": bool(match.get("inlineContextKnown")),
+        "inlined": match.get("inlined") if isinstance(match.get("inlined"), list) else None,
+    }
+
+
+def _material_binding_for(wd, topic, stage, control, archive_root):
+    if control is None or not isinstance(getattr(control, "run_id", None), str):
+        return None
+    return load_material_snapshot(topic, stage, run_id=control.run_id, archive_root=archive_root)
+
+
+def _read_blocking_material(wd, stage, result, item, role, binding=None):
+    """仅从调度器确认的送审材料路径读取，且必须与派发时绑定的路径/内容摘要一致。"""
     allowed = _allowed_blocking_material_paths(wd, stage, result, role)
     declared, _loc_range, malformed = _parse_declared_material(item)
     if malformed:
@@ -10667,14 +10929,29 @@ def _read_blocking_material(wd, stage, result, item, role):
     if declared is not None and declared not in allowed:
         return None, None, None, "material_path_mismatch"
     candidates = [declared] if declared else allowed
+    if binding is None:
+        return None, None, None, "material_binding_missing"
     for rel in candidates:
         if rel not in allowed:
             continue
+        if role == "report":
+            manuscript = binding.get("manuscript") if isinstance(binding.get("manuscript"), dict) else None
+            if not isinstance(manuscript, dict) or manuscript.get("path") != rel:
+                return None, None, None, "material_not_bound"
+            expected = manuscript.get("sha256")
+        else:
+            entry = (binding.get("materials") or {}).get(rel)
+            if not isinstance(entry, dict):
+                return None, None, None, "material_not_inlined"
+            expected = entry.get("sha256")
         try:
             text = safe_read(wd, *split_rel(rel), errors="strict")
         except Exception:
             continue
-        return rel, text, _sha256_text(text), None
+        sha = _sha256_text(text)
+        if not isinstance(expected, str) or expected != sha:
+            return None, None, None, "material_version_mismatch"
+        return rel, text, sha, None
     return None, None, None, "material_unavailable"
 
 
@@ -10782,7 +11059,8 @@ def _material_snapshot_for_text(text, sha, role):
     return {"sha256": sha, "materialRole": role, "text": text[:limit], "truncated": len(text) > limit}
 
 
-def _build_blocking_observation(wd, stage, result, item, row, phase, verdict, archive_parts, supplemental=False):
+def _build_blocking_observation(wd, stage, result, item, row, phase, verdict, run_parts, supplemental=False,
+                                material_binding=None):
     role = _blocking_material_role(item)
     if supplemental:
         role = "archive"
@@ -10813,19 +11091,14 @@ def _build_blocking_observation(wd, stage, result, item, row, phase, verdict, ar
     declared_path, declared_range, declaration_malformed = _parse_declared_material(item)
     if not supplemental and declared_range is not None and start is None and end is None:
         start, end = declared_range
+    material_problem = None
     if supplemental:
         # 补记项只绑定席位正式归档原文，绝不读取宿主提供的任意路径。
-        if archive_parts:
-            parts = _seat_source_parts(archive_parts, phase, row)
-            try:
-                source_text = safe_read(wd, *parts, errors="strict")
-                source_file = "/".join(parts)
-                source_sha = _sha256_text(source_text)
-            except Exception:
-                pass
+        source_text, source_file, source_sha = _seat_source_text(wd, run_parts, phase, row)
         evidence_quality = "worker_supplemented"
     else:
-        rel, text, sha, material_problem = _read_blocking_material(wd, stage, result, item, role)
+        rel, text, sha, material_problem = _read_blocking_material(
+            wd, stage, result, item, role, binding=material_binding)
         keys = blocker_anchor_keys(scope, target, dimension)
         span_text = _span_text_for_lines(text, start, end) if text is not None else None
         normalized_span = _normalize_claim_text(span_text)
@@ -10860,16 +11133,7 @@ def _build_blocking_observation(wd, stage, result, item, row, phase, verdict, ar
                                  "materialRole": role}
         if evidence_quality != "verified":
             # 简略或声明不匹配的项统一绑定席位正式归档原文；不保留工作稿摘要。
-            source_file = source_sha = source_text = None
-            if archive_parts:
-                parts = _seat_source_parts(archive_parts, phase, row)
-                try:
-                    archive_text = safe_read(wd, *parts, errors="strict")
-                    source_file = "/".join(parts)
-                    source_sha = _sha256_text(archive_text)
-                    source_text = archive_text
-                except Exception:
-                    pass
+            source_text, source_file, source_sha = _seat_source_text(wd, run_parts, phase, row)
             span_snapshot = None
     keys = blocker_anchor_keys(scope, target, dimension)
     if supplemental:
@@ -10892,6 +11156,7 @@ def _build_blocking_observation(wd, stage, result, item, row, phase, verdict, ar
         "targetDigest": _target_digest(keys, anchor_id),
         "spanSnapshot": span_snapshot, "materialSnapshot": material_snapshot,
         "sourceFile": source_file, "sourceSha256": source_sha,
+        "materialProblem": material_problem,
         "declaredMaterialPath": declared_path,
         "ordinal": item.get("ordinal") if type(item.get("ordinal")) is int and not isinstance(item.get("ordinal"), bool) else None,
     }
@@ -10916,6 +11181,7 @@ def _history_anchor_fields(observation):
         "claimDimension": observation["claimDimension"],
         "claimAnchorId": observation["claimAnchorId"],
         "spanSnapshot": observation["spanSnapshot"],
+        "materialProblem": observation.get("materialProblem"),
         "proposition": observation["proposition"], "scope": observation["scope"],
     }
 
@@ -11109,6 +11375,15 @@ def _claim_units(text):
     return units
 
 
+def _claim_atom_units(text):
+    """用于具体引文唯一绑定的从句原子：句末标点与逗号/顿号均视作并列论断边界。"""
+    return [part.strip() for part in re.split(r"[。；;！？!?，,、\n]+", text or "") if part.strip()]
+
+
+def _claim_atom_key(text):
+    return re.sub(r"[\s\u3000。；;！？!?，,、]+", "", _normalize_claim_text(text))
+
+
 def _material_text_from(value):
     if not isinstance(value, dict):
         return ""
@@ -11122,6 +11397,43 @@ def _material_text_from(value):
         if isinstance(text, str) and text:
             return text
     return ""
+
+
+def _quote_claim_compatible(parent_span, parent_quote, current_span, current_quote):
+    """同一句/段可含并列论断时，具体引文必须唯一绑定到同一从句原子或整段文本。"""
+    if not parent_span or not current_span or not parent_quote or not current_quote:
+        return False
+    parent_quote_k = _claim_atom_key(parent_quote)
+    current_quote_k = _claim_atom_key(current_quote)
+    parent_span_k = _claim_atom_key(parent_span)
+    current_span_k = _claim_atom_key(current_span)
+    if not parent_quote_k or not current_quote_k:
+        return False
+    if parent_quote_k == current_quote_k:
+        return True
+    parent_whole = parent_quote_k == parent_span_k
+    current_whole = current_quote_k == current_span_k
+    if parent_whole or current_whole:
+        return parent_whole and current_whole
+    p_atoms = _claim_atom_units(parent_span)
+    c_atoms = _claim_atom_units(current_span)
+    p_keys = [_claim_atom_key(a) for a in p_atoms]
+    c_keys = [_claim_atom_key(a) for a in c_atoms]
+    p_hits = [i for i, key in enumerate(p_keys) if parent_quote_k and parent_quote_k in key]
+    c_hits = [i for i, key in enumerate(c_keys) if current_quote_k and current_quote_k in key]
+    if len(p_hits) != 1 or len(c_hits) != 1:
+        return False
+    p_index, c_index = p_hits[0], c_hits[0]
+    matcher = difflib.SequenceMatcher(None, p_keys, c_keys, autojunk=False)
+    mapped = set()
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            for offset in range(i2 - i1):
+                if i1 + offset == p_index:
+                    mapped.add(j1 + offset)
+        elif tag == "replace" and i2 - i1 == 1 and j2 - j1 == 1 and i1 == p_index:
+            mapped.add(j1)
+    return mapped == {c_index}
 
 
 def claim_anchor_matches(parent_anchor, observation):
@@ -11144,7 +11456,13 @@ def claim_anchor_matches(parent_anchor, observation):
         return False
     if current_doc and current_doc.count(anchor_id) != 1:
         return False
-    return True
+    parent_quote = (parent_anchor or {}).get("quote") or ""
+    current_quote = (observation or {}).get("quote") or ""
+    if not parent_quote.strip() or not current_quote.strip():
+        return False
+    if parent_span.count(parent_quote) != 1 or current_span.count(current_quote) != 1:
+        return False
+    return _quote_claim_compatible(parent_span, parent_quote, current_span, current_quote)
 
 
 def _span_lines_bounds(span):
@@ -11192,17 +11510,18 @@ def _line_range_has_lineage(parent_lines, current_lines, p_bounds, c_bounds):
                     return True
         elif tag == "replace":
             if pi0 >= i1 and pi1 <= i2 and ci0 >= j1 and ci1 <= j2:
-                # 仅在局部替换块内建立映射；整章大幅重写或跨段同时替换一律保守拒绝。
-                if (i2 - i1) <= max(8, (pi1 - pi0) * 3 + 4) and (j2 - j1) <= max(8, (ci1 - ci0) * 3 + 4):
-                    p_len, c_len = i2 - i1, j2 - j1
-                    if p_len == c_len:
-                        # 等长局部块按行位置一一映射，要求父区间映射后的整段落在当前区间内。
+                # 仅在局部替换块内建立映射；多行同时替换必须整块对应，不得仅凭行序串链。
+                p_block, c_block = i2 - i1, j2 - j1
+                if p_block > 1 or c_block > 1:
+                    if not (pi0 == i1 and pi1 == i2 and ci0 == j1 and ci1 == j2):
+                        continue
+                if p_block <= 8 and c_block <= 8:
+                    if p_block == c_block:
                         mapped_start = j1 + (pi0 - i1)
                         mapped_end = j1 + (pi1 - i1)
                         if ci0 <= mapped_start and mapped_end <= ci1:
                             return True
                     elif pi0 == i1 and pi1 == i2 and ci0 == j1 and ci1 == j2:
-                        # 长度变化时必须由整块替换整体对应，子区间无法唯一映射则拒绝。
                         return True
     # 整块搬移：父区间与当前区间存在唯一相同的整段文本块，且确实落在对方目标区间内。
     p_seq = parent_lines[pi0:pi1]
@@ -11269,6 +11588,9 @@ def span_lineage(parent_anchor, observation):
         if not (parent_quote == current_quote and parent_text.count(parent_quote) == 1
                 and current_text.count(current_quote) == 1):
             return False
+    # 同一句内的并列论断（逗号/顿号分隔）必须唯一绑定到同一从句，不按整句或行位置合并。
+    if not _quote_claim_compatible(parent_text, parent_quote, current_text, current_quote):
+        return False
     # 同句局部修订必须落在真实 diff 映射的同一局部块内。
     return _line_range_has_lineage(parent_lines, current_lines, p_bounds, c_bounds)
 
@@ -11300,14 +11622,15 @@ def _revision_stage_occurred(wd, previous_stage, stage, *, context=None, current
     completed = ctx.get("completedStages")
     if "revisionExecuted" in ctx and isinstance(ctx.get("revisionExecuted"), bool):
         return ctx["revisionExecuted"]
-    current_batch = (ctx.get("startEventId"), ctx.get("dispatchResumeEventId"), ctx.get("originResumeEventId"))
+    current_batch = (ctx.get("startEventId"), ctx.get("dispatchResumeEventId"),
+                     ctx.get("originResumeEventId"), ctx.get("guidanceId"), ctx.get("queuedAt"))
     for name in expected:
         if executions is not None:
             record = executions.get(name)
             if not isinstance(record, dict):
                 return False
-            rec_batch = (record.get("startEventId"), record.get("dispatchResumeEventId"), record.get("originResumeEventId"))
-            if current_batch != (None, None, None) and rec_batch != current_batch:
+            rec_batch = _stage_execution_batch(record)
+            if any(value is not None for value in current_batch) and rec_batch != current_batch:
                 return False
         if completed is not None:
             if isinstance(completed, dict):
@@ -11376,18 +11699,21 @@ class StrongBlockerTracker:
         self.save = save
         self.plan = _strong_seat_plan(model_config, verdict)
         self.archive_parts = _archive_parts(wd, stage, result, verdict)
+        self.run_bases = _run_artifact_bases(wd, self.archive_parts, verdict)
+        self.run_parts = self.run_bases[0] if self.run_bases else None
         self.archive_rel = "/".join(self.archive_parts) if self.archive_parts else None
         self.archive_digest = compute_archive_digest(wd, self.archive_parts)
         self.attempt_id = None
         self.trust_cache = {}
         self.formal_valid = _formal_review_valid(verdict)
         self.manuscript = manuscript_snapshot(wd, stage, result)
+        self.material_binding = _material_binding_for(wd, topic, stage, control, self.archive_parts)
 
     def _trust_for(self, row):
         key = (row["seat"], row["seatIndex"])
         if key in self.trust_cache:
             return self.trust_cache[key]
-        trust = _seat_dispatch_trust(self.wd, self.archive_parts, row, self.verdict, self.control)
+        trust = _seat_dispatch_trust(self.wd, self.run_bases, row, self.verdict, self.control)
         if trust["trust"] != "trusted_dispatch":
             seed = f"{_topic_key(self.topic)}|{self.stage}|{self.archive_rel or ''}|{self.archive_digest or _sha256_text(_canonical_json(self.verdict or {}))}"
             trust = {**trust, "attemptId": "ws-" + _sha256_text(seed)[:24]}
@@ -11650,8 +11976,9 @@ class StrongBlockerTracker:
         if row is None:
             return None, None
         phase = _blocking_phase(item, row, self.verdict)
-        observation = _build_blocking_observation(self.wd, self.stage, self.result, item, row, phase,
-                                                   self.verdict, self.archive_parts, supplemental=False)
+        observation = _build_blocking_observation(
+            self.wd, self.stage, self.result, item, row, phase, self.verdict, self.run_bases,
+            supplemental=False, material_binding=self.material_binding)
         observation["_index"] = index
         return observation, row
 
@@ -11722,8 +12049,9 @@ class StrongBlockerTracker:
                 if row is None:
                     continue
                 phase = _blocking_phase(item, row, self.verdict)
-                observation = _build_blocking_observation(self.wd, self.stage, self.result, item, row, phase,
-                                                           self.verdict, self.archive_parts, supplemental=True)
+                observation = _build_blocking_observation(
+                    self.wd, self.stage, self.result, item, row, phase, self.verdict, self.run_bases,
+                    supplemental=True, material_binding=self.material_binding)
             except Exception as exc:  # noqa: BLE001
                 ledger.setdefault("trackingGaps", []).append({
                     "reason": "supplement_invalid", "stage": self.stage, "index": index,
@@ -12709,8 +13037,12 @@ def r4_cycle_result_ack_accepted(response, payload=None):
     if not isinstance(ack, dict) or ack.get("accepted") is not True:
         return False
     if isinstance(payload, dict):
-        for field in ("startEventId", "originResumeEventId", "autoNo", "executionMode"):
-            if field in ack and ack.get(field) != payload.get(field):
+        for field in ("startEventId", "originResumeEventId", "dispatchResumeEventId",
+                      "autoNo", "executionMode"):
+            if field not in ack:
+                return False
+            expected, actual = payload.get(field), ack.get(field)
+            if actual != expected or type(actual) is not type(expected):
                 return False
     return True
 
@@ -14640,8 +14972,14 @@ def build_r4_attempt_candidate(topic, wd, stage, result, verdict, raw_blocking, 
         archive_parts = _archive_parts(wd, stage, result, verdict)
         if not archive_parts:
             return None
+        run_bases = _run_artifact_bases(wd, archive_parts, verdict)
+        if not run_bases:
+            return None
         manifest = _r4_formal_manifest(wd, archive_parts, verdict, model_config)
         if manifest is None:
+            return None
+        material_binding = _material_binding_for(wd, topic, stage, control, archive_parts)
+        if material_binding is None:
             return None
         archive_digest = manifest["digest"]
         # 按白名单拷贝判定，绝不携带 synthesis/summary 等私有或非协议对象。
@@ -14845,8 +15183,9 @@ def build_r4_attempt_candidate(topic, wd, stage, result, verdict, raw_blocking, 
             if req_conflict:
                 return None
             try:
-                obs = _build_blocking_observation(wd, stage, result, raw, row, phase, verdict,
-                                                   archive_parts, supplemental=False)
+                obs = _build_blocking_observation(
+                    wd, stage, result, raw, row, phase, verdict, run_bases,
+                    supplemental=False, material_binding=material_binding)
             except Exception:
                 return None
             if not isinstance(obs, dict) or obs.get("evidenceQuality") != "verified":
@@ -15354,6 +15693,7 @@ class CouncilDispatch:
         self.closed = False
         self.artifacts = {}
         self.verdict = None
+        self._material_snapshot_captured = False
         self.lock = threading.Lock()
 
     def request(self, action, payload):
@@ -15383,6 +15723,14 @@ class CouncilDispatch:
                 raise RuntimeError("Council 未取得已冻结的务虚表决模式")
             self.archive = archive
             if action == "dispatch":
+                if not self._material_snapshot_captured:
+                    try:
+                        capture_material_snapshot(
+                            self.wd, getattr(self.worker, "topic", None), self.stage,
+                            self.run_id, tuple(parts))
+                    except Exception:
+                        pass
+                    self._material_snapshot_captured = True
                 return self.dispatch(payload)
             return self.verify(payload, parts)
 
@@ -16210,6 +16558,9 @@ class Worker:
             parts = _archive_parts(wd, "r4", result, verdict)
             if not parts:
                 return None
+            run_bases = _run_artifact_bases(wd, parts, verdict)
+            if not run_bases:
+                return None
             manifest = _r4_formal_manifest(wd, parts, verdict, getattr(self, "model_config", None))
             if manifest is None:
                 return None
@@ -16224,7 +16575,7 @@ class Worker:
                 plan = _strong_seat_plan(getattr(self, "model_config", None), verdict)
                 trusted_seats = []
                 for row in plan:
-                    trust = _seat_dispatch_trust(wd, parts, row, verdict, control)
+                    trust = _seat_dispatch_trust(wd, run_bases, row, verdict, control)
                     if trust.get("trust") == "trusted_dispatch":
                         trusted_seats.append(row["seatIndex"])
                 control_info = {
@@ -16280,12 +16631,15 @@ class Worker:
             restored_control = _RestoredCouncilControl(
                 verdict, run_id, verify_depth=depth, verify_exit_code=exit_code,
                 archive=wd.joinpath(*parts), stage="r4")
+            run_bases = _run_artifact_bases(wd, parts, verdict)
+            if not run_bases:
+                raise RuntimeError("已采纳第四轮运行产物目录无效")
             plan_by_index = {row["seatIndex"]: row for row in _strong_seat_plan(getattr(self, "model_config", None), verdict)}
             for seat_index in trusted_seats:
                 row = plan_by_index.get(seat_index)
                 if row is None:
                     raise RuntimeError("已采纳第四轮可信席位不在冻结强席计划中")
-                trust = _seat_dispatch_trust(wd, parts, row, verdict, restored_control)
+                trust = _seat_dispatch_trust(wd, run_bases, row, verdict, restored_control)
                 if trust.get("trust") != "trusted_dispatch" or trust.get("attemptId") != run_id:
                     raise RuntimeError("已采纳第四轮席位原文或票源证明已变化")
         self._r4_raw_blocking = {"r4": json.loads(json.dumps(raw_blocking, ensure_ascii=False))}
@@ -20379,6 +20733,9 @@ class Worker:
                 return
             identity = r4_cycle_identity(self.topic) or {}
             context = dict(identity)
+            batch = _execution_batch_from_topic(self.topic, identity)
+            context.update({"startEventId": batch[0], "dispatchResumeEventId": batch[1],
+                            "originResumeEventId": batch[2], "guidanceId": batch[3], "queuedAt": batch[4]})
             guidance = self.topic.get("resumeGuidance") if isinstance(self.topic.get("resumeGuidance"), dict) else {}
             if stage == "r4" and guidance.get("revise"):
                 context["revisionStage"] = RESUME_REVISION
@@ -20425,15 +20782,15 @@ class Worker:
                 report_sha = _sha256_text(safe_read(wd, *split_rel(report_rel), errors="strict"))
             except Exception:
                 report_sha = None
-        identity = r4_cycle_identity(self.topic or {}) or {}
+        batch = _execution_batch_from_topic(self.topic or {})
         if not isinstance(getattr(self, "_completed_stages_this_run", None), set):
             self._completed_stages_this_run = set()
         if not isinstance(getattr(self, "_stage_executions", None), dict):
             self._stage_executions = {}
         record = {
-            "stage": stage, "startEventId": identity.get("startEventId"),
-            "originResumeEventId": identity.get("originResumeEventId"),
-            "dispatchResumeEventId": identity.get("dispatchResumeEventId"),
+            "stage": stage, "startEventId": batch[0],
+            "originResumeEventId": batch[2], "dispatchResumeEventId": batch[1],
+            "guidanceId": batch[3], "queuedAt": batch[4],
             "reportSha256": report_sha, "recordedAt": now_iso(),
         }
         self._completed_stages_this_run.add(stage)
@@ -20443,8 +20800,44 @@ class Worker:
         except Exception as exc:  # noqa: BLE001 — 私有记录失败不阻断讨论，旧 done 不单独计次
             log(f"持久化阶段执行记录失败：{type(exc).__name__}")
 
-    def restore_stage_executions(self, topic=None, identity=None):
-        """按当前议题与批次从私有状态恢复实际采纳阶段记录；不匹配的旧记录不生效。"""
+    def _prepared_resume_execution_valid(self, topic, record, wd):
+        if not isinstance(record, dict) or record.get("stage") != RESUME_REVISION:
+            return False
+        guidance = topic.get("resumeGuidance") if isinstance(topic.get("resumeGuidance"), dict) else {}
+        guidance_id = guidance.get("id")
+        if type(guidance_id) is not int or isinstance(guidance_id, bool):
+            return False
+        if record.get("guidanceId") != guidance_id:
+            return False
+        marker = STATE_DIR / f"r4-resume-{hashlib.sha256(_topic_key(topic).encode()).hexdigest()}.json"
+        try:
+            prepared = json.loads(marker.read_text(encoding="utf-8"))
+        except Exception:
+            return False
+        if prepared != guidance_id:
+            return False
+        if not wd:
+            return False
+        try:
+            prepared_result = load_result(wd, RESUME_REVISION) or {}
+        except Exception:
+            return False
+        if prepared_result.get("status") != "done":
+            return False
+        report_rel = prepared_result.get("report_file")
+        report_sha = record.get("reportSha256")
+        if (not isinstance(report_rel, str) or not report_rel.strip()
+                or not isinstance(report_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", report_sha)):
+            return False
+        try:
+            actual_sha = _sha256_text(safe_read(wd, *split_rel(report_rel), errors="strict"))
+        except Exception:
+            return False
+        return actual_sha == report_sha
+
+    def restore_stage_executions(self, topic=None, identity=None, wd=None):
+        """按当前议题与批次（含人工 resumeGuidance.id/queuedAt）恢复实际采纳阶段记录；
+        resume-r4 还必须与当前准备标记和修订摘要一致，禁止跨重排复用旧记录。"""
         if not isinstance(getattr(self, "_stage_executions", None), dict):
             self._stage_executions = {}
         if not isinstance(getattr(self, "_completed_stages_this_run", None), set):
@@ -20452,15 +20845,22 @@ class Worker:
         source = topic if isinstance(topic, dict) else self.topic
         if not isinstance(source, dict) or source.get("id") is None or not source.get("publicId"):
             return
-        current_identity = identity if isinstance(identity, dict) else (r4_cycle_identity(source) or {})
-        wanted = (current_identity.get("startEventId"), current_identity.get("dispatchResumeEventId"),
-                  current_identity.get("originResumeEventId"))
+        current_identity = identity if isinstance(identity, dict) else None
+        wanted = _execution_batch_from_topic(source, current_identity)
+        workdir = Path(wd) if wd else None
+        if workdir is None:
+            try:
+                workdir = find_workdir(source)
+            except Exception:
+                workdir = None
         latest = {}
         for record in read_stage_execution_records(source):
             if _stage_execution_batch(record) != wanted:
                 continue
             latest[record["stage"]] = record
         for stage, record in latest.items():
+            if stage == RESUME_REVISION and not self._prepared_resume_execution_valid(source, record, workdir):
+                continue
             self._stage_executions[stage] = dict(record)
             self._completed_stages_this_run.add(stage)
 
@@ -20762,6 +21162,26 @@ class Worker:
         if attempt.get("publicId") != self.topic.get("publicId"):
             return False
         return True
+
+    def _apply_pending_invalidation(self, t, pending):
+        """按已冻结的待提交载荷幂等补齐阶段失效与法定人数清理，完成前不得提交核心 fail。"""
+        if not isinstance(pending, dict):
+            raise RuntimeError("第四轮待提交记录格式无效")
+        raw_stages = pending.get("invalidateStages")
+        if not isinstance(raw_stages, list):
+            raise RuntimeError("第四轮待提交记录缺少阶段失效清单")
+        valid_keys = {key for key, _, _ in STAGES}
+        invalidate = {name for name in raw_stages if isinstance(name, str) and name in valid_keys}
+        if len(invalidate) != len(raw_stages) or not invalidate:
+            raise RuntimeError("第四轮待提交记录阶段失效清单无效")
+        merged = self.invalid | invalidate
+        if merged != self.invalid:
+            save_invalid_stages(t, merged)
+            self.invalid = merged
+        quorum = {k: v for k, v in self.quorum.items() if k not in invalidate}
+        if quorum != self.quorum:
+            save_review_quorum(t, quorum)
+            self.quorum = quorum
 
     def _submit_r4_pending(self, pending):
         """提交带 r4Attempt 的核心 fail；成功回执清待提交，5xx 保留待重试，409/404 停止旧执行。"""
@@ -21206,9 +21626,9 @@ class Worker:
                     and sidecar.get("guidanceId") == guidance.get("id")
                     and isinstance(sidecar.get("execution"), dict)):
                 record = sidecar["execution"]
-        identity = r4_cycle_identity(self.topic or {}) or {}
-        wanted = (identity.get("startEventId"), identity.get("dispatchResumeEventId"),
-                  identity.get("originResumeEventId"))
+        wanted = _execution_batch_from_topic(self.topic or {})
+        if isinstance(record, dict) and _stage_execution_batch(record) != wanted:
+            record = None
         if record is None:
             for candidate in reversed(read_stage_execution_records(self.topic or {})):
                 if (candidate.get("stage") == RESUME_REVISION
@@ -21234,6 +21654,7 @@ class Worker:
         clean = {"stage": RESUME_REVISION, "startEventId": record.get("startEventId"),
                  "originResumeEventId": record.get("originResumeEventId"),
                  "dispatchResumeEventId": record.get("dispatchResumeEventId"),
+                 "guidanceId": record.get("guidanceId"), "queuedAt": record.get("queuedAt"),
                  "reportSha256": report_sha, "recordedAt": record.get("recordedAt") if isinstance(record.get("recordedAt"), str) else now_iso()}
         if not isinstance(getattr(self, "_stage_executions", None), dict):
             self._stage_executions = {}
@@ -21349,7 +21770,6 @@ class Worker:
         self._r4_blocked_payload = None
         self._r4_failure_sub_reason = None
         self._last_report_response = None
-        self.restore_stage_executions(t, self.r4_cycle)
         self.reset_host_runtime()
         if t.get("kind") == "interpretation":
             self.interpretation = t.get("interpretation") or {}
@@ -21369,9 +21789,15 @@ class Worker:
             self.bind_model_config(t, wd)
             self.update_topic_host_scope(t)
             self.locked_clauses = freeze_locked_clauses(t)
+            self.restore_stage_executions(t, self.r4_cycle, wd=wd)
             pending_r4 = self._load_r4_pending()
             if pending_r4 is not None:
                 if self._pending_matches_current_batch(pending_r4):
+                    try:
+                        self._apply_pending_invalidation(t, pending_r4)
+                    except Exception as exc:  # noqa: BLE001 — 未能补齐失效时保留待提交记录，重领再补
+                        log(f"补齐第四轮待提交记录的阶段失效失败：{type(exc).__name__}")
+                        return
                     self._submit_r4_pending(pending_r4)
                     return
                 if isinstance(t.get("autoR4"), dict):
@@ -21467,10 +21893,6 @@ class Worker:
                                 raw_blocking if isinstance(raw_blocking, list) else [],
                                 self.model_config, getattr(self, "_r4_dispatch_control", None) or self.council_dispatch)
                         review_failure = review_failure_details(last, verdict, r4_result if last == "r4" else load_result(wd, last))
-                        self.invalid |= stages_from(last)
-                        save_invalid_stages(t, self.invalid)
-                        self.quorum = {k: v for k, v in self.quorum.items() if k not in stages_from(last)}
-                        save_review_quorum(t, self.quorum)
                         msg = f"{blocked}。重新排队后将从{STAGE_NAME[last]}重新开始"
                         if candidate is not None:
                             extra = self._terminal_callback_extra(include_cycle=True, consume=False)
@@ -21480,12 +21902,23 @@ class Worker:
                             pending = {"version": 1, "topicKey": _topic_key(t), "r4Attempt": candidate,
                                        "startEventId": candidate.get("startEventId"),
                                        "configDigest": candidate.get("configDigest"),
+                                       "invalidateStages": sorted(stages_from(last)),
                                        "body": body, "savedAt": now_iso()}
+                            # 先原子冻结待提交业务载荷，再持久化阶段失效与清除 quorum；重领时幂等补齐后提交。
                             if self._save_r4_pending(pending):
+                                try:
+                                    self._apply_pending_invalidation(t, pending)
+                                except Exception as exc:  # noqa: BLE001 — 失效未完成时保留待提交，重领再补
+                                    log(f"保存第四轮待提交记录后持久化阶段失效失败：{type(exc).__name__}")
+                                    return
                                 self._r4_attempt_payload = candidate
                                 self._consume_cycle_extra(extra)
                                 self._submit_r4_pending(pending)
                                 return
+                        self.invalid |= stages_from(last)
+                        save_invalid_stages(t, self.invalid)
+                        self.quorum = {k: v for k, v in self.quorum.items() if k not in stages_from(last)}
+                        save_review_quorum(t, self.quorum)
                         self.report("error", msg, stage=key, internal=True, progress=self.progress(wd, failed=key))
                         raise RuntimeError(msg)
                 # 定稿阶段每次都重新进行（终审结果只在本次运行中有效，失效标记保留到上传成功）

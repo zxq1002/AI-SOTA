@@ -75,28 +75,28 @@ class TrackingBase(unittest.TestCase):
         (self.wd / "sota" / "stages" / f"{stage}.json").write_text(json.dumps(data), encoding="utf-8")
 
     def build_round(self, archive_name="r4-1", seat_text=None, verdict_extra=None, with_control=True,
-                    run_id=None, stage="r4"):
+                    run_id=None, stage="r4", context_files=None, subrun="actual"):
         result = {"status": "done", "archive_dir": f"runs/{archive_name}",
                   "report_file": self.report_rel}
         archive = self.wd / "runs" / archive_name
-        archive.mkdir(parents=True, exist_ok=True)
+        run_root = archive / "result" / subrun
+        run_root.mkdir(parents=True, exist_ok=True)
         seat_text = seat_text if seat_text is not None else self.fx["seatSource"]["skeptic"]
         verdict = copy.deepcopy(self.fx["verdict"])
         if verdict_extra:
             verdict.update(verdict_extra)
-        verdict["summary"] = f"runs/{archive_name}/result/summary.json"
+        verdict["summary"] = f"runs/{archive_name}/result/{subrun}/summary.json"
         verdict["_source"] = f"runs/{archive_name}/verdict.json"
         for phase in ("responses", "critiques", "revisions"):
-            (archive / phase).mkdir(exist_ok=True)
+            (run_root / phase).mkdir(exist_ok=True)
             for row in verdict.get("seat_verdicts", []):
                 if not isinstance(row, dict):
                     continue
                 persona = row.get("persona") or "seat"
                 content = seat_text if row.get("index") == 1 else "## 复核\n\nVERDICT: APPROVE\n"
-                (archive / phase / f"{row.get('index', 0):02d}-{persona}.md").write_text(content, encoding="utf-8")
-        (archive / "synthesis.md").write_text("# 合成综合稿\n", encoding="utf-8")
-        (archive / "result").mkdir(exist_ok=True)
-        (archive / "result" / "summary.json").write_text(json.dumps({"status": "completed"}), encoding="utf-8")
+                (run_root / phase / f"{row.get('index', 0):02d}-{persona}.md").write_text(content, encoding="utf-8")
+        (run_root / "synthesis.md").write_text("# 合成综合稿\n", encoding="utf-8")
+        (run_root / "summary.json").write_text(json.dumps({"status": "completed"}), encoding="utf-8")
         responses_sha = sha_text(seat_text)
         critiques_sha = sha_text(seat_text)
         verdict["seat_origin_proofs"] = [
@@ -104,16 +104,29 @@ class TrackingBase(unittest.TestCase):
             for proof in verdict.get("seat_origin_proofs", [])
         ]
         (archive / "verdict.json").write_text(json.dumps(verdict, ensure_ascii=False), encoding="utf-8")
+        if context_files is None:
+            listed = [self.report_rel] if (self.wd / self.report_rel).is_file() else []
+            for name in sorted((self.wd / "sota").glob(f"{stage}-*.md")):
+                if name.is_file():
+                    listed.append(f"sota/{name.name}")
+            context_files = listed
+        args = ["合成议题"]
+        for rel in context_files:
+            args.extend(["--context-file", rel])
+        (archive / "plan").mkdir(parents=True, exist_ok=True)
+        (archive / "plan" / "args.json").write_text(json.dumps(args, ensure_ascii=False), encoding="utf-8")
         control = None
+        effective_run_id = run_id or f"{stage}-{archive_name}"
         if with_control:
-            control = SimpleNamespace(verdict=verdict, archive=archive, run_id=run_id or f"{stage}-{archive_name}",
+            control = SimpleNamespace(verdict=verdict, archive=archive, run_id=effective_run_id,
                                       calls=[], artifacts={}, stage=stage)
+        worker.capture_material_snapshot(self.wd, self.topic, stage, effective_run_id, ("runs", archive_name))
         return result, verdict, control
 
     def run_tracker(self, result, verdict, control, blocking, *, supplemented=None, stage="r4",
-                    revision_context=None, revision_occurred=None, model_config=None):
+                    revision_context=None, revision_occurred=None, model_config=None, topic=None):
         tracker = worker.StrongBlockerTracker(
-            self.topic, self.wd, stage, result, verdict, blocking, supplemented or [],
+            topic or self.topic, self.wd, stage, result, verdict, blocking, supplemented or [],
             model_config=model_config, control=control, revision_context=revision_context or {},
             revision_occurred=revision_occurred, report=lambda *a, **k: None, save=True,
         )
@@ -277,8 +290,8 @@ class TrackingRoundTests(TrackingBase):
     def test_missing_anchor_and_ordinary_seat_and_worker_supplemented(self):
         result, verdict, control = self.build_round("r4-1")
         ordinary = self.fx["ordinaryBlocking"]
-        brief = {"seat": "skeptic", "issue": "旧式简略阻塞项", "location": "runs/r4-1/critiques/01-security-auditor.md:1"}
-        supplemented = {"seat": "质疑席 security-auditor", "issue": "漏报补记", "location": "runs/r4-1/critiques/01-security-auditor.md", "source": "worker"}
+        brief = {"seat": "skeptic", "issue": "旧式简略阻塞项", "location": "runs/r4-1/result/actual/critiques/01-security-auditor.md:1"}
+        supplemented = {"seat": "质疑席 security-auditor", "issue": "漏报补记", "location": "runs/r4-1/result/actual/critiques/01-security-auditor.md", "source": "worker"}
         ledger = self.run_tracker(result, verdict, control,
                                   [ordinary, brief, self.fx["blockingVerified"]],
                                   supplemented=[supplemented])
@@ -936,7 +949,7 @@ class AdvancedTrackingTests(TrackingBase):
         self.assertEqual(item["evidenceQuality"], "brief_or_partial")
         self.assertEqual(item["linkStatus"], "missing_anchor")
         self.assertTrue(item["needsVerification"])
-        archive_rel = "runs/r4-1/critiques/01-security-auditor.md"
+        archive_rel = "runs/r4-1/result/actual/critiques/01-security-auditor.md"
         self.assertEqual(item["anchor"]["firstSourceFile"], archive_rel)
         self.assertEqual(item["history"][0]["sourceFile"], archive_rel)
         self.assertEqual(item["history"][0]["sourceSha256"],
@@ -950,7 +963,7 @@ class AdvancedTrackingTests(TrackingBase):
         ledger2 = self.run_tracker(result2, verdict2, control2, [old_block])
         old_item = ledger2["items"][-1]
         self.assertEqual(old_item["evidenceQuality"], "brief_or_partial")
-        self.assertEqual(old_item["history"][0]["sourceFile"], "runs/r4-2/critiques/01-security-auditor.md")
+        self.assertEqual(old_item["history"][0]["sourceFile"], "runs/r4-2/result/actual/critiques/01-security-auditor.md")
         # 宿主伪造 result.report_file 指向其他文件时仍只采用调度器确认版本
         self.mark_done("rev3", self.report_rel)
         result3, verdict3, control3 = self.build_round("r4-3")
@@ -961,20 +974,30 @@ class AdvancedTrackingTests(TrackingBase):
         self.assertEqual(verified["history"][0]["sourceFile"], self.report_rel)
 
     def test_claim_anchor_requires_stable_unique_identifier(self):
-        span = {"text": "条款 C-01 要求提供可复现来源。"}
-        parent = {"claimAnchorId": "C-01", "spanSnapshot": span,
-                  "materialSnapshot": {"text": "条款 C-01 要求提供可复现来源。\n重复 C-01。"}}
-        obs = {"claimAnchorId": "C-01", "spanSnapshot": span,
-               "materialSnapshot": {"text": "条款 C-01 要求提供可复现来源。\n重复 C-01。"}}
+        quote = "条款 C-01 要求提供可复现来源。"
+        span = {"text": quote}
+        parent = {"claimAnchorId": "C-01", "quote": quote, "spanSnapshot": span,
+                  "materialSnapshot": {"text": quote + "\n重复 C-01。"}}
+        obs = {"claimAnchorId": "C-01", "quote": quote, "spanSnapshot": span,
+               "materialSnapshot": {"text": quote + "\n重复 C-01。"}}
         self.assertFalse(worker.claim_anchor_matches(parent, obs))
-        parent_ok = {**parent, "materialSnapshot": {"text": "条款 C-01 要求提供可复现来源。"}}
-        obs_ok = {**obs, "materialSnapshot": {"text": "条款 C-01 要求提供可复现来源。"}}
+        parent_ok = {**parent, "materialSnapshot": {"text": quote}}
+        obs_ok = {**obs, "materialSnapshot": {"text": quote}}
         self.assertTrue(worker.claim_anchor_matches(parent_ok, obs_ok))
-        broad = {"claimAnchorId": "合成产品", "spanSnapshot": {"text": "合成产品默认阈值 80%。"},
+        broad = {"claimAnchorId": "合成产品", "quote": "合成产品默认阈值 80%。",
+                 "spanSnapshot": {"text": "合成产品默认阈值 80%。"},
                  "materialSnapshot": {"text": "合成产品默认阈值 80%。"}}
-        obs_broad = {"claimAnchorId": "合成产品", "spanSnapshot": {"text": "合成产品默认阈值 80%。"},
+        obs_broad = {"claimAnchorId": "合成产品", "quote": "合成产品默认阈值 80%。",
+                     "spanSnapshot": {"text": "合成产品默认阈值 80%。"},
                      "materialSnapshot": {"text": "合成产品默认阈值 80%。"}}
         self.assertFalse(worker.claim_anchor_matches(broad, obs_broad))
+        # 同一编号句内并列阈值：不同从句引文不得仅凭编号或整句重叠合并
+        parallel = "条款 C-03 默认阈值为 80%，最大允许阈值为 95%。"
+        base = {"claimAnchorId": "C-03", "spanSnapshot": {"text": parallel},
+                "materialSnapshot": {"text": parallel}}
+        parent_parallel = {**base, "quote": "条款 C-03 默认阈值为 80%"}
+        obs_parallel = {**base, "quote": "最大允许阈值为 95%"}
+        self.assertFalse(worker.claim_anchor_matches(parent_parallel, obs_parallel))
 
     def test_distinct_paragraph_claim_with_valid_id_is_not_merged_or_reopened(self):
         text = ("# 合成报告\n## 阈值规范\n产品默认阈值设为 80%。\n## 隔离段\n中间说明。\n"
@@ -1241,7 +1264,7 @@ class AdvancedTrackingTests(TrackingBase):
             "depth": "standard", "status": "completed", "plugin_exit": 0,
         }
         supplemented = [{"seat": "核验席 code-reviewer", "issue": "漏报", "source": "worker",
-                         "location": "runs/r4-1/critiques/03-code-reviewer.md"}]
+                         "location": "runs/r4-1/result/actual/critiques/03-code-reviewer.md"}]
         ledger = self.run_tracker(result, verdict, None, [], supplemented=supplemented)
         self.assertEqual(len(ledger["items"]), 1)
         self.assertEqual(ledger["items"][0]["seat"], "verifier")
@@ -1543,8 +1566,10 @@ class AdvancedTelemetryAndSyncTests(TrackingBase):
         w._r4_cycle_reported = None
         w._r4_pending_cycle = None
         with patch.object(worker, "api", return_value={"active": True, "trackingVersion": 1,
-                                                       "tracking": {"version": 1,
-                                                                    "r4CycleResult": {"accepted": True}}}):
+                                                       "tracking": {"version": 1, "r4CycleResult": {
+                                                           "accepted": True, "startEventId": 100,
+                                                           "originResumeEventId": 50, "dispatchResumeEventId": 60,
+                                                           "autoNo": 1, "executionMode": "auto"}}}):
             w.report_r4_cycle_result("passed", "passed", "run-1", "a" * 64)
         self.assertEqual(w._r4_cycle_reported["outcome"], "passed")
         self.assertIsNone(w._r4_pending_cycle)
@@ -1558,21 +1583,27 @@ class AdvancedTelemetryAndSyncTests(TrackingBase):
         self.mark_done("rev3", report_rel)
         result = {"status": "done", "archive_dir": "runs/r4-1", "report_file": report_rel}
         archive = self.wd / "runs" / "r4-1"
-        for d in ("responses", "critiques", "result"):
-            (archive / d).mkdir(parents=True, exist_ok=True)
+        run_root = archive / "result" / "actual"
+        run_root.mkdir(parents=True, exist_ok=True)
         defaults = json.loads(worker.MODEL_DEFAULTS.read_text(encoding="utf-8"))
         full_plan = worker.configured_seats(fx["frozenConfig"], defaults)["seats"]
         for i, row in enumerate(full_plan):
             persona = row.get("persona") or "security-auditor"
             for phase_dir in ("responses", "critiques"):
-                (archive / phase_dir / f"{i:02d}-{persona}.md").write_text(
+                (run_root / phase_dir).mkdir(parents=True, exist_ok=True)
+                (run_root / phase_dir / f"{i:02d}-{persona}.md").write_text(
                     "seat\n", encoding="utf-8")
-        (archive / "synthesis.md").write_text("# synth\n", encoding="utf-8")
-        (archive / "result" / "summary.json").write_text(json.dumps({"status": "completed"}), encoding="utf-8")
+        (run_root / "synthesis.md").write_text("# synth\n", encoding="utf-8")
+        (run_root / "summary.json").write_text(json.dumps({"status": "completed"}), encoding="utf-8")
         verdict = copy.deepcopy(fx["evidence"]["verdict"])
-        verdict["summary"] = "runs/r4-1/result/summary.json"
+        verdict["summary"] = "runs/r4-1/result/actual/summary.json"
+        verdict["_source"] = "runs/r4-1/verdict.json"
         verdict["synthesis"] = "# 私有综合稿不应外传\n"
         (archive / "verdict.json").write_text(json.dumps(verdict, ensure_ascii=False), encoding="utf-8")
+        (archive / "plan").mkdir(parents=True, exist_ok=True)
+        (archive / "plan" / "args.json").write_text(json.dumps(
+            ["合成议题", "--context-file", report_rel], ensure_ascii=False), encoding="utf-8")
+        worker.capture_material_snapshot(self.wd, self.topic, "r4", fx["attemptId"], ("runs", "r4-1"))
         control = SimpleNamespace(verdict=verdict, run_id=fx["attemptId"], archive=archive,
                                   verify_depth="standard", verify_exit_code=0)
         base_raw = {
@@ -1593,6 +1624,12 @@ class AdvancedTelemetryAndSyncTests(TrackingBase):
         self.assertNotIn("synthesis", candidate["evidence"]["verdict"])
         self.assertNotIn("summary", candidate["evidence"]["verdict"])
         self.assertNotIn("私有综合稿", json.dumps(candidate, ensure_ascii=False))
+        # 派发后同路径改稿并引用新增内容：不得凭旧快照通过核验或申请自动续修
+        (self.wd / report_rel).write_text("abcd 派发后新增\n", encoding="utf-8")
+        post_dispatch = dict(base_raw, quote="abcd", quoteDigest=sha_text("abcd"))
+        self.assertIsNone(worker.build_r4_attempt_candidate(
+            self.topic, self.wd, "r4", result, verdict, [post_dispatch], fx["frozenConfig"], control))
+        (self.wd / report_rel).write_text("abc 默认阈值 80%\n", encoding="utf-8")
         # 混合有效与异常条目：不得过滤异常项后继续申请
         anomalous = dict(base_raw, ordinal=1, startLine=99, endLine=99)
         self.assertIsNone(worker.build_r4_attempt_candidate(
@@ -1652,12 +1689,12 @@ class ReviewBlockingRegressionTests(TrackingBase):
         w.r4_cycle = worker.r4_cycle_identity(w.topic)
         return w
 
-    def make_full_round(self, archive="r4-1", *, verdict_extra=None, stage="r4"):
+    def make_full_round(self, archive="r4-1", *, verdict_extra=None, stage="r4", **kwargs):
         extra = {"approving_origins": 3, "local_quorum_met": True,
                  "problems": [], "degraded_seats": []}
         if verdict_extra:
             extra.update(verdict_extra)
-        return self.build_round(archive, verdict_extra=extra, stage=stage)
+        return self.build_round(archive, verdict_extra=extra, stage=stage, **kwargs)
 
     def test_checkpoint_persists_and_restores_r4_evidence_identity_and_manifest(self):
         p2 = json.loads(AUTO_FIXTURE.read_text(encoding="utf-8"))["frozenConfig"]
@@ -1676,6 +1713,10 @@ class ReviewBlockingRegressionTests(TrackingBase):
         saved = w.read_council_checkpoints()["r4"]
         self.assertIn("evidence", saved)
         self.assertEqual(saved["evidence"]["rawBlocking"], [self.fx["blockingVerified"]])
+        self.assertEqual(saved["evidence"]["archiveParts"], ["runs", "r4-1"])
+        manifest_paths = {item[0] for item in saved["evidence"]["archiveManifest"]}
+        self.assertIn("runs/r4-1/verdict.json", manifest_paths)
+        self.assertIn("runs/r4-1/result/actual/summary.json", manifest_paths)
         self.assertEqual(saved["evidence"]["control"]["runId"], "r4-r4-1")
         # 重启后从私有断点恢复原始判定、补记前阻塞项、控制器身份与归档清单，可生成 #325 候选
         w2 = self.bare_worker(model_config=p2, topic=topic)
@@ -1694,7 +1735,7 @@ class ReviewBlockingRegressionTests(TrackingBase):
         self.assertEqual(candidate["attemptId"], "r4-r4-1")
         self.assertNotIn("synthesis", candidate["evidence"]["verdict"])
         # 归档发生漂移时恢复必须判定断点不可信并回退重做而非沿用
-        (self.wd / "runs" / "r4-1" / "synthesis.md").write_text("# 被改写\n", encoding="utf-8")
+        (self.wd / "runs" / "r4-1" / "result" / "actual" / "synthesis.md").write_text("# 被改写\n", encoding="utf-8")
         w3 = self.bare_worker(model_config=p2, topic=topic)
         w3.read_council_checkpoints = w.read_council_checkpoints
         w3.restore_council_progress(self.wd)
@@ -1711,7 +1752,7 @@ class ReviewBlockingRegressionTests(TrackingBase):
         attempt, digest = w._r4_formal_identity(self.wd, "r4", verdict)
         self.assertTrue(attempt and worker.re.fullmatch(r"[0-9a-f]{64}", digest))
         # 只删除必需综合稿即视为部分归档，不得生成身份；调用方按追踪缺失降级
-        (self.wd / "runs" / "r4-1" / "synthesis.md").unlink()
+        (self.wd / "runs" / "r4-1" / "result" / "actual" / "synthesis.md").unlink()
         self.assertEqual(w._r4_formal_identity(self.wd, "r4", verdict), (None, None))
         self.assertIsNone(w._prepare_blocked_cycle_result(self.wd, "r4", verdict))
         self.assertEqual(w._r4_failure_sub_reason, "archive_missing")
@@ -1720,10 +1761,12 @@ class ReviewBlockingRegressionTests(TrackingBase):
         self.assertEqual(tech["r4CycleResult"]["r4SubReason"], "archive_missing")
         # 完整性校验：仅 synthesis.md 的部分归档不能生成正式身份
         partial = self.wd / "runs" / "r4-partial"
-        partial.mkdir(parents=True)
-        (partial / "synthesis.md").write_text("# 只有综合稿\n", encoding="utf-8")
+        partial_run = partial / "result" / "sub"
+        partial_run.mkdir(parents=True)
+        (partial_run / "synthesis.md").write_text("# 只有综合稿\n", encoding="utf-8")
         self.assertIsNone(worker._r4_formal_manifest(self.wd, ("runs", "r4-partial"), verdict, p2))
-        partial_verdict = {**verdict, "summary": "runs/r4-partial/result/summary.json"}
+        partial_verdict = {**verdict, "summary": "runs/r4-partial/result/sub/summary.json",
+                           "_source": "runs/r4-partial/verdict.json"}
         self.assertEqual(w._r4_formal_identity(self.wd, "r4", partial_verdict), (None, None))
         # 读取截断/超限：超过 200 个文件或存在符号链接时拒绝并返回 None，不返回部分清单
         big = self.wd / "runs" / "r4-big"
@@ -1731,9 +1774,68 @@ class ReviewBlockingRegressionTests(TrackingBase):
         for i in range(201):
             (big / f"{i:03d}.txt").write_text("x", encoding="utf-8")
         self.assertIsNone(worker.compute_archive_digest(self.wd, ("runs", "r4-big")))
-        (self.wd / "runs" / "r4-1" / "synthesis.md").write_text("# 恢复\n", encoding="utf-8")
-        (self.wd / "runs" / "r4-1" / "link.md").symlink_to(self.wd / "runs" / "r4-1" / "synthesis.md")
+        (self.wd / "runs" / "r4-1" / "result" / "actual" / "synthesis.md").write_text("# 恢复\n", encoding="utf-8")
+        (self.wd / "runs" / "r4-1" / "link.md").symlink_to(
+            self.wd / "runs" / "r4-1" / "result" / "actual" / "synthesis.md")
         self.assertIsNone(worker.compute_archive_digest(self.wd, ("runs", "r4-1")))
+
+    def test_formal_manifest_separates_archive_root_and_real_dispatch_run_root(self):
+        p2 = json.loads(AUTO_FIXTURE.read_text(encoding="utf-8"))["frozenConfig"]
+        result, verdict, control = self.make_full_round()
+        archive = self.wd / "runs" / "r4-1"
+        run_root = archive / "result" / "actual"
+        self.assertEqual(worker._archive_root_parts(self.wd, "r4", result, verdict), ("runs", "r4-1"))
+        self.assertEqual(worker._run_root_parts(self.wd, ("runs", "r4-1"), verdict),
+                         ("runs", "r4-1", "result", "actual"))
+        manifest = worker._r4_formal_manifest(self.wd, ("runs", "r4-1"), verdict, p2)
+        self.assertIsNotNone(manifest)
+        paths = {item[0] for item in manifest["files"]}
+        self.assertIn("runs/r4-1/verdict.json", paths)
+        self.assertIn("runs/r4-1/result/actual/summary.json", paths)
+        self.assertIn("runs/r4-1/result/actual/synthesis.md", paths)
+        original_manifest = manifest
+        # verdict.json 必须在归档根；只有运行目录产物不能构成正式身份
+        verdict_bytes = (archive / "verdict.json").read_bytes()
+        (archive / "verdict.json").unlink()
+        self.assertIsNone(worker._r4_formal_manifest(self.wd, ("runs", "r4-1"), verdict, p2))
+        (archive / "verdict.json").write_bytes(verdict_bytes)
+        # summary 必须位于 verdict.summary 指向的运行目录，不能移到归档根
+        summary_bytes = (run_root / "summary.json").read_bytes()
+        (run_root / "summary.json").unlink()
+        (archive / "summary.json").write_bytes(summary_bytes)
+        self.assertIsNone(worker._r4_formal_manifest(self.wd, ("runs", "r4-1"), verdict, p2))
+        (archive / "summary.json").unlink()
+        (run_root / "summary.json").write_bytes(summary_bytes)
+        # 归档根 verdict.json 与已采纳判定不一致时拒绝
+        disk = json.loads(verdict_bytes)
+        disk["passable"] = True
+        (archive / "verdict.json").write_text(json.dumps(disk, ensure_ascii=False), encoding="utf-8")
+        self.assertIsNone(worker._r4_formal_manifest(self.wd, ("runs", "r4-1"), verdict, p2))
+        (archive / "verdict.json").write_bytes(verdict_bytes)
+        restored = worker._r4_formal_manifest(self.wd, ("runs", "r4-1"), verdict, p2)
+        self.assertEqual(restored["digest"], original_manifest["digest"])
+        # 旧二层 result 布局仍兼容：summary 在 result/、席位产物在归档根
+        legacy = self.wd / "runs" / "r4-legacy"
+        (legacy / "result").mkdir(parents=True, exist_ok=True)
+        legacy_verdict = copy.deepcopy(verdict)
+        legacy_verdict["summary"] = "runs/r4-legacy/result/summary.json"
+        legacy_verdict["_source"] = "runs/r4-legacy/verdict.json"
+        for phase in ("responses", "critiques"):
+            src = run_root / phase
+            dst = legacy / phase
+            shutil.copytree(src, dst)
+        shutil.copy2(run_root / "synthesis.md", legacy / "synthesis.md")
+        shutil.copy2(run_root / "summary.json", legacy / "result" / "summary.json")
+        (legacy / "verdict.json").write_text(json.dumps(legacy_verdict, ensure_ascii=False), encoding="utf-8")
+        self.assertIsNotNone(worker._r4_formal_manifest(
+            self.wd, ("runs", "r4-legacy"), legacy_verdict, p2))
+        # 使用真实 CouncilDispatch.verify 输出结构（_source 指向归档根 verdict.json）跨轮追踪可用
+        tracker = worker.StrongBlockerTracker(
+            self.topic, self.wd, "r4", result, verdict, [dict(self.fx["blockingVerified"])], [],
+            model_config=p2, control=control, revision_context={}, report=lambda *a, **k: None, save=True)
+        ledger = tracker.run()
+        self.assertEqual(ledger["items"][0]["verdictTrust"], "trusted_dispatch")
+        self.assertEqual(ledger["items"][0]["evidenceQuality"], "verified")
 
     def test_run_topic_restart_submits_candidate_from_restored_checkpoint(self):
         p2 = json.loads(AUTO_FIXTURE.read_text(encoding="utf-8"))["frozenConfig"]
@@ -1861,10 +1963,18 @@ class ReviewBlockingRegressionTests(TrackingBase):
         conflict = next(it for it in l2["items"] if it["blockerId"] != bid)
         self.assertEqual(conflict["linkStatus"], "conflict")
         self.assertEqual(conflict["conflictReason"], "disjoint_claim_span_or_anchor")
-        # 正确行仍可唯一映射延续
+        # 相邻两行同时改写时，只引用其中一行不得仅凭等长替换块行序串链
+        l3 = self.run_tracker(r2, v2, c2, [block(3, "产品默认阈值调整为 85%。", continuation_id=bid)])
+        self.assertEqual(l3["items"][0]["history"], l1["items"][0]["history"])
+        self.assertEqual(l3["items"][-1]["linkStatus"], "conflict")
+        self.assertEqual(l3["items"][-1]["conflictReason"], "disjoint_claim_span_or_anchor")
+        # 仅单行局部改写时正确论断仍可唯一映射延续
+        single_revised = "# 合成报告\n## 阈值规范\n产品默认阈值调整为 85%。\n最大允许阈值设为 95%。\n"
+        self.set_report(single_revised)
         r3, v3, c3 = self.make_full_round("r4-3")
-        l3 = self.run_tracker(r3, v3, c3, [block(3, "产品默认阈值调整为 85%。", continuation_id=bid)])
-        self.assertEqual(l3["items"][0]["linkStatus"], "continued")
+        l4 = self.run_tracker(r3, v3, c3, [block(3, "产品默认阈值调整为 85%。", continuation_id=bid)])
+        self.assertEqual(l4["items"][0]["linkStatus"], "continued")
+        self.assertEqual(l4["items"][0]["history"][-1]["startLine"], 3)
         # 同一编号条款包含两个独立论断：不同引文不得按同编号合并或重开
         clause_text = ("# 合成报告\n## 条款\n"
                        "条款 C-03 要求默认阈值不超过 80%。同时要求最大阈值不超过 95%。\n")
@@ -1930,7 +2040,7 @@ class ReviewBlockingRegressionTests(TrackingBase):
         self.assertEqual(l1["items"][0]["evidenceQuality"], "brief_or_partial")
         self.assertEqual(l1["items"][0]["linkStatus"], "missing_anchor")
         self.assertEqual(l1["items"][0]["history"][0]["sourceFile"],
-                         "runs/r2-1/critiques/01-security-auditor.md")
+                         "runs/r2-1/result/actual/critiques/01-security-auditor.md")
         # 当前阶段的合法角色文件可核验
         stage_body = self.wd / "sota" / "r2-body.md"
         stage_body.write_text("# 当前送审\n条款 C-09 要求提供可复现证据。\n", encoding="utf-8")
@@ -1954,35 +2064,162 @@ class ReviewBlockingRegressionTests(TrackingBase):
         l4 = self.run_tracker(r4, v4, c4, [report_block], stage="r2")
         self.assertEqual(l4["items"][-1]["evidenceQuality"], "brief_or_partial")
         self.assertEqual(l4["items"][-1]["history"][0]["sourceFile"],
-                         "runs/r2-4/critiques/01-security-auditor.md")
+                         "runs/r2-4/result/actual/critiques/01-security-auditor.md")
         self.mark_done("draft", self.report_rel)
         r5, v5, c5 = self.make_full_round("r2-5", stage="r2")
         l5 = self.run_tracker(r5, v5, c5, [report_block], stage="r2")
         self.assertEqual(l5["items"][-1]["evidenceQuality"], "verified")
 
+    def test_same_sentence_parallel_thresholds_and_reordered_claims_never_merge_or_reopen(self):
+        approve_extra = {
+            "strong_objections": [], "passable": True, "not_passable_reasons": [],
+            "seat_verdicts": [dict(s, final="APPROVE") for s in self.fx["verdict"]["seat_verdicts"]],
+        }
+        def block(line, quote, **extra):
+            return {
+                "ordinal": 0, "seatIndex": 1, "seat": "skeptic", "phase": "critiques",
+                "materialRole": "report", "startLine": line, "endLine": line, "quote": quote,
+                "proposition": "阈值设置需复核", "scope": "适用范围：合成产品生产部署",
+                "target_object": "条款 C-03", "claim_dimension": "threshold_spec",
+                "claim_anchor_id": "C-03", **extra,
+            }
+        sentence = "# 合成报告\n## 条款\n条款 C-03 默认阈值为 80%，最大允许阈值为 95%。\n"
+        self.set_report(sentence)
+        r1, v1, c1 = self.make_full_round("r4-1")
+        l1 = self.run_tracker(r1, v1, c1, [block(3, "条款 C-03 默认阈值为 80%")])
+        parent_id = l1["items"][0]["blockerId"]
+        self.assertEqual(l1["items"][0]["evidenceQuality"], "verified")
+        before = copy.deepcopy(l1["items"][0]["history"])
+        # 同一句内并列阈值：不同从句引文即使共享编号/目标/范围也不得延续
+        r2, v2, c2 = self.make_full_round("r4-2")
+        l2 = self.run_tracker(r2, v2, c2, [block(3, "最大允许阈值为 95%", continuation_id=parent_id)])
+        self.assertEqual(l2["items"][0]["history"], before)
+        self.assertEqual(l2["items"][-1]["linkStatus"], "conflict")
+        self.assertEqual(l2["items"][-1]["conflictReason"], "disjoint_claim_span_or_anchor")
+        # 已闭环后重开同样拒绝同一句内的另一从句
+        r3, v3, c3 = self.make_full_round("r4-3", verdict_extra=approve_extra,
+                                          seat_text="## 复核\n\nVERDICT: APPROVE\n")
+        l3 = self.run_tracker(r3, v3, c3, [])
+        self.assertEqual(l3["items"][0]["currentStatus"], "RESOLVED")
+        self.set_report(sentence + "\n新增证据。\n")
+        r4, v4, c4 = self.make_full_round("r4-4")
+        l4 = self.run_tracker(r4, v4, c4, [block(3, "最大允许阈值为 95%", continuation_id=parent_id,
+                                                 reopen_reason="new_evidence")])
+        self.assertEqual(l4["items"][0]["currentStatus"], "RESOLVED")
+        self.assertEqual(l4["items"][0]["reopenCount"], 0)
+        self.assertEqual(l4["items"][-1]["linkStatus"], "conflict")
+        self.assertEqual(l4["items"][-1]["conflictReason"], "disjoint_claim_span_or_anchor")
+        # 相邻两条独立论断换序：误用原 ID 指向换位后的另一条不得延续或重开
+        worker.strong_blocker_ledger_path(self.topic).unlink(missing_ok=True)
+        original = ("# 合成报告\n## 阈值规范\n默认阈值设为 80%。\n最大允许阈值设为 95%。\n")
+        reordered = ("# 合成报告\n## 阈值规范\n最大允许阈值设为 95%。\n默认阈值设为 80%。\n")
+        self.set_report(original)
+        def plain_block(line, quote, **extra):
+            return {
+                "ordinal": 0, "seatIndex": 1, "seat": "skeptic", "phase": "critiques",
+                "materialRole": "report", "startLine": line, "endLine": line, "quote": quote,
+                "proposition": "阈值设置需复核", "scope": "适用范围：合成产品生产部署",
+                "target_object": "阈值", "claim_dimension": "threshold_spec", **extra,
+            }
+        r5, v5, c5 = self.make_full_round("r4-5")
+        l5 = self.run_tracker(r5, v5, c5, [plain_block(3, "默认阈值设为 80%。")])
+        minus_id = l5["items"][0]["blockerId"]
+        self.set_report(reordered)
+        r6, v6, c6 = self.make_full_round("r4-6")
+        l6 = self.run_tracker(r6, v6, c6, [plain_block(3, "最大允许阈值设为 95%。", continuation_id=minus_id)])
+        self.assertEqual(l6["items"][0]["history"], l5["items"][0]["history"])
+        self.assertEqual(l6["items"][-1]["linkStatus"], "conflict")
+        self.assertEqual(l6["items"][-1]["conflictReason"], "disjoint_claim_span_or_anchor")
+        # 真正搬移到第 4 行的同一论断仍可按唯一直线映射延续
+        r7, v7, c7 = self.make_full_round("r4-7")
+        l7 = self.run_tracker(r7, v7, c7, [plain_block(4, "默认阈值设为 80%。", continuation_id=minus_id)])
+        self.assertEqual(l7["items"][0]["linkStatus"], "continued")
+        self.assertEqual(l7["items"][0]["history"][-1]["startLine"], 4)
+        # 换序后 APPROVE 闭环，再误用重开必须保持 RESOLVED
+        winner_id = l5["items"][0]["blockerId"]
+        r8, v8, c8 = self.make_full_round("r4-8", verdict_extra=approve_extra,
+                                          seat_text="## 复核\n\nVERDICT: APPROVE\n")
+        l8 = self.run_tracker(r8, v8, c8, [])
+        self.assertEqual(l8["items"][0]["currentStatus"], "RESOLVED")
+        self.set_report(reordered + "新增证据。\n")
+        r9, v9, c9 = self.make_full_round("r4-9")
+        l9 = self.run_tracker(r9, v9, c9, [plain_block(3, "最大允许阈值设为 95%。", continuation_id=winner_id,
+                                                       reopen_reason="new_evidence")])
+        self.assertEqual(l9["items"][0]["currentStatus"], "RESOLVED")
+        self.assertEqual(l9["items"][0]["reopenCount"], 0)
+        self.assertEqual(l9["items"][-1]["linkStatus"], "conflict")
+        self.assertEqual(l9["items"][-1]["conflictReason"], "disjoint_claim_span_or_anchor")
+
+    def test_material_binding_rejects_post_dispatch_change_and_uninlined_material(self):
+        text = "# 合成报告\n## 证据章节\n条款 C-09 要求提供可复现证据。\n"
+        self.set_report(text)
+        r1, v1, c1 = self.make_full_round("r4-1")
+        # 派发后同路径改稿：宿主引用新增内容不得通过核验
+        self.set_report("# 合成报告\n## 证据章节\n条款 C-09 已补充新增的实施细节。\n")
+        changed_block = {
+            "ordinal": 0, "seatIndex": 1, "seat": "skeptic", "phase": "critiques",
+            "materialRole": "report", "startLine": 3, "endLine": 3,
+            "quote": "条款 C-09 已补充新增的实施细节。",
+            "proposition": "补充说明不足", "scope": "适用范围：合成产品生产部署",
+            "target_object": "条款 C-09", "claim_dimension": "fact_evidence",
+        }
+        l1 = self.run_tracker(r1, v1, c1, [changed_block])
+        item1 = l1["items"][0]
+        self.assertEqual(item1["evidenceQuality"], "brief_or_partial")
+        self.assertEqual(item1["linkStatus"], "missing_anchor")
+        self.assertTrue(item1["needsVerification"])
+        self.assertEqual(item1["history"][-1]["materialProblem"], "material_version_mismatch")
+        # 未实际内联的 sota/r4-evidence.md 即使存在于磁盘且路径合法也不得核验
+        evidence_text = "条款 C-09 证据摘要。\n"
+        (self.wd / "sota" / "r4-evidence.md").write_text(evidence_text, encoding="utf-8")
+        self.set_report(text)
+        r2, v2, c2 = self.make_full_round("r4-2", context_files=[self.report_rel])
+        evidence_block = dict(changed_block, materialRole="evidence", location="sota/r4-evidence.md:1",
+                              quote=evidence_text.strip(), proposition="缺少可复现证据")
+        l2 = self.run_tracker(r2, v2, c2, [evidence_block])
+        item2 = l2["items"][-1]
+        self.assertEqual(item2["evidenceQuality"], "brief_or_partial")
+        self.assertTrue(item2["needsVerification"])
+        self.assertEqual(item2["history"][-1]["materialProblem"], "material_not_inlined")
+        # 派发后同路径替换内联材料同样降级为待核实
+        self.set_report(text)
+        r3, v3, c3 = self.make_full_round("r4-3", context_files=[self.report_rel, "sota/r4-evidence.md"])
+        (self.wd / "sota" / "r4-evidence.md").write_text("条款 C-09 派发后被改写。\n", encoding="utf-8")
+        replaced = dict(evidence_block, quote="条款 C-09 派发后被改写。")
+        l3 = self.run_tracker(r3, v3, c3, [replaced])
+        item3 = l3["items"][-1]
+        self.assertEqual(item3["evidenceQuality"], "brief_or_partial")
+        self.assertEqual(item3["history"][-1]["materialProblem"], "material_version_mismatch")
+
     def test_revision_execution_survives_restart_for_auto_and_manual_counting(self):
         for mode, field in (("auto", "autoFailures"), ("manual_recovery", "manualFailures")):
             worker.strong_blocker_ledger_path(self.topic).unlink(missing_ok=True)
             self.set_report(self.fx["report"]["text"])
+            guidance = ({"id": 7, "mode": "manual", "source": "auto-continuation", "autoResumeId": 5, "autoNo": 1}
+                        if mode == "manual_recovery" else {"id": 6, "mode": "auto", "autoNo": 1})
             topic = {**self.topic, "autoR4": {
                 "version": 1, "startEventId": 11, "originResumeEventId": 5,
-                "dispatchResumeEventId": 5, "autoNo": 1, "executionMode": mode}}
+                "dispatchResumeEventId": guidance["id"], "autoNo": 1, "executionMode": mode},
+                "resumeGuidance": guidance, "queuedAt": "2026-12-29T00:00:00.000Z"}
             r1, v1, c1 = self.make_full_round("r4-p1")
             ledger = self.run_tracker(r1, v1, c1, [self.fx["blockingVerified"]])
             bid = ledger["items"][0]["blockerId"]
             self.set_report(self.fx["report"]["revisedText"])
             self.mark_done(worker.RESUME_REVISION, self.report_rel)
+            marker = self.state / f"r4-resume-{hashlib.sha256(worker._topic_key(topic).encode()).hexdigest()}.json"
+            marker.write_text(str(guidance["id"]), encoding="utf-8")
             w = self.bare_worker(topic=topic)
             w._record_stage_execution(self.wd, worker.RESUME_REVISION,
                                       {"status": "done", "report_file": self.report_rel})
             self.assertTrue(worker.stage_execution_state_path(topic).is_file())
-            # 重启后的新进程实例仅从私有状态恢复执行记录
+            # 重启后的新进程实例仅从私有状态恢复执行记录（核对准备标记与修订摘要）
             w2 = self.bare_worker(topic=topic)
-            w2.restore_stage_executions(topic)
+            w2.restore_stage_executions(topic, wd=self.wd)
             self.assertIn(worker.RESUME_REVISION, w2._stage_executions)
             context = {**(worker.r4_cycle_identity(topic) or {}),
                        "stageExecutions": dict(w2._stage_executions),
-                       "completedStages": sorted(w2._completed_stages_this_run)}
+                       "completedStages": sorted(w2._completed_stages_this_run),
+                       "guidanceId": guidance["id"], "queuedAt": topic["queuedAt"]}
             revised_quote = "条款 C-01 要求提供可复现的一手来源、版本日期与采集范围。"
             r2, v2, c2 = self.make_full_round("r4-p2")
             l2 = self.run_tracker(r2, v2, c2, [dict(self.fx["blockingVerified"], continuation_id=bid,
@@ -2064,7 +2301,20 @@ class ReviewBlockingRegressionTests(TrackingBase):
             {"active": True, "trackingVersion": 1, "tracking": {"version": 1, "r4CycleResult": {"accepted": False}}},
             {"active": True, "trackingVersion": 2, "tracking": {"version": 2, "r4CycleResult": {"accepted": True}}},
             {"active": True, "trackingVersion": 1, "tracking": {"version": 1,
-             "r4CycleResult": {"accepted": True, "startEventId": 999}}},
+             "r4CycleResult": {"accepted": True, "startEventId": 999, "originResumeEventId": 50,
+                               "dispatchResumeEventId": 60, "autoNo": 1, "executionMode": "auto"}}},
+            # 仅有 accepted=true 而缺少完整批次身份不得清待补报
+            {"active": True, "trackingVersion": 1, "tracking": {"version": 1,
+             "r4CycleResult": {"accepted": True}}},
+            # 派发事件不匹配
+            {"active": True, "trackingVersion": 1, "tracking": {"version": 1,
+             "r4CycleResult": {"accepted": True, "startEventId": 100, "originResumeEventId": 50,
+                               "dispatchResumeEventId": 61, "autoNo": 1, "executionMode": "auto"}}},
+            # 人工恢复模式与自动批次不匹配
+            {"active": True, "trackingVersion": 1, "tracking": {"version": 1,
+             "r4CycleResult": {"accepted": True, "startEventId": 100, "originResumeEventId": 50,
+                               "dispatchResumeEventId": 60, "autoNo": 1,
+                               "executionMode": "manual_recovery"}}},
         ):
             with patch.object(worker, "api", return_value=response):
                 w.report_r4_cycle_result("passed", "passed", "run-1", "a" * 64)
@@ -2083,13 +2333,198 @@ class ReviewBlockingRegressionTests(TrackingBase):
         with patch.object(worker, "api", return_value={
                 "active": True, "trackingVersion": 1,
                 "tracking": {"version": 1, "r4CycleResult": {
-                    "accepted": True, "startEventId": 100, "originResumeEventId": 50, "autoNo": 1}}}):
+                    "accepted": True, "startEventId": 100, "originResumeEventId": 50,
+                    "dispatchResumeEventId": 60, "autoNo": 1, "executionMode": "auto"}}}):
             w.report_r4_cycle_result("passed", "passed", "run-1", "a" * 64)
         self.assertEqual(w._r4_cycle_reported["outcome"], "passed")
         self.assertIsNone(w._r4_pending_cycle)
         accepted_extra = w._terminal_callback_extra(include_cycle=False, complete=True)
         self.assertTrue(accepted_extra["r4FinalConfirmation"]["confirmed"])
         self.assertEqual(accepted_extra["r4FinalConfirmation"]["r4Outcome"], "passed")
+
+    def _blocked_auto_setup(self):
+        p2 = json.loads(AUTO_FIXTURE.read_text(encoding="utf-8"))["frozenConfig"]
+        topic = {**self.topic, "kind": "discussion", "resubmits": 0, "modelConfig": p2,
+                 "maintenanceGeneration": 1, "autoR4": {
+                     "version": 1, "startEventId": 41, "originResumeEventId": 30,
+                     "dispatchResumeEventId": 35, "autoNo": 1, "executionMode": "auto",
+                     "resumeEventId": None, "configDigest": "b" * 64, "source": "first", "canSubmit": True}}
+        result, verdict, control = self.make_full_round()
+        blocking = dict(self.fx["blockingVerified"])
+        result_body = {"status": "done", "archive_dir": "runs/r4-1", "report_file": self.report_rel,
+                       "blocking": [blocking]}
+        w = self.bare_worker(model_config=p2, topic=topic)
+        w.council_dispatch = control
+        w.check_review(self.wd, "r4", result_body)
+        (self.wd / "sota" / "stages" / "r4.json").write_text(
+            json.dumps(result_body, ensure_ascii=False), encoding="utf-8")
+        w.save_council_checkpoint(self.wd, "r4", w.trusted_verdicts["r4"])
+        for stage, data in (
+            ("r1", {"status": "done"}), ("draft", {"status": "done", "report_file": self.report_rel}),
+            ("r2", {"status": "done"}), ("rev2", {"status": "done", "report_file": self.report_rel}),
+            ("r3", {"status": "done"}),
+            ("rev3", {"status": "done", "report_file": self.report_rel, "need_next_round": True}),
+        ):
+            (self.wd / "sota" / "stages" / f"{stage}.json").write_text(
+                json.dumps(data), encoding="utf-8")
+        w_pre = self.bare_worker(model_config=p2, topic=topic)
+        prior_verdict = {"complete": True, "collected_only": False, "required_delivery_met": True,
+                         "depth": "standard", "quorum_met": True, "strong_objections": [],
+                         "strong_unparsed": [], "seat_verdicts": [], "seat_origin_proofs": []}
+        for prior_stage in ("r1", "r2", "r3"):
+            w_pre.save_council_checkpoint(self.wd, prior_stage, prior_verdict)
+        worker.save_review_quorum(topic, {"r2": True, "r3": True, "r4": True})
+        return topic, p2
+
+    def test_r4_pending_is_frozen_before_invalidation_and_reclaim_completes(self):
+        topic, p2 = self._blocked_auto_setup()
+        w = self.bare_worker(model_config=p2, topic=topic)
+        w.generation, w.lease_token = 1, "lease-token"
+        w.report = lambda *a, **k: None
+        pending_path = w._r4_pending_path()
+        observed = {}
+        def fail_invalid(t, stages, details=None):
+            observed["pending_exists"] = pending_path.is_file()
+            raise OSError("disk full")
+        fail_calls = []
+        def fake_api(method, path, payload=None, timeout=30, deadline=None, cancelled=None):
+            if path.endswith("/fail"):
+                fail_calls.append(payload)
+                return {"ok": True}
+            return {"active": True}
+        with patch.object(worker, "save_invalid_stages", side_effect=fail_invalid), \
+                patch.object(worker, "api", side_effect=fake_api), \
+                patch.object(worker, "api_retry", side_effect=lambda method, path, payload=None, **kw: fake_api(method, path, payload)), \
+                patch.object(worker, "seat_isolation_available", return_value=True):
+            w.run_topic(topic, generation=1, lease_token="lease-token")
+        self.assertTrue(observed.get("pending_exists"), "必须先冻结待提交载荷再持久化阶段失效")
+        self.assertTrue(pending_path.is_file())
+        self.assertEqual(fail_calls, [], "失效未完成时不得提交核心 fail")
+        w2 = self.bare_worker(model_config=p2, topic=topic)
+        w2.generation, w2.lease_token = 1, "lease-token"
+        w2.report = lambda *a, **k: None
+        stage_calls, fail_calls2 = [], []
+        def stop_stage(wd, stage):
+            stage_calls.append(stage)
+            raise AssertionError("待提交恢复不得重跑已采纳复审")
+        def fake_api2(method, path, payload=None, timeout=30, deadline=None, cancelled=None):
+            if path.endswith("/fail"):
+                fail_calls2.append(payload)
+                return {"ok": True, "status": "queued"}
+            return {"active": True}
+        with patch.object(w2, "run_stage", side_effect=stop_stage), \
+                patch.object(worker, "api", side_effect=fake_api2), \
+                patch.object(worker, "api_retry", side_effect=lambda method, path, payload=None, **kw: fake_api2(method, path, payload)), \
+                patch.object(worker, "seat_isolation_available", return_value=True):
+            w2.run_topic(topic, generation=1, lease_token="lease-token")
+        self.assertEqual(stage_calls, [])
+        self.assertEqual(len(fail_calls2), 1)
+        self.assertIsNotNone(fail_calls2[0].get("r4Attempt"))
+        self.assertFalse(pending_path.exists())
+        self.assertTrue({"r4", "rev4", "final"} <= worker.load_invalid_stages(topic))
+        self.assertNotIn("r4", worker.load_review_quorum(topic))
+
+    def test_r4_pending_reclaim_after_response_loss_and_half_invalidation(self):
+        topic, p2 = self._blocked_auto_setup()
+        w = self.bare_worker(model_config=p2, topic=topic)
+        w.generation, w.lease_token = 1, "lease-token"
+        w.report = lambda *a, **k: None
+        pending_path = w._r4_pending_path()
+        lost_bodies = []
+        def lost_api(method, path, payload=None, timeout=30, deadline=None, cancelled=None):
+            if path.endswith("/fail"):
+                lost_bodies.append(payload)
+                raise worker.ApiError("HTTP 500", status=500)
+            return {"active": True}
+        with patch.object(worker, "api", side_effect=lost_api), \
+                patch.object(worker, "api_retry", side_effect=lambda method, path, payload=None, **kw: lost_api(method, path, payload)), \
+                patch.object(worker, "seat_isolation_available", return_value=True):
+            w.run_topic(topic, generation=1, lease_token="lease-token")
+        self.assertEqual(len(lost_bodies), 1)
+        self.assertTrue(pending_path.is_file(), "响应未知必须保留原待提交身份")
+        self.assertTrue({"r4", "rev4", "final"} <= worker.load_invalid_stages(topic))
+        # 模拟失效只完成一半后崩溃：invalid 只保留 r4，quorum 仍留 r4
+        worker.save_invalid_stages(topic, {"r4"})
+        worker.save_review_quorum(topic, {"r2": True, "r3": True, "r4": True})
+        w2 = self.bare_worker(model_config=p2, topic=topic)
+        w2.generation, w2.lease_token = 1, "lease-token"
+        w2.report = lambda *a, **k: None
+        replay_bodies = []
+        def ok_api(method, path, payload=None, timeout=30, deadline=None, cancelled=None):
+            if path.endswith("/fail"):
+                replay_bodies.append(payload)
+                return {"ok": True, "status": "queued", "replayed": True}
+            return {"active": True}
+        with patch.object(w2, "run_stage", side_effect=AssertionError("不得重跑复审")), \
+                patch.object(worker, "api", side_effect=ok_api), \
+                patch.object(worker, "api_retry", side_effect=lambda method, path, payload=None, **kw: ok_api(method, path, payload)), \
+                patch.object(worker, "seat_isolation_available", return_value=True):
+            w2.run_topic(topic, generation=1, lease_token="lease-token")
+        self.assertEqual(len(replay_bodies), 1)
+        self.assertEqual(replay_bodies[0]["r4Attempt"], lost_bodies[0]["r4Attempt"])
+        self.assertEqual(replay_bodies[0]["r4CycleResult"], lost_bodies[0]["r4CycleResult"])
+        self.assertEqual(len({(replay_bodies[0]["r4Attempt"]["attemptId"],
+                               replay_bodies[0]["r4Attempt"]["archiveDigest"],
+                               replay_bodies[0]["r4Attempt"]["startEventId"])}), 1)
+        self.assertFalse(pending_path.exists())
+        self.assertTrue({"r4", "rev4", "final"} <= worker.load_invalid_stages(topic))
+        self.assertNotIn("r4", worker.load_review_quorum(topic))
+
+    def test_manual_requeue_batch_isolation_preparation_marker_and_revision_digest(self):
+        for name in ("r4-brief.md", "r4-body.md", "r4-evidence.md"):
+            (self.wd / "sota" / name).write_text("旧材料\n", encoding="utf-8")
+        self.set_report(self.fx["report"]["text"])
+        topic70 = {**self.topic, "resumeGuidance": {"id": 70, "mode": "manual", "stage": "r4", "revise": True},
+                   "queuedAt": "2026-12-29T00:00:00.000Z"}
+        r1, v1, c1 = self.make_full_round("r4-m1")
+        ledger = self.run_tracker(r1, v1, c1, [self.fx["blockingVerified"]])
+        bid = ledger["items"][0]["blockerId"]
+        self.set_report(self.fx["report"]["revisedText"])
+        self.mark_done(worker.RESUME_REVISION, self.report_rel)
+        marker = self.state / f"r4-resume-{hashlib.sha256(worker._topic_key(topic70).encode()).hexdigest()}.json"
+        marker.write_text("70", encoding="utf-8")
+        w70 = self.bare_worker(topic=topic70)
+        w70._record_stage_execution(self.wd, worker.RESUME_REVISION,
+                                    {"status": "done", "report_file": self.report_rel})
+        w70r = self.bare_worker(topic=topic70)
+        w70r.restore_stage_executions(topic70, wd=self.wd)
+        self.assertIn(worker.RESUME_REVISION, w70r._stage_executions)
+        context70 = {"stageExecutions": dict(w70r._stage_executions),
+                     "completedStages": sorted(w70r._completed_stages_this_run),
+                     "guidanceId": 70, "queuedAt": topic70["queuedAt"]}
+        r2, v2, c2 = self.make_full_round("r4-m2")
+        revised_quote = "条款 C-01 要求提供可复现的一手来源、版本日期与采集范围。"
+        l2 = self.run_tracker(r2, v2, c2, [dict(self.fx["blockingVerified"], continuation_id=bid,
+                                                quote=revised_quote)], revision_context=context70,
+                              topic=topic70)
+        self.assertEqual(l2["items"][0]["linkStatus"], "continued")
+        self.assertEqual(l2["items"][0]["manualFailures"], 1)
+        self.assertEqual(l2["items"][0]["consecutiveFailures"], 1)
+        # 同批次但准备标记不匹配时不得恢复 resume-r4 执行记录
+        marker.write_text("99", encoding="utf-8")
+        w70bad = self.bare_worker(topic=topic70)
+        w70bad.restore_stage_executions(topic70, wd=self.wd)
+        self.assertNotIn(worker.RESUME_REVISION, w70bad._stage_executions)
+        # 再次人工重排 guidance id=71：旧 guidanceId 记录不得跨重排恢复
+        topic71 = {**self.topic, "resumeGuidance": {"id": 71, "mode": "manual", "stage": "r4", "revise": True},
+                   "queuedAt": "2026-12-29T01:00:00.000Z"}
+        marker.write_text("71", encoding="utf-8")
+        w71 = self.bare_worker(topic=topic71)
+        w71.restore_stage_executions(topic71, wd=self.wd)
+        self.assertNotIn(worker.RESUME_REVISION, w71._stage_executions)
+        # 新重排未实际前修、沿用旧 done 与相同稿件，仅送审材料变化：不得误增人工失败次数
+        for name in worker.R4_MATERIALS:
+            (self.wd / "sota" / name).write_text("新材料\n", encoding="utf-8")
+        context71 = {"stageExecutions": dict(w71._stage_executions),
+                     "completedStages": sorted(w71._completed_stages_this_run),
+                     "guidanceId": 71, "queuedAt": topic71["queuedAt"]}
+        r3, v3, c3 = self.make_full_round("r4-m3")
+        l3 = self.run_tracker(r3, v3, c3, [dict(self.fx["blockingVerified"], continuation_id=bid,
+                                                quote=revised_quote)], revision_context=context71,
+                              topic=topic71)
+        self.assertEqual(l3["items"][0]["linkStatus"], "continued")
+        self.assertEqual(l3["items"][0]["manualFailures"], 1)
+        self.assertFalse(l3["items"][0]["history"][-1]["failureIncremented"])
 
     def test_cli_usage_partial_fields_and_missing_codex_runner_are_null(self):
         self.assertIsNone(worker.validated_cli_usage({"output_tokens": 5}))
@@ -2156,6 +2591,23 @@ class PrivateStoragePermissionsTests(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(os.lstat(telemetry.parent).st_mode), 0o700)
                 worker.save_r4_telemetry(topic, worker._new_r4_telemetry(topic))
                 self.assertEqual(stat.S_IMODE(os.lstat(telemetry).st_mode), 0o600)
+                execution_path = worker.stage_execution_state_path(topic)
+                self.assertEqual(stat.S_IMODE(os.lstat(execution_path.parent).st_mode), 0o700)
+                worker.persist_stage_execution(topic, {
+                    "stage": "r4", "startEventId": 1, "originResumeEventId": 1,
+                    "dispatchResumeEventId": 1, "guidanceId": None, "queuedAt": None,
+                    "reportSha256": None, "recordedAt": worker.now_iso()})
+                self.assertEqual(stat.S_IMODE(os.lstat(execution_path).st_mode), 0o600)
+                w = worker.Worker.__new__(worker.Worker)
+                w.topic = topic
+                pending_path = w._r4_pending_path()
+                self.assertTrue(w._save_r4_pending({"version": 1, "body": {}}))
+                self.assertEqual(stat.S_IMODE(os.lstat(pending_path.parent).st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE(os.lstat(pending_path).st_mode), 0o600)
+                snapshot_path = worker._private_state_path("material-snapshots", topic)
+                worker.capture_material_snapshot(root, topic, "r4", "run-1", ("runs", "r4-1"))
+                self.assertEqual(stat.S_IMODE(os.lstat(snapshot_path.parent).st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE(os.lstat(snapshot_path).st_mode), 0o600)
 
 
 class ContractPinTests(unittest.TestCase):
