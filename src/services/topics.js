@@ -1082,7 +1082,10 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
           || guidance.stage !== 'r4' || guidance.revise !== true) {
         return sourceResult({ ...baseFlags, kind: 'unknown', eventId: resumeId });
       }
-      return sourceResult({ ...baseFlags, kind: 'auto', eventId: resumeId });
+      return sourceResult({
+        ...baseFlags, kind: 'auto', eventId: resumeId, autoNo: row.auto_no,
+        originResumeEventId: resumeId, dispatchResumeEventId: resumeId, executionMode: 'auto',
+      });
     }
     if (guidance.mode === 'manual' || guidance.mode === undefined) {
       if (guidance.autoResumeId !== undefined && guidance.autoResumeId !== null) {
@@ -1092,7 +1095,11 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
             || guidance.parentAttemptId !== row.attempt_id || guidance.stage !== 'r4' || guidance.revise !== true) {
           return sourceResult({ ...baseFlags, kind: 'unknown', eventId: resumeId });
         }
-        return sourceResult({ ...baseFlags, kind: 'auto', eventId: resumeId });
+        return sourceResult({
+          ...baseFlags, kind: 'auto', eventId: resumeId, autoNo: row.auto_no,
+          originResumeEventId: Number(guidance.autoResumeId), dispatchResumeEventId: resumeId,
+          executionMode: 'manual_recovery',
+        });
       }
       if (guidance.source && !['manual-r4', 'manual-other', 'cancelled', 'final-review'].includes(guidance.source)) {
         return sourceResult({ ...baseFlags, kind: 'unknown', eventId: resumeId });
@@ -1986,7 +1993,7 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
     return Array.isArray(allowlist) && allowlist.some((item) => matchValidationItem(item, t, digest));
   }
 
-  function prepareAutoR4Binding({ topic, config, startEventId, freshStart, resumeEventId, configDigest, leaseToken, generation, isValidation, workerSupports }) {
+  function prepareAutoR4Binding({ topic, config, startEventId, freshStart, resumeEventId, configDigest, leaseToken, generation, isValidation, workerSupports, tracking = false }) {
     if (!workerSupports || isValidation) return null;
     if (!startEventId) return null;
     if (topic.kind !== 'discussion' || topic.report_type !== 'research') return null;
@@ -2050,15 +2057,24 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
       finalReview: Boolean(source.finalReview),
       strategySwitch: Boolean(source.strategySwitch),
       legacy: Boolean(source.legacy),
+      ...(tracking ? {
+        trackingVersion: 1,
+        originResumeEventId: source.kind === 'auto'
+          ? (Number.isInteger(source.originResumeEventId) ? source.originResumeEventId : null) : null,
+        dispatchResumeEventId: source.eventId === null || source.eventId === undefined ? null : Number(source.eventId),
+        executionMode: source.kind === 'auto' ? (source.executionMode || 'auto') : null,
+        ...(source.kind === 'auto' && Number.isInteger(source.autoNo) ? { autoNo: source.autoNo } : {}),
+      } : {}),
     };
   }
 
-  function claim({ interpretationProtocol = 0, autoR4Protocol = 0, readiness = null, protocolIncompatible = false, needsRevalidation = false, councilReady = true, requiredProtocol = 2 } = {}) {
+  function claim({ interpretationProtocol = 0, autoR4Protocol = 0, r4TrackingProtocol = 0, readiness = null, protocolIncompatible = false, needsRevalidation = false, councilReady = true, requiredProtocol = 2 } = {}) {
     return db.tx(() => {
       const gate = getMaintenanceGate();
       if (gate.mode === 'maintenance') return null;
       const newInterpreter = Number(interpretationProtocol) >= 1;
       const newAuto = Number.isInteger(autoR4Protocol) && autoR4Protocol === R4_AUTO_PROTOCOL;
+      const newTracking = newAuto && Number.isInteger(r4TrackingProtocol) && r4TrackingProtocol === 1;
       const autoProtocolError = () => new UserError('有任务已协商第四轮自动续修协议，旧版执行器无法续做；请升级执行器后重试', 409);
       const protocolError = () => new UserError(`执行器模型配置协议版本不兼容（需要 protocol ${requiredProtocol}），请升级执行器后重试`, 409);
       const revalidationError = () => new UserError('账号或认证环境已变化，请在后台重新保存并校验模型配置', 409);
@@ -2359,7 +2375,7 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
       const autoR4 = prepareAutoR4Binding({
         topic: chosen, config: chosenConfig, startEventId: autoStartEventId, freshStart: autoFreshStart,
         resumeEventId: autoResumeEventId, configDigest: chosenDigest, leaseToken,
-        generation: gate.maintenanceGeneration, isValidation, workerSupports: newAuto,
+        generation: gate.maintenanceGeneration, isValidation, workerSupports: newAuto, tracking: newTracking,
       });
 
       return {

@@ -2570,7 +2570,7 @@ test('第四轮自动续修正例：同事务队尾重排、无中断通知、�
   assert.equal(wrongGen.statusCode, 409);
 
   // 第二次自动续修：新开始事件与新尝试/归档身份，独立 resume id
-  const second = await claimAuto(app);
+  const second = await claimAuto(app, { r4TrackingProtocol: 1 });
   assert.equal(second.topic.id, id);
   assert.equal(second.resumed, true);
   assert.equal(second.topic.autoR4.source, 'auto');
@@ -2578,6 +2578,11 @@ test('第四轮自动续修正例：同事务队尾重排、无中断通知、�
   assert.equal(second.topic.autoR4.canSubmit, true);
   assert.notEqual(second.topic.autoR4.startEventId, first.topic.autoR4.startEventId);
   assert.equal(second.topic.autoR4.resumeEventId, okBody.resumeId);
+  assert.equal(second.topic.autoR4.trackingVersion, 1);
+  assert.equal(second.topic.autoR4.originResumeEventId, okBody.resumeId);
+  assert.equal(second.topic.autoR4.dispatchResumeEventId, okBody.resumeId);
+  assert.equal(second.topic.autoR4.executionMode, 'auto');
+  assert.equal(second.topic.autoR4.autoNo, 1);
   assert.equal(second.topic.resumeGuidance.mode, 'auto');
   assert.equal(second.topic.resumeGuidance.id, okBody.resumeId);
   await new Promise((resolve) => setImmediate(resolve));
