@@ -38,6 +38,23 @@ export const STATUS_LABEL = { draft: '未上架', published: '已上架', unpubl
 export const VISIBLE_SEARCH_BATCH_SIZE = 20;
 // 当前页行对象上的不可枚举可见正文缓存，供 snippet 复用，避免再次解析 Markdown。
 export const VISIBLE_SEARCH_TEXT = Symbol('visibleSearchText');
+// 报告 MCP 的受控读取范围：仅接受这两个固定值，未知值 fail-closed。
+export const MCP_REPORT_READ_SCOPES = Object.freeze({
+  public: 'mcp-public',
+  publicPrivate: 'mcp-public-private',
+});
+const MCP_READ_SCOPE_SQL = Object.freeze({
+  [MCP_REPORT_READ_SCOPES.public]:
+    "r.status = 'published' AND r.visibility = 'public' AND v.id = r.current_version_id AND v.report_id = r.id",
+  [MCP_REPORT_READ_SCOPES.publicPrivate]:
+    "r.status = 'published' AND r.visibility IN ('public', 'private') AND v.id = r.current_version_id AND v.report_id = r.id",
+});
+function mcpReadScopeOf(opts) {
+  const value = opts?.mcpReadScope;
+  if (value === undefined) return null;
+  if (value === MCP_REPORT_READ_SCOPES.public || value === MCP_REPORT_READ_SCOPES.publicPrivate) return value;
+  throw new Error('Invalid MCP report read scope');
+}
 
 // 操作记录分页：默认 50 条，存储层硬上限 200 条，避免无上限查询
 export const AUDIT_DEFAULT_PAGE_SIZE = 50;
@@ -284,10 +301,14 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15, onReportMu
     return g || null;
   }
 
-  // 组内报告按 group_order 排序；publicOnly 时只含读者可见的
-  function groupMembers(groupId, { publicOnly = false } = {}) {
+  // 组内报告按 group_order 排序；publicOnly 时只含读者可见的，mcpReadScope 为受控 MCP 范围
+  function groupMembers(groupId, { publicOnly = false, mcpReadScope } = {}) {
+    const mcpScope = mcpReadScopeOf({ mcpReadScope });
+    const visible = publicOnly
+      ? "AND r.status = 'published' AND r.visibility = 'public'"
+      : mcpScope ? `AND ${MCP_READ_SCOPE_SQL[mcpScope]}` : '';
     return db.all(`SELECT ${REPORT_COLS} FROM reports r LEFT JOIN versions v ON v.id = r.current_version_id
-      WHERE r.group_id = :id ${publicOnly ? "AND r.status = 'published' AND r.visibility = 'public'" : ''}
+      WHERE r.group_id = :id ${visible}
       ORDER BY r.group_order, r.id`, { id: Number(groupId) });
   }
 
@@ -802,7 +823,9 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15, onReportMu
   function reportFilter(opts) {
     const where = [];
     const p = {};
+    const mcpScope = mcpReadScopeOf(opts);
     if (opts.publicOnly) where.push("r.status = 'published' AND r.visibility = 'public'");
+    else if (mcpScope) where.push(MCP_READ_SCOPE_SQL[mcpScope]);
     if (opts.status) { where.push('r.status = :status'); p.status = opts.status; }
     if (Number.isSafeInteger(opts.excludeReportId) && opts.excludeReportId > 0) {
       where.push('r.id != :excludeReportId');
@@ -828,9 +851,10 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15, onReportMu
   }
 
   function reportOrder(opts) {
+    const mcpScope = mcpReadScopeOf(opts);
     if (opts.timeBasis === 'published') return 'r.published_at DESC, r.id DESC';
     if (opts.timeBasis === 'updated' || opts.latest) return 'v.created_at DESC, r.id DESC';
-    return opts.publicOnly
+    return opts.publicOnly || mcpScope
       // 文档未标注日期时按首次上架日期排序；不用 updated_at，否则补充脱敏、改标签都会让旧报告跳到最前
       ? 'r.pinned DESC, COALESCE(v.doc_date, substr(COALESCE(r.published_at, r.created_at), 1, 10)) DESC, r.created_at DESC, r.id DESC'
       : 'r.updated_at DESC, r.id DESC';
@@ -961,7 +985,8 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15, onReportMu
   }
 
   // 若查询命中正文，优先选取能解释最多查询词的片段；内部检索可只使用前台可见正文
-  function snippet(reportId, q, { visibleContentOnly = false, visibleText } = {}) {
+  function snippet(reportId, q, { visibleContentOnly = false, visibleText, mcpReadScope, currentVersionId } = {}) {
+    const mcpScope = mcpReadScopeOf({ mcpReadScope });
     const terms = [...new Set(String(q || '').trim().toLowerCase().split(/\s+/).filter(Boolean).slice(0, 5))];
     if (!terms.length) return '';
     let text;
@@ -974,6 +999,13 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15, onReportMu
         if (!version) return '';
         text = visibleContentForSearch(report, version.content, version.toc);
       }
+    } else if (mcpScope) {
+      if (!Number.isSafeInteger(currentVersionId) || currentVersionId <= 0) return '';
+      const row = db.get(`SELECT v.content FROM reports r JOIN versions v ON v.id = r.current_version_id AND v.report_id = r.id
+        WHERE r.id = :id AND v.id = :versionId AND ${MCP_READ_SCOPE_SQL[mcpScope]}`,
+      { id: reportId, versionId: currentVersionId });
+      if (!row) return '';
+      text = String(row.content).replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, ' ');
     } else {
       const row = db.get('SELECT v.content FROM reports r JOIN versions v ON v.id = r.current_version_id WHERE r.id = :id', { id: reportId });
       if (!row) return '';

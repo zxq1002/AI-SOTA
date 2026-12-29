@@ -123,10 +123,13 @@ test('资源严格隔离：两侧令牌互不通用，报告授权码不能在�
 
 test('受保护资源元数据与挑战头：reports scopes 与简报互不混用，含 offline_access', (t) => {
   const { briefingOauth, reportOauth } = fixture(t);
-  assert.deepEqual(reportOauth.protectedResourceMetadata().scopes_supported, ['reports:publish', 'reports:read', 'offline_access']);
+  assert.deepEqual(reportOauth.protectedResourceMetadata().scopes_supported, ['reports:publish', 'reports:read', 'reports:private:read', 'offline_access']);
+  assert.deepEqual(reportOauth.authorizationMetadata().scopes_supported, ['reports:publish', 'reports:read', 'reports:private:read', 'offline_access']);
   assert.deepEqual(briefingOauth.protectedResourceMetadata().scopes_supported, ['briefings:submit', 'briefings:read-own', 'offline_access']);
-  assert.equal(reportOauth.challenge(), `Bearer resource_metadata="https://reports.test/.well-known/oauth-protected-resource/mcp/reports", scope="reports:publish reports:read offline_access"`);
+  assert.deepEqual(briefingOauth.authorizationMetadata().scopes_supported, ['briefings:submit', 'briefings:read-own', 'offline_access']);
+  assert.equal(reportOauth.challenge(), `Bearer resource_metadata="https://reports.test/.well-known/oauth-protected-resource/mcp/reports", scope="reports:publish reports:read reports:private:read offline_access"`);
   assert.equal(reportOauth.challenge('reports:publish'), `Bearer resource_metadata="https://reports.test/.well-known/oauth-protected-resource/mcp/reports", error="insufficient_scope", scope="reports:publish"`);
+  assert.equal(reportOauth.challenge('reports:private:read'), `Bearer resource_metadata="https://reports.test/.well-known/oauth-protected-resource/mcp/reports", error="insufficient_scope", scope="reports:private:read"`);
   assert.equal(reportOauth.challenge(undefined, { invalidToken: true }).includes('error="invalid_token"'), true);
 });
 
@@ -169,7 +172,7 @@ test('路由层：/mcp/reports 元数据端点、authorize/token 按 resource �
   // 元数据端点
   const meta = await app.inject({ url: '/.well-known/oauth-protected-resource/mcp/reports', headers: httpsHeaders });
   assert.equal(meta.statusCode, 200);
-  assert.deepEqual(meta.json().scopes_supported, ['reports:publish', 'reports:read', 'offline_access']);
+  assert.deepEqual(meta.json().scopes_supported, ['reports:publish', 'reports:read', 'reports:private:read', 'offline_access']);
   const briefMeta = await app.inject({ url: '/.well-known/oauth-protected-resource/mcp/briefings', headers: httpsHeaders });
   assert.deepEqual(briefMeta.json().scopes_supported, ['briefings:submit', 'briefings:read-own', 'offline_access']);
   // authorize 分发：报告资源进入报告同意页
@@ -272,7 +275,7 @@ test('撤销受信回调停用客户端时，报告侧授权同步吊销（clien
 test('授权服务器元数据：双资源时 scopes_supported 取并集，仅简报时保持历史输出', async (t) => {
   const { app } = await routeApp(t);
   const both = await app.inject({ url: '/.well-known/oauth-authorization-server', headers: httpsHeaders });
-  assert.deepEqual(both.json().scopes_supported.sort(), ['briefings:read-own', 'briefings:submit', 'offline_access', 'reports:publish', 'reports:read']);
+  assert.deepEqual(both.json().scopes_supported.sort(), ['briefings:read-own', 'briefings:submit', 'offline_access', 'reports:private:read', 'reports:publish', 'reports:read']);
   // 仅简报资源（不传 reportOauth）时输出不变
   const setup = fixture(t);
   const app2 = Fastify({ trustProxy: true, logger: false });
@@ -282,4 +285,323 @@ test('授权服务器元数据：双资源时 scopes_supported 取并集，仅�
   t.after(() => app2.close());
   const single = await app2.inject({ url: '/.well-known/oauth-authorization-server', headers: httpsHeaders });
   assert.deepEqual(single.json().scopes_supported, ['briefings:submit', 'briefings:read-own', 'offline_access']);
+});
+
+function registerConfidential(oauth) {
+  oauth.openRegistration();
+  return oauth.register({ redirect_uris: [redirectUri], client_name: '机密报告客户端', token_endpoint_auth_method: 'client_secret_basic' }, { ip: '127.0.0.1' });
+}
+const basicAuthorization = (client) => `Basic ${Buffer.from(`${client.client_id}:${client.client_secret}`).toString('base64')}`;
+
+test('私有读 scope：发现与缺省分离、组合校验拒绝无副作用、显式批准与审计记录范围', (t) => {
+  const { db, reportOauth, audit } = fixture(t);
+  const client = register(reportOauth);
+  // 省略 scope 的缺省值保持历史公开能力，不包含私有读取
+  const omitted = reportOauth.authorize({
+    client_id: client.client_id, redirect_uri: redirectUri, response_type: 'code', resource: RESOURCE,
+    code_challenge: challenge, code_challenge_method: 'S256',
+  }, { ip: '127.0.0.1' });
+  assert.deepEqual(reportOauth.requestForSession(omitted.id, 's-default').scopes, ['reports:publish', 'reports:read']);
+  // 显式空串、未知项、仅离线仍按原校验拒绝
+  for (const scope of ['', 'offline_access', 'reports:unknown']) {
+    assert.throws(() => authorize(reportOauth, client, RESOURCE, { scope }), error('invalid_scope'));
+  }
+  // 仅请求私有读可以到达同意页，但批准时缺基础读直接拒绝且不产生任何写入
+  const onlyPrivate = authorize(reportOauth, client, RESOURCE, { scope: 'reports:private:read' });
+  assert.deepEqual(reportOauth.requestForSession(onlyPrivate.id, 's-private').scopes, ['reports:private:read']);
+  const grantsBefore = db.get('SELECT COUNT(*) AS n FROM report_oauth_grants').n;
+  const codesBefore = db.get('SELECT COUNT(*) AS n FROM report_oauth_codes').n;
+  const tokensBefore = db.get('SELECT COUNT(*) AS n FROM report_oauth_tokens').n;
+  const auditsBefore = audit.filter((row) => row[1] === 'report.oauth.grant.create').length;
+  assert.throws(() => reportOauth.consent(onlyPrivate.id, {
+    sessionId: 's-private', approve: true, scopes: ['reports:private:read'], offlineAccess: false, totpVerified: true,
+  }), (e) => e.error === 'invalid_scope' && e.status === 400 && e.message.includes('读取私密报告须同时勾选基础读取权限'));
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM report_oauth_grants').n, grantsBefore);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM report_oauth_codes').n, codesBefore);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM report_oauth_tokens').n, tokensBefore);
+  assert.equal(audit.filter((row) => row[1] === 'report.oauth.grant.create').length, auditsBefore);
+  assert.equal(db.get('SELECT first_authorized_at FROM briefing_oauth_clients WHERE client_id=:id', { id: client.client_id }).first_authorized_at, null);
+  // 组合错误后原 pending 仍有效，重试可正常批准（未选私有则不含私有）
+  const mixed = authorize(reportOauth, client, RESOURCE, { scope: 'reports:publish reports:private:read offline_access' });
+  reportOauth.requestForSession(mixed.id, 's-mixed');
+  assert.throws(() => reportOauth.consent(mixed.id, {
+    sessionId: 's-mixed', approve: true, scopes: ['reports:publish', 'reports:private:read'], offlineAccess: true, totpVerified: true,
+  }), error('invalid_scope', 400));
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM report_oauth_grants').n, grantsBefore);
+  assert.equal(audit.filter((row) => row[1] === 'report.oauth.grant.create').length, auditsBefore);
+  const mixedApproved = reportOauth.consent(mixed.id, {
+    sessionId: 's-mixed', approve: true, scopes: ['reports:publish'], offlineAccess: true, totpVerified: true,
+  });
+  const mixedGrant = db.get('SELECT * FROM report_oauth_grants WHERE grant_id=:id', { id: mixedApproved.grantId });
+  assert.equal(mixedGrant.scope, 'reports:publish');
+  assert.equal(mixedGrant.offline_access, 1);
+  const mixedCode = new URL(mixedApproved.redirect).searchParams.get('code');
+  assert.equal(db.get('SELECT scope FROM report_oauth_codes WHERE code_hash=:h', { h: hash(mixedCode) }).scope, 'reports:publish offline_access');
+  const mixedTokens = reportOauth.token(tokenBody(reportOauth, client, mixedApproved));
+  assert.equal(mixedTokens.scope, 'reports:publish offline_access');
+  assert.deepEqual(reportOauth.authenticateAccess(mixedTokens.access_token).scopes, ['reports:publish']);
+  // 未请求而伪造提交私有读：拒绝且不创建 grant
+  const defaultReq = authorize(reportOauth, client, RESOURCE);
+  reportOauth.requestForSession(defaultReq.id, 's-forged');
+  assert.throws(() => reportOauth.consent(defaultReq.id, {
+    sessionId: 's-forged', approve: true, scopes: ['reports:publish', 'reports:read', 'reports:private:read'], offlineAccess: true, totpVerified: true,
+  }), error('invalid_scope', 400));
+  // 成功双读：grant、code、兑换响应、访问令牌与审计明细一致
+  const dualReq = authorize(reportOauth, client, RESOURCE, { scope: 'reports:publish reports:read reports:private:read offline_access' });
+  reportOauth.requestForSession(dualReq.id, 's-dual');
+  const dualApproved = reportOauth.consent(dualReq.id, {
+    sessionId: 's-dual', approve: true, scopes: ['reports:read', 'reports:private:read'], offlineAccess: true, totpVerified: true,
+  });
+  const dualCode = new URL(dualApproved.redirect).searchParams.get('code');
+  const dualGrant = db.get('SELECT * FROM report_oauth_grants WHERE grant_id=:id', { id: dualApproved.grantId });
+  assert.equal(dualGrant.scope, 'reports:read reports:private:read');
+  assert.equal(dualGrant.offline_access, 1);
+  assert.equal(db.get('SELECT scope FROM report_oauth_codes WHERE code_hash=:h', { h: hash(dualCode) }).scope, 'reports:read reports:private:read offline_access');
+  const dualAudit = audit.find((row) => row[1] === 'report.oauth.grant.create' && row[2] === dualApproved.grantId);
+  assert.equal(dualAudit[3].clientId, client.client_id);
+  assert.equal(dualAudit[3].scope, 'reports:read reports:private:read offline_access');
+  const dualTokens = reportOauth.token(tokenBody(reportOauth, client, dualApproved));
+  assert.equal(dualTokens.scope, 'reports:read reports:private:read offline_access');
+  assert.deepEqual(reportOauth.authenticateAccess(dualTokens.access_token).scopes, ['reports:read', 'reports:private:read']);
+  // 请求了私有读但管理员未勾选：grant 不含私有读
+  const unselectedReq = authorize(reportOauth, client, RESOURCE, { scope: 'reports:read reports:private:read offline_access' });
+  reportOauth.requestForSession(unselectedReq.id, 's-unselected');
+  const unselectedApproved = reportOauth.consent(unselectedReq.id, {
+    sessionId: 's-unselected', approve: true, scopes: ['reports:read'], offlineAccess: true, totpVerified: true,
+  });
+  assert.equal(db.get('SELECT scope FROM report_oauth_grants WHERE grant_id=:id', { id: unselectedApproved.grantId }).scope, 'reports:read');
+  const unselectedCode = new URL(unselectedApproved.redirect).searchParams.get('code');
+  assert.equal(db.get('SELECT scope FROM report_oauth_codes WHERE code_hash=:h', { h: hash(unselectedCode) }).scope, 'reports:read offline_access');
+});
+
+test('私有读 scope：旧授权不扩权、刷新组合校验、合法缩权/恢复与重放优先级', (t) => {
+  const { db, reportOauth } = fixture(t);
+  const client = register(reportOauth);
+  const oldApproved = approveReport(reportOauth, authorize(reportOauth, client, RESOURCE));
+  const oldTokens = reportOauth.token(tokenBody(reportOauth, client, oldApproved));
+  assert.deepEqual(reportOauth.authenticateAccess(oldTokens.access_token).scopes, ['reports:publish', 'reports:read']);
+  const oldGrantBefore = db.get('SELECT * FROM report_oauth_grants WHERE grant_id=:id', { id: oldApproved.grantId });
+  const oldRefreshBefore = db.get('SELECT * FROM report_oauth_tokens WHERE token_hash=:h', { h: hash(oldTokens.refresh_token) });
+  const oldTokenCount = db.get('SELECT COUNT(*) AS n FROM report_oauth_tokens').n;
+  for (const scope of ['reports:private:read', 'reports:publish reports:read reports:private:read']) {
+    assert.throws(() => reportOauth.token({
+      grant_type: 'refresh_token', client_id: client.client_id, resource: RESOURCE,
+      refresh_token: oldTokens.refresh_token, scope,
+    }), error('invalid_scope', 400));
+  }
+  assert.equal(db.get('SELECT consumed_at FROM report_oauth_tokens WHERE token_hash=:h', { h: hash(oldTokens.refresh_token) }).consumed_at, null);
+  const oldGrantAfter = db.get('SELECT last_refresh_at,idle_expires_at,scope FROM report_oauth_grants WHERE grant_id=:id', { id: oldApproved.grantId });
+  assert.equal(oldGrantAfter.last_refresh_at, null);
+  assert.equal(oldGrantAfter.idle_expires_at, oldGrantBefore.idle_expires_at);
+  assert.equal(oldGrantAfter.scope, 'reports:publish reports:read');
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM report_oauth_tokens').n, oldTokenCount);
+  assert.equal(db.get('SELECT expires_at FROM report_oauth_tokens WHERE token_hash=:h', { h: hash(oldTokens.refresh_token) }).expires_at, oldRefreshBefore.expires_at);
+  const oldNext = reportOauth.token({ grant_type: 'refresh_token', client_id: client.client_id, resource: RESOURCE, refresh_token: oldTokens.refresh_token });
+  assert.equal(oldNext.scope, 'reports:publish reports:read offline_access');
+  assert.deepEqual(reportOauth.authenticateAccess(oldNext.access_token).scopes, ['reports:publish', 'reports:read']);
+
+  // 双读授权：显式仅离线 / 仅私有拒绝且不消费、不更新授权；
+  const dualClient = register(reportOauth);
+  const dualReq = authorize(reportOauth, dualClient, RESOURCE, { scope: 'reports:read reports:private:read offline_access' });
+  reportOauth.requestForSession(dualReq.id, 's-dual-refresh');
+  const dualApproved = reportOauth.consent(dualReq.id, {
+    sessionId: 's-dual-refresh', approve: true, scopes: ['reports:read', 'reports:private:read'], offlineAccess: true, totpVerified: true,
+  });
+  const dualTokens = reportOauth.token(tokenBody(reportOauth, dualClient, dualApproved));
+  const dualGrantBefore = db.get('SELECT * FROM report_oauth_grants WHERE grant_id=:id', { id: dualApproved.grantId });
+  const dualRefreshBefore = db.get('SELECT * FROM report_oauth_tokens WHERE token_hash=:h', { h: hash(dualTokens.refresh_token) });
+  const dualTokenCount = db.get('SELECT COUNT(*) AS n FROM report_oauth_tokens').n;
+  for (const scope of ['offline_access', 'reports:private:read']) {
+    assert.throws(() => reportOauth.token({
+      grant_type: 'refresh_token', client_id: dualClient.client_id, resource: RESOURCE,
+      refresh_token: dualTokens.refresh_token, scope,
+    }), error('invalid_scope', 400));
+  }
+  assert.equal(db.get('SELECT consumed_at,expires_at FROM report_oauth_tokens WHERE token_hash=:h', { h: hash(dualTokens.refresh_token) }).consumed_at, null);
+  assert.equal(db.get('SELECT expires_at FROM report_oauth_tokens WHERE token_hash=:h', { h: hash(dualTokens.refresh_token) }).expires_at, dualRefreshBefore.expires_at);
+  const dualGrantAfter = db.get('SELECT last_refresh_at,idle_expires_at,scope FROM report_oauth_grants WHERE grant_id=:id', { id: dualApproved.grantId });
+  assert.equal(dualGrantAfter.last_refresh_at, null);
+  assert.equal(dualGrantAfter.idle_expires_at, dualGrantBefore.idle_expires_at);
+  assert.equal(dualGrantAfter.scope, 'reports:read reports:private:read');
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM report_oauth_tokens').n, dualTokenCount);
+  // 合法缩权为仅基础读：本次 access 只能公开，refresh 仍受原 grant 约束
+  const shrunk = reportOauth.token({
+    grant_type: 'refresh_token', client_id: dualClient.client_id, resource: RESOURCE,
+    refresh_token: dualTokens.refresh_token, scope: 'reports:read',
+  });
+  assert.equal(shrunk.scope, 'reports:read');
+  assert.notEqual(shrunk.refresh_token, dualTokens.refresh_token);
+  assert.deepEqual(reportOauth.authenticateAccess(shrunk.access_token).scopes, ['reports:read']);
+  assert.equal(db.get('SELECT scope FROM report_oauth_grants WHERE grant_id=:id', { id: dualApproved.grantId }).scope, 'reports:read reports:private:read');
+  // 随后省略 scope 可恢复原授权范围
+  const restored = reportOauth.token({
+    grant_type: 'refresh_token', client_id: dualClient.client_id, resource: RESOURCE, refresh_token: shrunk.refresh_token,
+  });
+  assert.equal(restored.scope, 'reports:read reports:private:read offline_access');
+  assert.deepEqual(reportOauth.authenticateAccess(restored.access_token).scopes, ['reports:read', 'reports:private:read']);
+  // 已消费令牌即使带非法组合也优先按重放处理并吊销整条授权，而非报 invalid_scope
+  assert.throws(() => reportOauth.token({
+    grant_type: 'refresh_token', client_id: dualClient.client_id, resource: RESOURCE,
+    refresh_token: dualTokens.refresh_token, scope: 'reports:private:read',
+  }), (e) => e.error === 'invalid_grant' && /already used/i.test(e.message));
+  assert.ok(db.get('SELECT revoked_at FROM report_oauth_grants WHERE grant_id=:id', { id: dualApproved.grantId }).revoked_at !== null);
+
+  // 机密客户端：旧公开授权不能扩权；双读刷新保持同一 refresh token 且同样校验组合
+  const conf = registerConfidential(reportOauth);
+  const confAuth = basicAuthorization(conf);
+  const confOldReq = authorize(reportOauth, conf, RESOURCE);
+  reportOauth.requestForSession(confOldReq.id, 's-conf-old');
+  const confOldApproved = reportOauth.consent(confOldReq.id, {
+    sessionId: 's-conf-old', approve: true, scopes: ['reports:publish', 'reports:read'], offlineAccess: true, totpVerified: true,
+  });
+  const confOldTokens = reportOauth.token(tokenBody(reportOauth, conf, confOldApproved), { authorization: confAuth });
+  const confOldCount = db.get('SELECT COUNT(*) AS n FROM report_oauth_tokens').n;
+  assert.throws(() => reportOauth.token({
+    grant_type: 'refresh_token', client_id: conf.client_id, resource: RESOURCE,
+    refresh_token: confOldTokens.refresh_token, scope: 'reports:private:read',
+  }, { authorization: confAuth }), error('invalid_scope', 400));
+  assert.equal(db.get('SELECT consumed_at FROM report_oauth_tokens WHERE token_hash=:h', { h: hash(confOldTokens.refresh_token) }).consumed_at, null);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM report_oauth_tokens').n, confOldCount);
+  const confOldNext = reportOauth.token({
+    grant_type: 'refresh_token', client_id: conf.client_id, resource: RESOURCE, refresh_token: confOldTokens.refresh_token,
+  }, { authorization: confAuth });
+  assert.equal(confOldNext.scope, 'reports:publish reports:read offline_access');
+  assert.equal(confOldNext.refresh_token, confOldTokens.refresh_token);
+
+  const confDualReq = authorize(reportOauth, conf, RESOURCE, { scope: 'reports:read reports:private:read offline_access' });
+  reportOauth.requestForSession(confDualReq.id, 's-conf-dual');
+  const confDualApproved = reportOauth.consent(confDualReq.id, {
+    sessionId: 's-conf-dual', approve: true, scopes: ['reports:read', 'reports:private:read'], offlineAccess: true, totpVerified: true,
+  });
+  const confDualTokens = reportOauth.token(tokenBody(reportOauth, conf, confDualApproved), { authorization: confAuth });
+  const confRefreshBefore = db.get('SELECT * FROM report_oauth_tokens WHERE token_hash=:h', { h: hash(confDualTokens.refresh_token) });
+  const confGrantBefore = db.get('SELECT * FROM report_oauth_grants WHERE grant_id=:id', { id: confDualApproved.grantId });
+  const confCount = db.get('SELECT COUNT(*) AS n FROM report_oauth_tokens').n;
+  assert.throws(() => reportOauth.token({
+    grant_type: 'refresh_token', client_id: conf.client_id, resource: RESOURCE,
+    refresh_token: confDualTokens.refresh_token, scope: 'reports:private:read',
+  }, { authorization: confAuth }), error('invalid_scope', 400));
+  assert.equal(db.get('SELECT consumed_at,expires_at FROM report_oauth_tokens WHERE token_hash=:h', { h: hash(confDualTokens.refresh_token) }).consumed_at, null);
+  assert.equal(db.get('SELECT expires_at FROM report_oauth_tokens WHERE token_hash=:h', { h: hash(confDualTokens.refresh_token) }).expires_at, confRefreshBefore.expires_at);
+  assert.equal(db.get('SELECT last_refresh_at FROM report_oauth_grants WHERE grant_id=:id', { id: confDualApproved.grantId }).last_refresh_at, null);
+  assert.equal(db.get('SELECT idle_expires_at FROM report_oauth_grants WHERE grant_id=:id', { id: confDualApproved.grantId }).idle_expires_at, confGrantBefore.idle_expires_at);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM report_oauth_tokens').n, confCount);
+  const confShrunk = reportOauth.token({
+    grant_type: 'refresh_token', client_id: conf.client_id, resource: RESOURCE,
+    refresh_token: confDualTokens.refresh_token, scope: 'reports:read',
+  }, { authorization: confAuth });
+  assert.equal(confShrunk.scope, 'reports:read');
+  assert.equal(confShrunk.refresh_token, confDualTokens.refresh_token);
+  assert.deepEqual(reportOauth.authenticateAccess(confShrunk.access_token).scopes, ['reports:read']);
+  const confRestored = reportOauth.token({
+    grant_type: 'refresh_token', client_id: conf.client_id, resource: RESOURCE, refresh_token: confDualTokens.refresh_token,
+  }, { authorization: confAuth });
+  assert.equal(confRestored.scope, 'reports:read reports:private:read offline_access');
+  assert.equal(confRestored.refresh_token, confDualTokens.refresh_token);
+  assert.deepEqual(reportOauth.authenticateAccess(confRestored.access_token).scopes, ['reports:read', 'reports:private:read']);
+});
+
+test('路由层：报告同意页默认不勾选私有读、风险说明、孤立组合 400 提示与错误重绘', async (t) => {
+  const { reportOauth, db, app, audit } = await routeApp(t);
+  reportOauth.openRegistration();
+  const client = reportOauth.register({ redirect_uris: [redirectUri], client_name: '同意页客户端', token_endpoint_auth_method: 'none' }, { ip: '127.0.0.1' });
+  const authUrl = (scope) => {
+    const params = new URLSearchParams({
+      client_id: client.client_id, redirect_uri: redirectUri, response_type: 'code', resource: RESOURCE,
+      code_challenge: challenge, code_challenge_method: 'S256',
+    });
+    if (scope !== undefined) params.set('scope', scope);
+    return `/oauth/authorize?${params.toString()}`;
+  };
+  // 省略 scope：同意页不展示私有读选项
+  const omitted = await app.inject({ url: authUrl(undefined), headers: httpsHeaders });
+  assert.equal(omitted.statusCode, 303);
+  const omittedPage = await app.inject({ url: omitted.headers.location, headers: { ...httpsHeaders, 'x-admin-session': 'admin-session' } });
+  assert.equal(omittedPage.statusCode, 200);
+  assert.ok(!omittedPage.body.includes('reports:private:read'));
+  assert.ok(!omittedPage.body.includes('读取已上架私密报告'));
+  // 显式请求私有读：独立复选框默认不勾选、风险说明可见、其余已请求项保持默认勾选
+  const explicit = await app.inject({ url: authUrl('reports:publish reports:read reports:private:read offline_access'), headers: httpsHeaders });
+  assert.equal(explicit.statusCode, 303);
+  const consentId = explicit.headers.location.split('/').pop();
+  const page = await app.inject({ url: explicit.headers.location, headers: { ...httpsHeaders, 'x-admin-session': 'admin-session' } });
+  assert.equal(page.statusCode, 200);
+  const privateInput = page.body.match(/<input[^>]*value="reports:private:read"[^>]*>/)?.[0] || '';
+  assert.ok(privateInput, '私有读独立复选框');
+  assert.ok(!/\schecked(?:\s|>|=)/.test(privateInput), '私有读复选框默认不勾选');
+  assert.match(page.body, /value="reports:publish"[^>]*checked/);
+  assert.match(page.body, /value="reports:read"[^>]*checked/);
+  assert.match(page.body, /name="offline_access"[^>]*checked/);
+  assert.ok(page.body.includes('勾选后，该客户端可搜索并读取全部已上架私密报告的目录和正文，无需输入报告访问口令。请同时勾选基础读取权限。'));
+  assert.ok(page.body.includes('检索和阅读公开报告、查询格式规约与报告状态'));
+  assert.ok(page.body.includes('读取已上架私密报告（需基础读取）'));
+  // 仅勾选私有读（缺基础读）→ 400 中文提示、不写 grant/code/成功审计、pending 保留、重绘仍不勾选
+  const grantsBefore = db.get('SELECT COUNT(*) AS n FROM report_oauth_grants').n;
+  const codesBefore = db.get('SELECT COUNT(*) AS n FROM report_oauth_codes').n;
+  const auditBefore = audit.filter((row) => row[1] === 'report.oauth.grant.create').length;
+  const badForm = new URLSearchParams({ _csrf: 'csrf-test', decision: 'approve', offline_access: '1', code: '123456' });
+  badForm.append('scopes', 'reports:private:read');
+  const bad = await app.inject({ method: 'POST', url: `/admin/report-oauth/consent/${consentId}`, headers: adminHeaders, payload: badForm.toString() });
+  assert.equal(bad.statusCode, 400);
+  assert.ok(bad.body.includes('读取私密报告须同时勾选基础读取权限'));
+  const retryPrivateInput = bad.body.match(/<input[^>]*value="reports:private:read"[^>]*>/)?.[0] || '';
+  assert.ok(retryPrivateInput && !/\schecked(?:\s|>|=)/.test(retryPrivateInput), '错误重绘仍不勾选私有读');
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM report_oauth_grants').n, grantsBefore);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM report_oauth_codes').n, codesBefore);
+  assert.equal(audit.filter((row) => row[1] === 'report.oauth.grant.create').length, auditBefore);
+  assert.ok(reportOauth.requestForSession(consentId, 'admin-session'));
+  // 错误后同一 pending 可重新提交，但必须显式勾选私有读并同时勾选基础读
+  const retryForm = new URLSearchParams({ _csrf: 'csrf-test', decision: 'approve', offline_access: '1', code: '123456' });
+  retryForm.append('scopes', 'reports:read');
+  retryForm.append('scopes', 'reports:private:read');
+  const approved = await app.inject({ method: 'POST', url: `/admin/report-oauth/consent/${consentId}`, headers: adminHeaders, payload: retryForm.toString() });
+  assert.equal(approved.statusCode, 303);
+  const grant = db.get("SELECT scope FROM report_oauth_grants WHERE scope LIKE '%reports:private:read%'");
+  assert.equal(grant.scope, 'reports:read reports:private:read');
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM report_oauth_codes').n, codesBefore + 1);
+  const createdAudit = audit.filter((row) => row[1] === 'report.oauth.grant.create').at(-1);
+  assert.ok(createdAudit[3].scope.includes('reports:private:read'));
+  // 路由层兑换与刷新：孤立私有读返回 invalid_scope，原 refresh 未被消费
+  const code = new URL(approved.headers.location, RESOURCE).searchParams.get('code');
+  const tokenRes = await app.inject({
+    method: 'POST', url: '/oauth/token', headers: { ...httpsHeaders, 'content-type': 'application/x-www-form-urlencoded' },
+    payload: new URLSearchParams({
+      grant_type: 'authorization_code', client_id: client.client_id, resource: RESOURCE,
+      redirect_uri: redirectUri, code, code_verifier: verifier,
+    }).toString(),
+  });
+  assert.equal(tokenRes.statusCode, 200, tokenRes.body);
+  assert.ok(tokenRes.json().scope.includes('reports:private:read'));
+  const badRefresh = await app.inject({
+    method: 'POST', url: '/oauth/token', headers: { ...httpsHeaders, 'content-type': 'application/x-www-form-urlencoded' },
+    payload: new URLSearchParams({
+      grant_type: 'refresh_token', client_id: client.client_id, resource: RESOURCE,
+      refresh_token: tokenRes.json().refresh_token, scope: 'reports:private:read',
+    }).toString(),
+  });
+  assert.equal(badRefresh.statusCode, 400);
+  assert.equal(badRefresh.json().error, 'invalid_scope');
+  const goodRefresh = await app.inject({
+    method: 'POST', url: '/oauth/token', headers: { ...httpsHeaders, 'content-type': 'application/x-www-form-urlencoded' },
+    payload: new URLSearchParams({
+      grant_type: 'refresh_token', client_id: client.client_id, resource: RESOURCE,
+      refresh_token: tokenRes.json().refresh_token,
+    }).toString(),
+  });
+  assert.equal(goodRefresh.statusCode, 200, goodRefresh.body);
+  assert.ok(goodRefresh.json().scope.includes('reports:private:read'));
+  // 未勾选私有读批准：grant 仅基础读
+  const unselected = await app.inject({ url: authUrl('reports:read reports:private:read offline_access'), headers: httpsHeaders });
+  const unselectedId = unselected.headers.location.split('/').pop();
+  const unselectedForm = new URLSearchParams({ _csrf: 'csrf-test', decision: 'approve', offline_access: '1', code: '123456' });
+  unselectedForm.append('scopes', 'reports:read');
+  const unselectedApproved = await app.inject({ method: 'POST', url: `/admin/report-oauth/consent/${unselectedId}`, headers: adminHeaders, payload: unselectedForm.toString() });
+  assert.equal(unselectedApproved.statusCode, 303);
+  assert.equal(db.get('SELECT scope FROM report_oauth_grants WHERE grant_id != :g', { g: createdAudit[2] }).scope.startsWith('reports:read'), true);
+  // 仅请求私有读：页面提示无法补选基础读，需拒绝并重新连接
+  const privateOnly = await app.inject({ url: authUrl('reports:private:read'), headers: httpsHeaders });
+  const privateOnlyPage = await app.inject({ url: privateOnly.headers.location, headers: { ...httpsHeaders, 'x-admin-session': 'admin-session' } });
+  assert.equal(privateOnlyPage.statusCode, 200);
+  assert.ok(privateOnlyPage.body.includes('未请求基础读取权限'));
+  assert.ok(privateOnlyPage.body.includes('请拒绝并让客户端重新发起包含基础读取的授权'));
 });

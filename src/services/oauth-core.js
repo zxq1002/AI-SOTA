@@ -76,6 +76,8 @@ export function createResourceOAuth(
     notify,
     resourcePath,
     businessScopes,
+    defaultBusinessScopes = null,
+    validateScopeCombination = null,
     grantsTable,
     codesTable,
     tokensTable,
@@ -98,6 +100,8 @@ export function createResourceOAuth(
   } = {},
 ) {
   const ALL_SCOPES = [...businessScopes, 'offline_access'];
+  const DEFAULT_BUSINESS_SCOPES = Array.isArray(defaultBusinessScopes) && defaultBusinessScopes.length
+    ? defaultBusinessScopes : businessScopes;
   const configuredOrigin = trustedSiteOrigin(publicUrl);
   const issuer = configuredOrigin && new URL(configuredOrigin).protocol === 'https:' ? configuredOrigin : '';
   const enabled = !!issuer;
@@ -125,6 +129,11 @@ export function createResourceOAuth(
     )
       fail('invalid_scope', 'Unsupported scope');
     return ALL_SCOPES.filter((s) => values.includes(s));
+  }
+  function combinationError(values) {
+    if (typeof validateScopeCombination !== 'function') return null;
+    const result = validateScopeCombination(Array.isArray(values) ? [...values] : []);
+    return typeof result === 'string' && result ? result : null;
   }
   function limit(bucket, key, max, windowMs) {
     const time = now();
@@ -435,7 +444,7 @@ export function createResourceOAuth(
         !/^[A-Za-z0-9_-]{43}$/.test(body.code_challenge)
       )
         fail('invalid_request', 'PKCE S256 is required');
-      const requested = scopes(body.scope ?? businessScopes.join(' '));
+      const requested = scopes(body.scope ?? DEFAULT_BUSINESS_SCOPES.join(' '));
       purgePending();
       if (
         pending.size >= maxPending ||
@@ -522,6 +531,8 @@ export function createResourceOAuth(
     });
     if (granted.some((s) => !item.scopes.includes(s)) || (offlineAccess && !item.scopes.includes('offline_access')))
       fail('invalid_scope', 'Selected permissions exceed the request');
+    const combo = combinationError(granted);
+    if (combo) fail('invalid_scope', combo);
     if (preConsent) preConsent(resourceFields);
     const result = db.tx(() => {
       // 在提交事务中再次检查资源特定授权条件。
@@ -719,13 +730,19 @@ export function createResourceOAuth(
         ? record?.scope
         : associated && associated.scope + (associated.offline_access ? ' offline_access' : '');
     const scopeParts = typeof body.scope === 'string' ? body.scope.split(' ') : [];
-    const validScope =
+    const basicValidScope =
       body.scope === undefined ||
       (scopeParts.length > 0 &&
         scopeParts.every((s) => ALL_SCOPES.includes(s)) &&
         (body.grant_type === 'refresh_token'
           ? scopeParts.every((s) => expectedScope?.split(' ').includes(s))
           : ALL_SCOPES.filter((s) => scopeParts.includes(s)).join(' ') === expectedScope));
+    const validScope =
+      basicValidScope &&
+      (body.grant_type !== 'refresh_token' ||
+        !combinationError(body.scope === undefined
+          ? (expectedScope ? expectedScope.split(' ') : [])
+          : scopeParts));
     const boundClient =
       associated &&
       associated.client_id === body.client_id &&
@@ -791,6 +808,8 @@ export function createResourceOAuth(
         const originalScope = grant.scope.split(' ').concat(grant.offline_access ? ['offline_access'] : []);
         if (issuedScope.split(' ').some((s) => !originalScope.includes(s)))
           fail('invalid_scope', 'Refresh scope exceeds the original authorization');
+        const combo = combinationError(issuedScope.split(' ').filter((s) => businessScopes.includes(s)));
+        if (combo) fail('invalid_scope', combo);
         if (row.revoked_at !== null || row.expires_at <= now() || !grant.offline_access || !validGrant(grant))
           return { error: 'Refresh token expired or revoked' };
         const time = now();

@@ -309,6 +309,57 @@ test('openDb 在数据库版本高于代码支持的迁移版本时拒绝启动'
   assert.throws(() => openDb(file), /数据库版本 \(999\) 高于当前代码支持的版本/);
 });
 
+test('报告 MCP 受控读取范围：公开/双读 SQL、当前版本归属、片段二次校验与未知枚举 fail-closed', (t) => {
+  const { db, store, group } = fixture(t, 6);
+  const gid = group([1, 2, 3, 4, 5, 6]);
+  // 1 公开已上架；2 私有已上架；3 草稿；4 未知可见性；5 无当前版本；6 当前版本错挂报告 1
+  db.run("UPDATE reports SET visibility = 'private' WHERE id = 2");
+  db.run("UPDATE reports SET status = 'draft' WHERE id = 3");
+  db.run("UPDATE reports SET visibility = 'secret' WHERE id = 4");
+  db.run('UPDATE reports SET current_version_id = NULL WHERE id = 5');
+  db.run('UPDATE reports SET current_version_id = 1 WHERE id = 6');
+  db.run("UPDATE versions SET content = 'needle alpha secret-token private 正文' WHERE id = 2");
+  db.run("UPDATE versions SET content = 'needle alpha public 正文' WHERE id = 1");
+  // 列表 SQL：两种 MCP 范围都要求已上架 + 有效当前版本；未知可见性不命中
+  const publicList = store.listReports({ mcpReadScope: 'mcp-public', q: 'needle', pageSize: 10, clampPage: false });
+  assert.equal(publicList.total, 1);
+  assert.deepEqual(publicList.rows.map((row) => row.id), [1]);
+  const dualList = store.listReports({ mcpReadScope: 'mcp-public-private', q: 'needle', pageSize: 10, clampPage: false });
+  assert.equal(dualList.total, 2);
+  assert.deepEqual(dualList.rows.map((row) => row.id).sort(), [1, 2]);
+  const over = store.listReports({ mcpReadScope: 'mcp-public-private', q: 'needle', pageSize: 1, page: 9, clampPage: false });
+  assert.equal(over.page, 9);
+  assert.deepEqual(over.rows, []);
+  // 显式公开限制优先于双读范围，且保持既有 publicOnly 语义（不额外收紧旧后台/站点调用）
+  const explicitPublic = store.listReports({ publicOnly: true, mcpReadScope: 'mcp-public-private', q: 'needle' });
+  const legacyPublic = store.listReports({ publicOnly: true, q: 'needle' });
+  assert.equal(explicitPublic.total, legacyPublic.total);
+  assert.deepEqual(explicitPublic.rows.map((row) => row.id), legacyPublic.rows.map((row) => row.id));
+  assert.ok(!explicitPublic.rows.some((row) => row.id === 2), '显式公开限制不得带入私有报告');
+  // 组内成员使用同一受控范围与版本归属
+  assert.deepEqual(store.groupMembers(gid, { mcpReadScope: 'mcp-public' }).map((row) => row.id), [1]);
+  assert.deepEqual(store.groupMembers(gid, { mcpReadScope: 'mcp-public-private' }).map((row) => row.id).sort(), [1, 2]);
+  assert.deepEqual(store.groupMembers(gid, { publicOnly: true }).map((row) => row.id).includes(2), false);
+  // 片段二次读取绑定当前版本、状态与可见性；错版本/缺版本返回空
+  assert.equal(store.snippet(2, 'secret', { mcpReadScope: 'mcp-public', currentVersionId: 2 }), '');
+  assert.ok(store.snippet(2, 'secret', { mcpReadScope: 'mcp-public-private', currentVersionId: 2 }).includes('secret'));
+  assert.equal(store.snippet(2, 'secret', { mcpReadScope: 'mcp-public-private', currentVersionId: 1 }), '');
+  assert.equal(store.snippet(2, 'secret', { mcpReadScope: 'mcp-public-private' }), '');
+  assert.ok(store.snippet(1, 'public', { mcpReadScope: 'mcp-public', currentVersionId: 1 }).includes('public'));
+  // 非受控路径保持原行为（不传 mcpReadScope 不改变既有调用）
+  assert.ok(store.listReports({}).rows.some((row) => row.id === 2));
+  // 未知受控枚举值一律 Fail-Closed，且显式 publicOnly 组合也不能静默忽略
+  for (const fn of [
+    () => store.listReports({ mcpReadScope: 'public' }),
+    () => store.listReports({ publicOnly: true, mcpReadScope: 'bad' }),
+    () => store.listFolded({ mcpReadScope: 'bad' }),
+    () => store.groupMembers(gid, { mcpReadScope: 'bad' }),
+    () => store.snippet(1, 'needle', { mcpReadScope: 'bad', currentVersionId: 1 }),
+  ]) {
+    assert.throws(fn, /Invalid MCP report read scope/);
+  }
+});
+
 test('listReports 支持 SQL 时间窗口、time_basis 排序与不钳位分页，getGroupsByIds 批量返回公开分组信息', (t) => {
   const { db, store, group } = fixture(t, 4);
   const gid = group([1, 2]);
