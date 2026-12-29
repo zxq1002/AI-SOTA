@@ -58,19 +58,20 @@ async function adminCookie(app) {
   return { cookie, csrf: page.body.match(/name="_csrf" value="([^"]+)"/)[1] };
 }
 
-const post = (app, url, data, cookies) => app.inject({
-  method: 'POST', url, headers: form, cookies, payload: new URLSearchParams(data).toString(),
+const post = (app, url, data, cookies, options = {}) => app.inject({
+  method: 'POST', url, headers: form, cookies, payload: new URLSearchParams(data).toString(), ...options,
 });
 const fromMail = (msg, re) => (msg.text.match(re) || [])[1];
 
-async function submitVerified(app, sent, { title = '预研测试议题', email = 'user@example.com', ...extra } = {}) {
-  const res = await post(app, '/topics', { title, body: '背景与问题说明', email, ...extra });
+async function submitVerified(app, sent, { title = '预研测试议题', email = 'user@example.com', remoteAddress, ...extra } = {}) {
+  const injectOptions = remoteAddress ? { remoteAddress } : {};
+  const res = await post(app, '/topics', { title, body: '背景与问题说明', email, ...extra }, undefined, injectOptions);
   assert.equal(res.statusCode, 303);
   const pid = res.headers.location.split('/')[2];
   const msg = sent[sent.length - 1];
   const code = fromMail(msg, /验证码：(\d{6})/);
   const access = fromMail(msg, /访问码：([A-Z0-9-]+)/);
-  const v = await post(app, `/topics/${pid}/verify`, { code });
+  const v = await post(app, `/topics/${pid}/verify`, { code }, undefined, injectOptions);
   assert.equal(v.statusCode, 303);
   return { pid, access, grant: v.cookies.find((c) => c.name.startsWith('rs_t') && c.name !== 'rs_tnew') };
 }
@@ -476,13 +477,19 @@ test('领取 Fail-Closed：manual 私有记录缺失或摘要不一致时明确�
     assert.ok(!events.includes(marker));
   };
 
+  // 每个合成议题使用独立来源地址，避免同源提交限流（5 次/小时）干扰领取队列验证。
+  let sourceSeq = 0;
+  const createPending = (opts) => createPendingDiscussion(app, db, sent, {
+    ...opts, remoteAddress: `198.51.100.${++sourceSeq}`,
+  });
+
   // 场景一：queued 中的 manual 私有记录缺失，异常议题被中断，同一领取请求继续返回后面的正常议题
-  const badA = await createPendingDiscussion(app, db, sent, { title: '领取校验缺失议题', email: 'bad-a@example.com' });
+  const badA = await createPending({ title: '领取校验缺失议题', email: 'bad-a@example.com' });
   const markerA = 'PRERESEARCH_MISSING_MARKER_334';
   let res = await approveManual(app, badA.id, admin.csrf, cookies, `# ${markerA}\n\n不可变内容。\n`);
   assert.equal(res.statusCode, 303);
   db.run('DELETE FROM topic_pre_research WHERE topic_id = :id', { id: badA.id });
-  const goodA = await createPendingDiscussion(app, db, sent, { title: '后续正常议题 A', email: 'good-a@example.com' });
+  const goodA = await createPending({ title: '后续正常议题 A', email: 'good-a@example.com' });
   res = await post(app, `/admin/topics/${goodA.id}/approve`, { _csrf: admin.csrf }, cookies);
   assert.equal(res.statusCode, 303);
   const claimA = await claimOnce();
@@ -492,12 +499,12 @@ test('领取 Fail-Closed：manual 私有记录缺失或摘要不一致时明确�
   app.topics.cancel(goodA.id, 'admin');
 
   // 场景二：queued 中 manual 摘要不一致，同样中断异常议题并领取后续正常议题
-  const badB = await createPendingDiscussion(app, db, sent, { title: '领取校验摘要议题', email: 'bad-b@example.com' });
+  const badB = await createPending({ title: '领取校验摘要议题', email: 'bad-b@example.com' });
   const markerB = 'PRERESEARCH_MISMATCH_MARKER_334';
   res = await approveManual(app, badB.id, admin.csrf, cookies, `# ${markerB}\n\n不可变内容。\n`);
   assert.equal(res.statusCode, 303);
   db.run('UPDATE topic_pre_research SET sha256 = :sha WHERE topic_id = :id', { id: badB.id, sha: '0'.repeat(64) });
-  const goodB = await createPendingDiscussion(app, db, sent, { title: '后续正常议题 B', email: 'good-b@example.com' });
+  const goodB = await createPending({ title: '后续正常议题 B', email: 'good-b@example.com' });
   res = await post(app, `/admin/topics/${goodB.id}/approve`, { _csrf: admin.csrf }, cookies);
   assert.equal(res.statusCode, 303);
   const claimB = await claimOnce();
@@ -506,14 +513,14 @@ test('领取 Fail-Closed：manual 私有记录缺失或摘要不一致时明确�
   app.topics.cancel(goodB.id, 'admin');
 
   // 场景三：已在 discussing 的议题私有记录运行期丢失，重领时中断并释放旧租约，继续领取后续正常议题
-  const badC = await createPendingDiscussion(app, db, sent, { title: '领取校验续做议题', email: 'bad-c@example.com' });
+  const badC = await createPending({ title: '领取校验续做议题', email: 'bad-c@example.com' });
   const markerC = 'PRERESEARCH_ACTIVE_MARKER_334';
   res = await approveManual(app, badC.id, admin.csrf, cookies, `# ${markerC}\n\n不可变内容。\n`);
   assert.equal(res.statusCode, 303);
   const firstClaim = await claimOnce();
   assert.equal(firstClaim.topic.id, badC.id);
   db.run('DELETE FROM topic_pre_research WHERE topic_id = :id', { id: badC.id });
-  const goodC = await createPendingDiscussion(app, db, sent, { title: '后续正常议题 C', email: 'good-c@example.com' });
+  const goodC = await createPending({ title: '后续正常议题 C', email: 'good-c@example.com' });
   res = await post(app, `/admin/topics/${goodC.id}/approve`, { _csrf: admin.csrf }, cookies);
   assert.equal(res.statusCode, 303);
   const claimC = await claimOnce();
