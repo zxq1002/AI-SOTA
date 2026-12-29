@@ -11546,12 +11546,15 @@ def _strip_quote_locator(quote, anchor_id=None):
     return text
 
 
-def _claim_scan_tokens(quote, anchor_id=None):
+def _claim_prepared_raw(quote, anchor_id=None):
     raw = _normalize_claim_text(_strip_quote_locator(quote, anchor_id))
     # 中文百分位/英文序数指标中的数字属于指标身份，转为字母前缀标识后参与核心文本。
     raw = re.sub(r"(\d+)(\s*)(?=(?:百分位数|百分位|分位))",
                  lambda m: "pct" + m.group(1) + m.group(2), raw)
-    raw = re.sub(r"(\d+)(st|nd|rd|th)\b", r"pct\1\2", raw)
+    return re.sub(r"(\d+)(st|nd|rd|th)\b", r"pct\1\2", raw)
+
+
+def _claim_tokens_from_prepared(raw):
     tokens, numbers = [], []
     for match in re.finditer(r"[a-z][a-z0-9]*|\d+(?:\.\d+)?|[\u4e00-\u9fff]", raw):
         token = match.group(0)
@@ -11563,6 +11566,20 @@ def _claim_scan_tokens(quote, anchor_id=None):
             continue
         tokens.append(token)
     return tokens, numbers
+
+
+def _claim_scan_tokens(quote, anchor_id=None):
+    return _claim_tokens_from_prepared(_claim_prepared_raw(quote, anchor_id))
+
+
+def _claim_tokens_with_clause_ids(quote, anchor_id=None):
+    raw = _claim_prepared_raw(quote, anchor_id)
+    tokens, clause_ids = [], []
+    for clause_id, part in enumerate(re.split(r"[，,；;。！？!?]", raw)):
+        part_tokens, _ = _claim_tokens_from_prepared(part)
+        tokens.extend(part_tokens)
+        clause_ids.extend([clause_id] * len(part_tokens))
+    return tokens, clause_ids
 
 
 def _claim_edit_tokens(quote, anchor_id=None):
@@ -11647,11 +11664,50 @@ def _quote_local_edit_compatible(parent_quote, current_quote, anchor_id=None):
 
     comma_added = ((longer_raw.count("，") + longer_raw.count(","))
                    > (shorter_raw.count("，") + shorter_raw.count(",")))
+    longer_with_clauses, clause_ids = _claim_tokens_with_clause_ids(
+        longer_raw_obj, anchor_id)
+    if longer_with_clauses != longer_tokens:
+        return False
+    short_start = offset
+    short_end = offset + len(shorter_tokens)
+
+    def clause_chunks(start, end):
+        chunks, current, current_id = [], [], None
+        for index in range(start, end):
+            cid = clause_ids[index]
+            if current and cid != current_id:
+                chunks.append((current_id, current))
+                current = []
+            if not current:
+                current_id = cid
+            current.append(longer_tokens[index])
+        if current:
+            chunks.append((current_id, current))
+        return chunks
+
     if comma_added:
-        # 新增逗号并列从句只能是句首/句尾适用范围等限定；前后独立断言均保守拒绝。
-        if extra_before and not prefix_clause_allowed(extra_before):
-            return False
-        if extra_after and not suffix_clause_allowed(extra_after):
+        before_edge = clause_ids[short_start] if short_start < len(clause_ids) else None
+        after_edge = clause_ids[short_end - 1] if short_end > 0 else None
+        # 仅核验完整的新增从句；与短引文同处一个原从句内的词元属于原句局部修改。
+        for cid, chunk in clause_chunks(0, short_start):
+            if cid != before_edge and not prefix_clause_allowed(chunk):
+                return False
+        for cid, chunk in clause_chunks(short_end, len(longer_tokens)):
+            if cid != after_edge and not suffix_clause_allowed(chunk):
+                return False
+    if extra_before:
+        # 无逗号前置连接词（如“并”）分隔的从句逐段核验，不能以首个限定语涵盖后续独立断言。
+        segments, current = [], []
+        for token in extra_before:
+            if token in ("并", "且"):
+                if current:
+                    segments.append(current)
+                    current = []
+            else:
+                current.append(token)
+        if current:
+            segments.append(current)
+        if len(segments) > 1 and not all(prefix_clause_allowed(segment) for segment in segments):
             return False
     if extra_after and extra_after[0] == "并" and not suffix_clause_allowed(extra_after):
         return False
