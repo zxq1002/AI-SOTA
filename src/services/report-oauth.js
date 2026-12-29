@@ -4,8 +4,21 @@
 // 发布语义（自动上架开关、待审去重等）属发布工具层（PR2/PR3），本服务只管授权链。
 import { createResourceOAuth, createGrantAccess } from './oauth-core.js';
 
-export const REPORT_BUSINESS_SCOPES = ['reports:publish', 'reports:read'];
+export const REPORT_BASE_READ_SCOPE = 'reports:read';
+export const REPORT_PRIVATE_READ_SCOPE = 'reports:private:read';
+export const REPORT_BUSINESS_SCOPES = ['reports:publish', REPORT_BASE_READ_SCOPE, REPORT_PRIVATE_READ_SCOPE];
+// 省略 scope 的授权请求保持历史默认，不自动携带私有读取权限。
+export const REPORT_DEFAULT_BUSINESS_SCOPES = ['reports:publish', REPORT_BASE_READ_SCOPE];
+export const REPORT_PRIVATE_READ_DEPENDENCY_MESSAGE = '读取私密报告须同时勾选基础读取权限';
 export const REPORT_RESOURCE_PATH = '/mcp/reports';
+
+// 私有读取依赖基础读取；缺失时不能签发孤立授权。
+export function reportScopeCombinationError(scopes) {
+  const values = Array.isArray(scopes) ? scopes : [];
+  return values.includes(REPORT_PRIVATE_READ_SCOPE) && !values.includes(REPORT_BASE_READ_SCOPE)
+    ? REPORT_PRIVATE_READ_DEPENDENCY_MESSAGE
+    : null;
+}
 
 export function createReportOAuth(
   db,
@@ -23,6 +36,8 @@ export function createReportOAuth(
     notify,
     resourcePath: REPORT_RESOURCE_PATH,
     businessScopes: REPORT_BUSINESS_SCOPES,
+    defaultBusinessScopes: REPORT_DEFAULT_BUSINESS_SCOPES,
+    validateScopeCombination: reportScopeCombinationError,
     grantsTable: 'report_oauth_grants',
     codesTable: 'report_oauth_codes',
     tokensTable: 'report_oauth_tokens',

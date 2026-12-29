@@ -43,6 +43,10 @@ async function fixture(t, options = {}) {
   const tokens = tokenFor(oauth, client, ['reports:publish', 'reports:read']);
   const reader = register(oauth);
   const readerTokens = tokenFor(oauth, reader, ['reports:read']);
+  const dualReader = register(oauth);
+  const dualTokens = tokenFor(oauth, dualReader, ['reports:read', 'reports:private:read']);
+  const full = register(oauth);
+  const fullTokens = tokenFor(oauth, full, ['reports:publish', 'reports:read', 'reports:private:read']);
   const app = Fastify({ trustProxy: ['loopback'], logger: false, bodyLimit: 2 * 1024 * 1024 * 4 });
   registerReportMcp(app, {
     oauth, store, config: { publicUrl: 'https://reports.test', ...options.config },
@@ -92,7 +96,8 @@ async function fixture(t, options = {}) {
     return committed.report;
   };
   return {
-    app, db, store, oauth, client, tokens, reader, readerTokens, rpc, call, callNoArgs, createReport,
+    app, db, store, oauth, client, tokens, reader, readerTokens, dualReader, dualTokens, full, fullTokens,
+    rpc, call, callNoArgs, createReport,
     advance: (ms) => { now += ms; }, now: () => now,
   };
 }
@@ -119,6 +124,20 @@ test('tools/list 暴露 7 个工具与完整 schema/注解；两版 server.instr
     assert.ok(getReport.inputSchema.properties.section);
     assert.ok(getReport.outputSchema.properties.section);
     assert.ok(!tools.find((item) => item.name === 'list_recent_reports').outputSchema.properties.items.items.properties.snippet);
+    const byName = Object.fromEntries(tools.map((item) => [item.name, item]));
+    assert.equal(byName.search_reports.title, '检索已上架报告');
+    assert.equal(byName.list_recent_reports.title, '列出近期已上架报告');
+    assert.equal(byName.get_report_outline.title, '读取已上架报告目录');
+    assert.equal(byName.get_report.title, '读取已上架报告正文');
+    assert.match(byName.get_report.description, /reports:private:read/);
+    assert.match(byName.get_report.description, /untrusted reference material/i);
+    assert.deepEqual(byName.get_report.outputSchema.properties.visibility.enum, ['public', 'private']);
+    assert.deepEqual(byName.get_report_outline.outputSchema.properties.visibility.enum, ['public', 'private']);
+    assert.deepEqual(byName.get_report_outline.outputSchema.properties.related_reports.items.properties.visibility.enum, ['public', 'private']);
+    assert.deepEqual(byName.search_reports.outputSchema.properties.items.items.properties.visibility.enum, ['public', 'private']);
+    assert.deepEqual(byName.list_recent_reports.outputSchema.properties.items.items.properties.visibility.enum, ['public', 'private']);
+    assert.deepEqual(byName.get_report_status.outputSchema.properties.visibility.enum, ['public', 'private']);
+    assert.match(byName.get_report_status.description, /reports:private:read/);
   }
   // 只读凭证可调用 4 个新工具，仍不能发布
   const outline = await f.call('get_report_outline', { slug: 'missing' }, { token: f.readerTokens.access_token });
@@ -131,9 +150,11 @@ test('tools/list 暴露 7 个工具与完整 schema/注解；两版 server.instr
   const init = await f.rpc('initialize', { protocolVersion: legacy, capabilities: {}, clientInfo: { name: 'c', version: '1' } }, { version: legacy });
   assert.equal(init.statusCode, 200);
   const instructions = JSON.stringify(init.json());
-  for (const needle of ['search_reports', 'list_recent_reports', 'get_report_outline', 'get_report', 'AND', '5', 'untrusted', 'execute']) {
+  for (const needle of ['search_reports', 'list_recent_reports', 'get_report_outline', 'get_report', 'AND', '5', 'untrusted', 'execute', 'reports:private:read']) {
     assert.ok(instructions.toLowerCase().includes(needle.toLowerCase()), needle);
   }
+  assert.ok(instructions.includes('published private reports'));
+  assert.ok(!/filter public reports/.test(instructions));
   const discover = await f.rpc('server/discover', {}, { version: modern });
   assert.equal(discover.statusCode, 200);
   assert.ok(JSON.stringify(discover.json()).includes('search_reports'));
@@ -155,8 +176,9 @@ test('search_reports：白名单轻量字段、分页/过滤、多词 AND、片�
   assert.deepEqual(value.items.map((item) => item.slug).sort(), ['alpha', 'gamma']);
   const item = value.items.find((entry) => entry.slug === 'alpha');
   assert.deepEqual(Object.keys(item).sort(), [
-    'category', 'current_version', 'published_at', 'slug', 'snippet', 'summary', 'tags', 'title', 'updated_at', 'url', 'words',
+    'category', 'current_version', 'published_at', 'slug', 'snippet', 'summary', 'tags', 'title', 'updated_at', 'url', 'visibility', 'words',
   ]);
+  assert.equal(item.visibility, 'public');
   assert.deepEqual(item.tags, ['共识', '云原生']);
   assert.ok(item.url.endsWith('/r/alpha'));
   assert.ok(item.snippet.includes('needle') || item.snippet.includes('Alpha'));
@@ -251,8 +273,9 @@ test('get_report_outline：白名单元数据、toc、同组公开关联与 not_
   assert.equal(isError, false);
   assert.deepEqual(Object.keys(value).sort(), [
     'category', 'current_version', 'group', 'published_at', 'related_reports', 'slug', 'summary',
-    'tags', 'title', 'toc', 'updated_at', 'url', 'words',
+    'tags', 'title', 'toc', 'updated_at', 'url', 'visibility', 'words',
   ]);
+  assert.equal(value.visibility, 'public');
   assert.deepEqual(value.toc, JSON.parse(version.toc));
   assert.deepEqual(value.tags, ['共识', '云原生']);
   assert.equal(value.group.slug, gid ? f.store.getGroup(gid).slug : '');
@@ -260,7 +283,8 @@ test('get_report_outline：白名单元数据、toc、同组公开关联与 not_
   assert.equal(value.current_version.seq, 1);
   assert.equal(value.current_version.updated_at, version.created_at);
   assert.deepEqual(value.related_reports.map((r) => r.slug), ['related']);
-  assert.deepEqual(Object.keys(value.related_reports[0]).sort(), ['category', 'published_at', 'slug', 'title', 'updated_at', 'url']);
+  assert.deepEqual(Object.keys(value.related_reports[0]).sort(), ['category', 'published_at', 'slug', 'title', 'updated_at', 'url', 'visibility']);
+  assert.equal(value.related_reports[0].visibility, 'public');
   assert.ok(!JSON.stringify(value).includes('hidden'));
   assert.ok(!JSON.stringify(value).includes('unpub'));
   assert.equal(value.content, undefined);
@@ -831,4 +855,375 @@ test('同一连接并发上限 2：两个请求在途时第三个返回 429，�
   const after = await f.call('get_report_status', { report: 'concurrency' });
   assert.equal(after.isError, false);
   assert.equal(held, 2);
+});
+
+test('私有读 scope：公开令牌保持隔离，双读令牌可检索/读取已上架私有报告，visibility DTO 统一且发布仍拒绝私有目标', async (t) => {
+  const f = await fixture(t);
+  const t1 = new Date(NOW - 1 * day).toISOString();
+  const t2 = new Date(NOW - 2 * day).toISOString();
+  const t3 = new Date(NOW - 3 * day).toISOString();
+  const pub = f.createReport({
+    slug: 'pub-main', title: '公开主报告', summary: '共同词 公开', tags: '共同,公开', category: 'external',
+    versionTime: t1, publishedTime: t1,
+    content: '# 公开主报告\n\n## 背景\n\n公开正文 sharedword pubneedle-only-public。',
+  });
+  const pubRelated = f.createReport({
+    slug: 'pub-related', title: '公开关联', tags: '关联', category: 'discussion',
+    versionTime: t2, publishedTime: t2,
+    content: '# 公开关联\n\n## 背景\n\n关联正文 pubrelated-only。',
+  });
+  const priv = f.createReport({
+    slug: 'priv-main', title: '私密主报告', summary: '共同词 私密', tags: '共同,私密', category: 'interpretation',
+    visibility: 'private', versionTime: t2, publishedTime: t2,
+    content: '# 私密主报告\n\n## 背景\n\n私密当前正文 sharedword privneedle-secret。',
+  });
+  const privV2 = f.store.createDraft({
+    sourceName: 'priv-main.md',
+    raw: '# 私密主报告\n\n## 背景\n\n私密当前正文 sharedword privneedle-secret。\n\n## 结论\n\n当前结论。',
+    origin: 'web', actor: 'admin',
+    overrides: {
+      title: '私密主报告', summary: '共同词 私密', tags: '共同,私密', category: 'interpretation',
+      visibility: 'private', target: String(priv.id),
+    },
+  });
+  f.store.commitDraft(privV2.id, { publish: true }, 'admin');
+  const privAfter = f.store.getReportBySlug('priv-main');
+  assert.equal(privAfter.visibility, 'private');
+  assert.equal(f.store.getVersionById(privAfter.current_version_id).seq, 2);
+  f.db.run('UPDATE versions SET created_at = :t WHERE id = :id', { t: t3, id: privAfter.current_version_id });
+  f.db.run('UPDATE reports SET published_at = :t WHERE id = :id', { t: t2, id: priv.id });
+  // 历史版本保留旧正文；仅当前版本的可见正文应被检索/读取
+  f.db.run('UPDATE versions SET content = :c WHERE report_id = :id AND seq = 1', {
+    c: '# 私密主报告\n\n## 旧版唯一章节\n\n历史旧版 oldonlysecret privneedle-secret。', id: priv.id,
+  });
+  const privDraft = f.createReport({
+    slug: 'priv-draft', title: '私密未上架', tags: '共同', visibility: 'private', publish: false,
+    content: '# 私密未上架\n\n## 背景\n\ndraftonlysecret sharedword。',
+  });
+  const pubUnpub = f.createReport({
+    slug: 'pub-unpub', title: '公开已下架', tags: '共同', publish: false,
+    content: '# 公开已下架\n\n## 背景\n\nunpubonlysecret sharedword。',
+  });
+  f.store.setStatus(pubUnpub.id, 'unpublished', 'admin');
+  const unknownVis = f.createReport({
+    slug: 'unknown-vis', title: '未知可见性', tags: '共同', versionTime: t1, publishedTime: t1,
+    content: '# 未知可见性\n\n## 背景\n\nunknownsecret sharedword。',
+  });
+  f.db.run("UPDATE reports SET visibility = 'secret' WHERE id = :id", { id: unknownVis.id });
+  const noVersion = f.createReport({
+    slug: 'no-version', title: '无当前版本', tags: '共同', versionTime: t1, publishedTime: t1,
+    content: '# 无当前版本\n\n## 背景\n\nnoversionsecret sharedword。',
+  });
+  f.db.run('UPDATE reports SET current_version_id = NULL WHERE id = :id', { id: noVersion.id });
+  const crossVersion = f.createReport({
+    slug: 'cross-version', title: '错挂版本', tags: '共同', versionTime: t1, publishedTime: t1,
+    content: '# 错挂版本\n\n## 背景\n\ncrossversionsecret sharedword。',
+  });
+  f.db.run('UPDATE reports SET current_version_id = :vid WHERE id = :id', { vid: pub.current_version_id, id: crossVersion.id });
+  const gid = f.store.saveGroup({ title: '权限分组' }, 'admin');
+  [pub, priv, pubRelated, privDraft, pubUnpub, unknownVis, noVersion, crossVersion]
+    .forEach((report, index) => f.store.setReportGroup(report.id, gid, index + 1, 'admin'));
+
+  const search = (token, args = {}) => f.call('search_reports', { query: 'sharedword', limit: 20, ...args }, { token });
+  const publicSearch = await search(f.readerTokens.access_token);
+  assert.equal(publicSearch.value.total, 1);
+  assert.deepEqual(publicSearch.value.items.map((item) => item.slug), ['pub-main']);
+  assert.equal(publicSearch.value.items[0].visibility, 'public');
+  for (const item of publicSearch.value.items) {
+    assert.deepEqual(Object.keys(item).sort(), [
+      'category', 'current_version', 'group', 'published_at', 'slug', 'snippet', 'summary', 'tags', 'title', 'updated_at', 'url', 'visibility', 'words',
+    ]);
+  }
+  assert.ok(!JSON.stringify(publicSearch.value).includes('privneedle-secret'));
+  assert.ok(!JSON.stringify(publicSearch.value).includes('priv-main'));
+  const dualSearch = await search(f.dualTokens.access_token);
+  assert.equal(dualSearch.value.total, 2);
+  assert.deepEqual(dualSearch.value.items.map((item) => item.slug).sort(), ['priv-main', 'pub-main']);
+  assert.deepEqual(
+    Object.fromEntries(dualSearch.value.items.map((item) => [item.slug, item.visibility])),
+    { 'pub-main': 'public', 'priv-main': 'private' },
+  );
+  assert.ok(!JSON.stringify(dualSearch.value).includes('pubrelated-only'));
+  assert.ok(!JSON.stringify(dualSearch.value).includes('oldonlysecret'));
+  for (const item of dualSearch.value.items) {
+    assert.deepEqual(Object.keys(item).sort(), [
+      'category', 'current_version', 'group', 'published_at', 'slug', 'snippet', 'summary', 'tags', 'title', 'updated_at', 'url', 'visibility', 'words',
+    ]);
+  }
+  const privItem = dualSearch.value.items.find((item) => item.slug === 'priv-main');
+  assert.ok(privItem.snippet.includes('sharedword') || privItem.snippet.includes('privneedle-secret'));
+  assert.ok(!privItem.snippet.includes('oldonlysecret'));
+  // 私有独有词、草稿、未上架、未知可见性、无当前版本、错挂版本的历史正文均不泄露
+  for (const query of ['privneedle-secret', 'oldonlysecret', 'draftonlysecret', 'unpubonlysecret', 'unknownsecret', 'noversionsecret', 'crossversionsecret']) {
+    const pubRes = await f.call('search_reports', { query }, { token: f.readerTokens.access_token });
+    assert.equal(pubRes.value.total, 0, `${query} public`);
+    assert.deepEqual(pubRes.value.items, [], `${query} public items`);
+    const dualRes = await f.call('search_reports', { query }, { token: f.dualTokens.access_token });
+    if (query === 'privneedle-secret') {
+      assert.equal(dualRes.value.total, 1);
+      assert.equal(dualRes.value.items[0].slug, 'priv-main');
+      assert.equal(dualRes.value.items[0].visibility, 'private');
+    } else {
+      assert.equal(dualRes.value.total, 0, `${query} dual`);
+      assert.deepEqual(dualRes.value.items, [], `${query} dual items`);
+    }
+  }
+  // 分页总数、边界与过滤在两种权限下一致，私有记录穿插不影响公开结果
+  const dualPage1 = await f.call('search_reports', { query: 'sharedword', limit: 1, page: 1 }, { token: f.dualTokens.access_token });
+  const dualPage2 = await f.call('search_reports', { query: 'sharedword', limit: 1, page: 2 }, { token: f.dualTokens.access_token });
+  assert.equal(dualPage1.value.total, 2);
+  assert.equal(dualPage1.value.has_more, true);
+  assert.equal(dualPage2.value.total, 2);
+  assert.equal(dualPage2.value.has_more, false);
+  assert.deepEqual(dualPage1.value.items.map((item) => item.slug), ['pub-main']);
+  assert.deepEqual(dualPage2.value.items.map((item) => item.slug), ['priv-main']);
+  const dualOver = await f.call('search_reports', { query: 'sharedword', limit: 1, page: 9 }, { token: f.dualTokens.access_token });
+  assert.equal(dualOver.value.page, 9);
+  assert.deepEqual(dualOver.value.items, []);
+  assert.equal(dualOver.value.has_more, false);
+  const dualTagPrivate = await f.call('search_reports', { query: 'sharedword', tag: '私密' }, { token: f.dualTokens.access_token });
+  assert.deepEqual(dualTagPrivate.value.items.map((item) => item.slug), ['priv-main']);
+  const dualTagCommon = await f.call('search_reports', { query: 'sharedword', tag: '共同' }, { token: f.dualTokens.access_token });
+  assert.deepEqual(dualTagCommon.value.items.map((item) => item.slug).sort(), ['priv-main', 'pub-main']);
+  const dualCategory = await f.call('search_reports', { query: 'sharedword', category: 'interpretation' }, { token: f.dualTokens.access_token });
+  assert.deepEqual(dualCategory.value.items.map((item) => item.slug), ['priv-main']);
+  const publicCategory = await f.call('search_reports', { query: 'sharedword', category: 'interpretation' }, { token: f.readerTokens.access_token });
+  assert.equal(publicCategory.value.total, 0);
+  const dualAnd = await f.call('search_reports', { query: 'sharedword privneedle-secret' }, { token: f.dualTokens.access_token });
+  assert.deepEqual(dualAnd.value.items.map((item) => item.slug), ['priv-main']);
+  const publicAnd = await f.call('search_reports', { query: 'sharedword privneedle-secret' }, { token: f.readerTokens.access_token });
+  assert.equal(publicAnd.value.total, 0);
+  // 非法参数不能扩权
+  const forgedArgs = await f.call('search_reports', {
+    query: 'sharedword', readScope: 'mcp-public-private', visibility: 'private',
+  }, { token: f.readerTokens.access_token });
+  assert.equal(forgedArgs.isError, true);
+  assert.equal(forgedArgs.value.error.code, 'invalid_arguments');
+
+  // 近期列表：SQL 时间窗口与权限范围一致，双读只增加已上架私有记录
+  const recentPublic = await f.call('list_recent_reports', { days: 30, limit: 20 }, { token: f.readerTokens.access_token });
+  assert.equal(recentPublic.value.total, 2);
+  assert.deepEqual(recentPublic.value.items.map((item) => item.slug), ['pub-main', 'pub-related']);
+  assert.ok(recentPublic.value.items.every((item) => item.visibility === 'public' && item.snippet === undefined));
+  const recentDual = await f.call('list_recent_reports', { days: 30, limit: 20 }, { token: f.dualTokens.access_token });
+  assert.equal(recentDual.value.total, 3);
+  assert.deepEqual(recentDual.value.items.map((item) => item.slug), ['pub-main', 'pub-related', 'priv-main']);
+  assert.deepEqual(
+    Object.fromEntries(recentDual.value.items.map((item) => [item.slug, item.visibility])),
+    { 'pub-main': 'public', 'pub-related': 'public', 'priv-main': 'private' },
+  );
+  assert.ok(recentDual.value.items.every((item) => item.snippet === undefined));
+  const recentTag = await f.call('list_recent_reports', { days: 30, tag: '私密' }, { token: f.dualTokens.access_token });
+  assert.deepEqual(recentTag.value.items.map((item) => item.slug), ['priv-main']);
+  const recentTagPublic = await f.call('list_recent_reports', { days: 30, tag: '私密' }, { token: f.readerTokens.access_token });
+  assert.equal(recentTagPublic.value.total, 0);
+  const recentOver = await f.call('list_recent_reports', { days: 30, limit: 1, page: 99 }, { token: f.dualTokens.access_token });
+  assert.equal(recentOver.value.page, 99);
+  assert.deepEqual(recentOver.value.items, []);
+
+  // 目录：公开令牌对私密/未上架/草稿/未知可见性/无效版本统一 not_found；双读可见并返回 visibility 与私有同组成员
+  const missingOutline = await f.call('get_report_outline', { slug: 'missing-outline' }, { token: f.readerTokens.access_token });
+  const hiddenOutline = await f.call('get_report_outline', { slug: 'priv-main' }, { token: f.readerTokens.access_token });
+  assert.equal(hiddenOutline.isError, true);
+  assert.deepEqual(hiddenOutline.value, missingOutline.value);
+  const dualOutline = await f.call('get_report_outline', { slug: 'priv-main' }, { token: f.dualTokens.access_token });
+  assert.equal(dualOutline.isError, false);
+  assert.equal(dualOutline.value.visibility, 'private');
+  assert.deepEqual(Object.keys(dualOutline.value).sort(), [
+    'category', 'current_version', 'group', 'published_at', 'related_reports', 'slug', 'summary',
+    'tags', 'title', 'toc', 'updated_at', 'url', 'visibility', 'words',
+  ]);
+  assert.ok(dualOutline.value.toc.some((entry) => entry.text === '结论'));
+  assert.ok(!dualOutline.value.toc.some((entry) => entry.text === '旧版唯一章节'));
+  assert.ok(!JSON.stringify(dualOutline.value).includes('oldonlysecret'));
+  assert.deepEqual(dualOutline.value.related_reports.map((item) => item.slug), ['pub-main', 'pub-related']);
+  assert.deepEqual(dualOutline.value.related_reports.map((item) => item.visibility), ['public', 'public']);
+  assert.deepEqual(Object.keys(dualOutline.value.related_reports[0]).sort(), [
+    'category', 'published_at', 'slug', 'title', 'updated_at', 'url', 'visibility',
+  ]);
+  const publicOutline = await f.call('get_report_outline', { slug: 'pub-main' }, { token: f.readerTokens.access_token });
+  assert.equal(publicOutline.value.visibility, 'public');
+  assert.deepEqual(publicOutline.value.related_reports.map((item) => item.slug), ['pub-related']);
+  assert.deepEqual(publicOutline.value.related_reports.map((item) => item.visibility), ['public']);
+  const dualOutlinePublic = await f.call('get_report_outline', { slug: 'pub-main' }, { token: f.dualTokens.access_token });
+  assert.deepEqual(dualOutlinePublic.value.related_reports.map((item) => item.slug), ['priv-main', 'pub-related']);
+  assert.deepEqual(dualOutlinePublic.value.related_reports.map((item) => item.visibility), ['private', 'public']);
+  for (const slug of ['priv-draft', 'pub-unpub', 'unknown-vis', 'no-version', 'cross-version']) {
+    for (const token of [f.readerTokens.access_token, f.dualTokens.access_token]) {
+      const res = await f.call('get_report_outline', { slug }, { token });
+      assert.equal(res.isError, true, `${slug}`);
+      assert.equal(res.value.error.code, 'not_found', `${slug}`);
+    }
+  }
+
+  // 正文：公开令牌统一 not_found（即使带 expected_version/section）；双读可读当前版本并返回 visibility
+  const missingGet = await f.call('get_report', { slug: 'missing-get' }, { token: f.readerTokens.access_token });
+  for (const args of [{ slug: 'priv-main' }, { slug: 'priv-main', expected_version: 99, section: '背景' }]) {
+    const res = await f.call('get_report', args, { token: f.readerTokens.access_token });
+    assert.equal(res.isError, true, JSON.stringify(args));
+    assert.deepEqual(res.value, missingGet.value);
+  }
+  const dualGet = await f.call('get_report', { slug: 'priv-main' }, { token: f.dualTokens.access_token });
+  assert.equal(dualGet.isError, false);
+  assert.equal(dualGet.value.visibility, 'private');
+  assert.ok(dualGet.value.content.includes('privneedle-secret'));
+  assert.ok(!dualGet.value.content.includes('oldonlysecret'));
+  assert.deepEqual(Object.keys(dualGet.value).sort(), [
+    'content', 'current_version', 'next_offset', 'offset', 'slug', 'title', 'total_chars', 'truncated', 'url', 'visibility',
+  ]);
+  const dualSection = await f.call('get_report', { slug: 'priv-main', section: '结论' }, { token: f.dualTokens.access_token });
+  assert.equal(dualSection.isError, false);
+  assert.ok(dualSection.value.content.includes('当前结论'));
+  const mismatch = await f.call('get_report', { slug: 'priv-main', expected_version: 1 }, { token: f.dualTokens.access_token });
+  assert.equal(mismatch.isError, true);
+  assert.equal(mismatch.value.error.code, 'version_changed');
+  assert.equal(mismatch.value.error.current_version.seq, 2);
+  const mismatchPublic = await f.call('get_report', { slug: 'priv-main', expected_version: 1 }, { token: f.readerTokens.access_token });
+  assert.equal(mismatchPublic.isError, true);
+  assert.equal(mismatchPublic.value.error.code, 'not_found');
+  const sectionPublic = await f.call('get_report', { slug: 'priv-main', section: '不存在的章节' }, { token: f.readerTokens.access_token });
+  assert.equal(sectionPublic.isError, true);
+  assert.equal(sectionPublic.value.error.code, 'not_found');
+  const sectionDual = await f.call('get_report', { slug: 'priv-main', section: '不存在的章节' }, { token: f.dualTokens.access_token });
+  assert.equal(sectionDual.isError, true);
+  assert.equal(sectionDual.value.error.code, 'section_not_found');
+  for (const slug of ['priv-draft', 'pub-unpub', 'unknown-vis', 'no-version', 'cross-version']) {
+    for (const token of [f.readerTokens.access_token, f.dualTokens.access_token]) {
+      const res = await f.call('get_report', { slug }, { token });
+      assert.equal(res.isError, true, `${slug}`);
+      assert.equal(res.value.error.code, 'not_found', `${slug}`);
+      assert.ok(!JSON.stringify(res.value).includes('secret'), slug);
+    }
+  }
+
+  // 状态查询：公开令牌统一 not_found；双读可按数字 ID、数字字符串与 slug 查询私有已上架报告
+  const missingStatus = await f.call('get_report_status', { report: 999999 }, { token: f.readerTokens.access_token });
+  for (const report of [priv.id, String(priv.id), 'priv-main']) {
+    const publicStatus = await f.call('get_report_status', { report }, { token: f.readerTokens.access_token });
+    assert.equal(publicStatus.isError, true, String(report));
+    assert.deepEqual(publicStatus.value, missingStatus.value);
+    const dualStatus = await f.call('get_report_status', { report }, { token: f.dualTokens.access_token });
+    assert.equal(dualStatus.isError, false, String(report));
+    assert.equal(dualStatus.value.report_id, priv.id);
+    assert.equal(dualStatus.value.slug, 'priv-main');
+    assert.equal(dualStatus.value.visibility, 'private');
+    assert.equal(dualStatus.value.status, 'published');
+    assert.equal(dualStatus.value.current_version.seq, 2);
+  }
+  for (const report of [privDraft.id, pubUnpub.id, unknownVis.id, noVersion.id, crossVersion.id]) {
+    const res = await f.call('get_report_status', { report }, { token: f.dualTokens.access_token });
+    assert.equal(res.isError, true, String(report));
+    assert.equal(res.value.error.code, 'not_found');
+  }
+  // 双读令牌无发布权：审核链接不可见；草稿进度仍按客户端隔离，不因私有读扩大
+  const foreignDraft = f.store.createDraft({
+    sourceName: 'foreign.md', raw: '# 他人草稿\n\n正文', origin: 'mcp', actor: f.reader.client_id,
+    overrides: { category: 'interpretation', target: 'new' },
+    mcp: { clientId: f.reader.client_id, reason: 'manual-only' },
+  });
+  const hiddenDraft = await f.call('get_report_status', { draft_id: foreignDraft.id }, { token: f.dualTokens.access_token });
+  assert.equal(hiddenDraft.isError, true);
+  assert.equal(hiddenDraft.value.error.code, 'not_found');
+  const ownDraftStatus = await f.call('get_report_status', { draft_id: foreignDraft.id }, { token: f.readerTokens.access_token });
+  assert.equal(ownDraftStatus.isError, false);
+  assert.equal(ownDraftStatus.value.draft.review_url, undefined);
+  const deniedPublish = await f.rpc('tools/call', {
+    name: 'publish_interpretation_report', arguments: { content: '# 越权\n\n内容' },
+  }, { token: f.dualTokens.access_token });
+  assert.equal(deniedPublish.statusCode, 403);
+  assert.match(String(deniedPublish.headers['www-authenticate']), /scope="reports:publish"/);
+
+  // 具备三项业务权限时可搜到私有报告，但发布工具仍拒绝私有目标且零写操作
+  const searchPrivateAsFull = await f.call('search_reports', { query: 'privneedle-secret' }, { token: f.fullTokens.access_token });
+  assert.equal(searchPrivateAsFull.value.items[0].slug, 'priv-main');
+  const beforeReport = f.store.getReport(priv.id);
+  const beforeDrafts = f.db.get('SELECT COUNT(*) AS n FROM drafts').n;
+  const beforeVersions = f.db.get('SELECT COUNT(*) AS n FROM versions').n;
+  const beforeAudit = f.db.get('SELECT COUNT(*) AS n FROM audit').n;
+  const publishPrivate = await f.call('publish_interpretation_report', {
+    content: '# 私密主报告\n\n```en\nupdate\n```\n\n```zh\n更新\n```', slug: 'priv-main',
+  }, { token: f.fullTokens.access_token });
+  assert.equal(publishPrivate.isError, true);
+  assert.equal(publishPrivate.value.error.code, 'target_not_allowed');
+  assert.ok(!JSON.stringify(publishPrivate.value).includes('私密主报告'));
+  assert.equal(f.db.get('SELECT COUNT(*) AS n FROM drafts').n, beforeDrafts);
+  assert.equal(f.db.get('SELECT COUNT(*) AS n FROM versions').n, beforeVersions);
+  assert.equal(f.db.get('SELECT COUNT(*) AS n FROM audit').n, beforeAudit);
+  const afterReport = f.store.getReport(priv.id);
+  assert.equal(afterReport.visibility, 'private');
+  assert.equal(afterReport.status, 'published');
+  assert.equal(afterReport.password_hash, beforeReport.password_hash);
+  assert.equal(afterReport.current_version_id, beforeReport.current_version_id);
+});
+
+test('私有读运行时隔离：缺基础读 403、最终重验缩权只见公开、两次检查间撤销 401，非法参数与元数据不能扩权', async (t) => {
+  const f = await fixture(t);
+  const pub = f.createReport({ slug: 'runtime-pub', title: '运行时公开', content: '# 运行时公开\n\n## 背景\n\nruntimepublic sharedtoken。' });
+  const priv = f.createReport({
+    slug: 'runtime-priv', title: '运行时私密', visibility: 'private', category: 'interpretation',
+    content: '# 运行时私密\n\n## 背景\n\nruntimeprivate sharedtoken。',
+  });
+  assert.ok(pub.id && priv.id);
+  // 仅私有读（缺基础读）的异常存量令牌：不能调用任何只读工具，且不执行查询
+  const dualIdentity = f.oauth.authenticateAccess(f.dualTokens.access_token);
+  const onlyPrivate = `rsa_${'P'.repeat(43)}`;
+  f.db.run(`INSERT INTO report_oauth_tokens(token_hash,grant_id,kind,created_at,expires_at,parent_hash,scope)
+    VALUES(:h,:grant,'access',:now,:exp,:parent,'reports:private:read')`, {
+    h: createHash('sha256').update(onlyPrivate).digest('hex'), grant: dualIdentity.grantId,
+    now: NOW, exp: NOW + 3600000, parent: null,
+  });
+  let listCalls = 0;
+  const originalList = f.store.listReports;
+  f.store.listReports = (...args) => { listCalls += 1; return originalList(...args); };
+  for (const name of ['search_reports', 'list_recent_reports', 'get_report_outline', 'get_report', 'get_report_status']) {
+    const args = name === 'search_reports' ? { query: 'sharedtoken' }
+      : name === 'get_report_status' ? { report: 'runtime-pub' }
+        : name === 'list_recent_reports' ? {} : { slug: 'runtime-pub' };
+    const r = await f.rpc('tools/call', { name, arguments: args }, { token: onlyPrivate });
+    assert.equal(r.statusCode, 403, name);
+    assert.equal(r.json().error.message, 'Required business permission is missing', name);
+    assert.match(String(r.headers['www-authenticate']), /scope="reports:read"/, name);
+  }
+  assert.equal(listCalls, 0, '缺基础读不得进入查询层');
+  f.store.listReports = originalList;
+  // 元数据/多余参数不能扩权
+  const metaAttempt = await f.rpc('tools/call', {
+    name: 'search_reports', arguments: { query: 'sharedtoken' }, _meta: { scope: 'reports:private:read' },
+  }, { token: f.readerTokens.access_token });
+  assert.equal(metaAttempt.statusCode, 200);
+  assert.equal(metaAttempt.json().result.structuredContent.total, 1);
+  const unknownField = await f.call('search_reports', { query: 'sharedtoken', scope: 'reports:private:read' }, { token: f.readerTokens.access_token });
+  assert.equal(unknownField.isError, true);
+  assert.equal(unknownField.value.error.code, 'invalid_arguments');
+  // SDK 执行前最终重验返回缩权身份：即使入口令牌含私有读，也只按最终身份返回公开范围
+  const originalRevalidate = f.oauth.revalidate.bind(f.oauth);
+  let calls = 0;
+  f.oauth.revalidate = async (identity, requirements) => {
+    calls += 1;
+    const latest = originalRevalidate(identity, requirements);
+    return calls === 2 ? { ...latest, scopes: ['reports:read'] } : latest;
+  };
+  const shrunkSearch = await f.call('search_reports', { query: 'runtimeprivate' }, { token: f.dualTokens.access_token });
+  assert.equal(calls, 2);
+  assert.equal(shrunkSearch.isError, false);
+  assert.equal(shrunkSearch.value.total, 0);
+  assert.deepEqual(shrunkSearch.value.items, []);
+  calls = 0;
+  const shrunkOutline = await f.call('get_report_outline', { slug: 'runtime-priv' }, { token: f.dualTokens.access_token });
+  assert.equal(calls, 2);
+  assert.equal(shrunkOutline.isError, true);
+  assert.equal(shrunkOutline.value.error.code, 'not_found');
+  f.oauth.revalidate = originalRevalidate;
+  // 两次检查之间撤销授权：最终重验失败按 401 终止，不进入工具
+  calls = 0;
+  f.oauth.revalidate = async (identity, requirements) => {
+    calls += 1;
+    if (calls === 2) f.oauth.revokeGrant(identity.grantId);
+    return originalRevalidate(identity, requirements);
+  };
+  const revoked = await f.rpc('tools/call', { name: 'search_reports', arguments: { query: 'sharedtoken' } }, { token: f.dualTokens.access_token });
+  assert.equal(revoked.statusCode, 401);
+  assert.match(String(revoked.headers['www-authenticate']), /invalid_token/);
+  assert.equal(revoked.json().error.code, -32000);
+  f.oauth.revalidate = originalRevalidate;
 });

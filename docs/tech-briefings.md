@@ -1,6 +1,6 @@
 # 科技资讯简报
 
-> 版本 v1.79.0 · 更新日期 2026-12-23 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.89.0 · 更新日期 2026-12-29 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 简报独立于普通报告及讨论议题，公开入口为 `/briefings`。推送来源、系列、归属日、标题、生成／接收／上架时间、正文及新闻引用分别展示；原报告首页、分类、RSS 和发布令牌不混入简报。首期简报只提供 HTML 页面，不加入报告 sitemap、RSS 或 Markdown 内容协商。公开系列筛选只显示有上架简报的系列；停用机器接收不隐藏已有上架内容。筛选栏常用条件（关键词、来源、系列）一行排开，日期范围与标签在“更多条件”中，默认折叠、已设置时展开。
 
@@ -60,7 +60,7 @@ HTTP 提交：`POST /briefings-api/v1/briefings`，Authorization 为 Bearer 固�
 
 要求可信 HTTPS `PUBLIC_URL`，后台已配置 TOTP。OAuth 是 MCP 的授权方式，适用于预置和自定义来源；系列必须启用推送并允许 MCP。HTTP-only 系列不出现在确认页，服务端也拒绝伪造选择。每份授权限定同一来源下的指定系列及提交／查询权限，来源由服务端核对实际系列归属，不能由客户端名称推断。客户端品牌与简报来源可以不同。唯一 MCP 地址为 `{PUBLIC_URL}/mcp/briefings`，不要添加末尾斜杠、查询或改变路径大小写。
 
-自 v1.41.0 起 OAuth 支持多个 MCP 资源：客户端注册表与受信回调由两个资源共用（在后台「MCP 服务 → 客户端与回调」维护）；授权、令牌与授权码按资源物理隔离，简报凭据不能访问报告资源，反之亦然。报告发布 MCP（`{PUBLIC_URL}/mcp/reports`，`reports:publish`/`reports:read` 权限，v1.43.0 起提供查格式规约、发布报告解读、查发布状态，v1.79.0 起在 `reports:read` 下新增公开报告检索、近期列表、目录与按章节读取工具）的授权确认与吊销在后台「MCP 服务 → 报告发布 MCP → 授权管理」（`/admin/mcp/reports/authorizations`）单独管理；「MCP 发布自动上架」开关在「发布设置」（`/admin/mcp/reports/settings`，默认开：干净扫描的 MCP 提交直接上架、命中转待审；关闭后全部转人工审核），并记录 MCP 待审草稿的终态（发布后凭 draft_id 可查报告归属，丢弃同样留痕）；在「客户端与回调」页停用或删除客户端会同时吊销两个资源的授权。
+自 v1.41.0 起 OAuth 支持多个 MCP 资源：客户端注册表与受信回调由两个资源共用（在后台「MCP 服务 → 客户端与回调」维护）；授权、令牌与授权码按资源物理隔离，简报凭据不能访问报告资源，反之亦然。报告发布 MCP（`{PUBLIC_URL}/mcp/reports`，业务权限 `reports:publish`/`reports:read`/`reports:private:read`，v1.43.0 起提供查格式规约、发布报告解读、查发布状态，v1.79.0 起在 `reports:read` 下新增公开报告检索、近期列表、目录与按章节读取工具，v1.89.0 起 `reports:private:read` 可与 `reports:read` 同时授权读取已上架私密报告）的授权确认与吊销在后台「MCP 服务 → 报告发布 MCP → 授权管理」（`/admin/mcp/reports/authorizations`）单独管理；`reports:private:read` 必须与基础读取同时由客户端请求并在同意页经 TOTP 显式勾选（默认不勾选），省略 scope 的默认授权与旧 grant 均不含该权限。简报资源的发现 scope、缺省范围与凭据隔离不变，新权限不会出现在简报元数据中。「MCP 发布自动上架」开关在「发布设置」（`/admin/mcp/reports/settings`，默认开：干净扫描的 MCP 提交直接上架、命中转待审；关闭后全部转人工审核），并记录 MCP 待审草稿的终态（发布后凭 draft_id 可查报告归属，丢弃同样留痕）；在「客户端与回调」页停用或删除客户端会同时吊销两个资源的授权。
 
 配置位置：使用 GitHub Actions 部署时，在仓库 Settings → Secrets and variables → Actions 的 `DEPLOY_ENV` 中设置 `DOMAIN=你的域名`，然后执行 deploy；本机部署则编辑 `deploy/deploy.env` 后重新部署。使用本项目部署脚本的 HTTPS 模式时，`PUBLIC_URL` 可省略，默认自动设为 `https://DOMAIN`，仅在需要指定不同对外地址时显式设置；已有地址正常识别时无需修改 Secret。直接使用 Docker 或 Node 启动应用、不经过部署脚本时，仍需在应用环境中提供可信的 HTTPS `PUBLIC_URL`。本项目的 Caddy 部署会自动申请 HTTPS 证书。连接页显示“HTTPS 已配置”表示应用已识别可信地址，不替代公网证书和连通性验证。
 
@@ -91,7 +91,7 @@ TOTP 是验证器应用每 30 秒更新的 6 位验证码，在后台「设置 �
 
 MCP 与 HTTP 推送接口拒绝请求（4xx）时，应用日志写入一条 `Briefing request rejected` 警告。多数客户端只显示 HTTP 状态码（如 Gemini 报“400 Bad Request”），看不到 JSON-RPC 错误内容，据此日志定位：状态码、错误代码与消息、JSON-RPC 错误码、端点、凭据类型（oauth、fixed；rejected 表示令牌格式正确但无效；malformed 表示 Authorization 头格式不合规；unchecked 表示在 Host、HTTPS、Origin 等前置检查就被拒、尚未检查凭据；none 表示未带头）与来源键、User-Agent、内容类型；MCP 请求另记 Accept、协议版本请求头、`Mcp-Method` 请求头、是否带 `Mcp-Name`／`Mcp-Session-Id`、JSON-RPC 方法与 id 类型、params 与 `_meta` 的字段名、initialize 请求的协议版本、客户端名称与版本、工具名、arguments 的类型与字段名。不记录参数值、正文、令牌或查询串。SDK 自己拒绝的请求（HTTP 4xx 或 JSON-RPC 错误回复）同样记录，错误代码为 `sdk_rejected`。完全不带 Authorization 头的 401 是 OAuth 发现流程的正常第一步，不记录；带了头但格式不合规时凭据类型记为 malformed，另记认证方案名（只认 Bearer、Basic 等常见方案，其他记为 other）与问题类型（如重复前缀 `extra_parts`、非法字符 `invalid_characters`、不支持的方案 `unsupported_scheme`），不记录头的值。日志每分钟最多 120 条。
 
-刷新时可省略 scope 使用原授权范围，也可请求其子集；越界或无效范围返回 invalid_scope，不消费 refresh。缩小后的业务权限持久化在新 access token 上，MCP 准入及最终写入分别按令牌范围校验。缩小不改写原授权，也不撤销旧 access token；新 refresh 保留原始授权范围，后续省略 scope 仍可得到原范围，因此需要持续只读时应申请只读授权。
+刷新时可省略 scope 使用原授权范围，也可请求其子集；越界或无效范围返回 invalid_scope，不消费 refresh。缩小后的业务权限持久化在新 access token 上，MCP 准入及最终写入分别按令牌范围校验。缩小不改写原授权，也不撤销旧 access token；新 refresh 保留原始授权范围，后续省略 scope 仍可得到原范围，因此需要持续只读时应申请只读授权。报告资源的 `reports:private:read` 还须同时包含 `reports:read`，缺失该基础读取的刷新组合同样返回 invalid_scope 且不消费原 refresh；旧授权无法通过刷新新增私有读，需要私有权限须重新授权并在同意页显式勾选。
 
 CIMD 尚未实现；后台没有直接创建预注册 client_id 的入口，但可将 DCR 获得的 ID 手工配置到支持静态 ID 的客户端。浏览器跨域直连（CORS）、HTTP localhost 回调、client_secret_post 及其他客户端认证方法暂不支持。网页端智能体若由云端后端发请求，通常不需要浏览器 CORS；仅浏览器直接请求的客户端暂不能连接。不宣称所有平台连接器均已兼容，也不主动抓取客户端元数据或回调地址。授权码 S256、60 秒、单次且持久化；access 最长一小时，闲置 30 天、首次授权起绝对 90 天。公开客户端（`token_endpoint_auth_method=none`，如 ChatGPT）每次刷新轮换 refresh token，旧 refresh 重放即吊销授权链；机密客户端（`client_secret_basic`，如 Google Account Linking、Claude）保持同一 refresh token 并滑动过期，避免 Google 集群在收到新 token 前复用旧 token 时被误判为重放。不会无限复用旧 token 来掩盖故障。
 
