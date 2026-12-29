@@ -10,7 +10,7 @@ import { computeConfigDigest, RUNNER_TYPES, inferOrigin } from './discussion-mod
 import { readDiscussionMaintenanceGate } from '../lib/discussion-maintenance.js';
 import { countReportBodyWords, validReportBodyMaxWords, REPORT_BODY_DEFAULT, REPORT_BODY_USER_MAX, REPORT_BODY_ADMIN_MAX } from '../lib/report-length.js';
 import { inspectMarkdownInlineImages } from '../lib/inline-images.js';
-import { validatePreResearchInput } from '../lib/pre-research.js';
+import { validatePreResearchInput, isValidStoredPreResearch } from '../lib/pre-research.js';
 
 function reportBodyLimit(value, max = REPORT_BODY_ADMIN_MAX) {
   if (!validReportBodyMaxWords(value, max)) throw new UserError(`报告正文上限须为 1000～${max} 字的整数（附录不计）`);
@@ -1395,7 +1395,10 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
       const state = readVersionState(db, r.id);
       const head = headOf(state);
       if (!head || head !== Number(versionId)) throw new UserError('报告版本已变更，请刷新后重新提交审议', 409);
-      if (versionState !== undefined && !sameVersionState(parseVersionState(versionState), state)) {
+      if (versionState !== undefined && (
+        typeof versionState !== 'string' || versionState.length === 0
+        || !sameVersionState(parseVersionState(versionState), state)
+      )) {
         throw new UserError('报告版本已变更，请刷新后重新提交审议', 409);
       }
       const v = db.get('SELECT * FROM versions WHERE id = :id', { id: head });
@@ -2191,19 +2194,7 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
       const claimPreResearch = (t) => {
         if (!['discussion', 'report_review'].includes(t.kind) || t.pre_research_mode !== 'manual') return { ok: true, value: null };
         const row = db.get('SELECT content, bytes, sha256 FROM topic_pre_research WHERE topic_id = :id', { id: t.id });
-        if (!row || typeof row.content !== 'string') return { ok: false };
-        try {
-          const validated = validatePreResearchInput(
-            { kind: t.kind, preResearchMode: 'manual', preResearchContent: row.content },
-            { allowedKinds: [t.kind] },
-          );
-          if (validated.mode !== 'manual' || validated.content !== row.content
-              || validated.bytes !== row.bytes || validated.sha256 !== row.sha256) {
-            return { ok: false };
-          }
-        } catch {
-          return { ok: false };
-        }
+        if (!row || !isValidStoredPreResearch(row.content, row.bytes, row.sha256)) return { ok: false };
         return { ok: true, value: { mode: 'manual', content: row.content, bytes: row.bytes, sha256: row.sha256 } };
       };
       const abortBrokenPreResearchTopic = (t) => {

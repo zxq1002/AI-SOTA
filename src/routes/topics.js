@@ -666,10 +666,12 @@ export function createTopicRoutes(d) {
         if (!report) return notFound(reply, req);
         const currentState = readVersionState(store.db, report.id);
         const submittedVersionState = hasField(b, 'versionState') ? b.versionState : undefined;
-        const versionExpired = submittedVersionState !== undefined
-          ? !sameVersionState(parseVersionState(submittedVersionState), currentState)
-          : headOf(currentState) !== Number(b.version);
         const submittedVersionId = Number.isSafeInteger(Number(b.version)) ? Number(b.version) : null;
+        const submittedStateMatches = typeof submittedVersionState === 'string' && submittedVersionState.length > 0
+          && sameVersionState(parseVersionState(submittedVersionState), currentState);
+        const versionExpired = submittedVersionState !== undefined
+          ? !(submittedStateMatches && headOf(currentState) === submittedVersionId)
+          : headOf(currentState) !== Number(b.version);
         const targetVersion = submittedVersionId ? store.getVersionById(submittedVersionId) : null;
         const reportedVersionId = targetVersion?.id ?? (typeof b.version === 'string' ? b.version : '');
         return sendHtml(reply, atv.reportReviewPage({

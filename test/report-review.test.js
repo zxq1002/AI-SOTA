@@ -673,17 +673,97 @@ test('再审议预研错误 400/413 直渲染：安全回显、阈值边界、�
   }), /报告版本已变更/);
   assert.deepEqual(counts(), zero);
   const updated = s.app.store.getReport(r.id);
-  for (const badState of [state, '', null, [], '{}', '{bad-json']) {
+  const updatedPage = await s.app.inject({ url, cookies: s.cookies });
+  const updatedStateString = hiddenFieldValue(updatedPage.body, 'versionState');
+  const updatedStateObject = JSON.parse(updatedStateString);
+  const beforeBadState = counts();
+  for (const badState of [state, '', null, [], {}, '{}', '{bad-json', updatedStateObject, [updatedStateObject], 1]) {
     assert.throws(() => s.app.topics.createReportReview({
       reportId: r.id, versionId: updated.current_version_id, versionState: badState,
       reportBodyMaxWords: 1000, preResearchMode: 'manual', preResearchContent: 'x',
-    }, 'test'), (e) => e instanceof UserError && e.status === 409, String(badState));
+    }, 'test'), (e) => e instanceof UserError && e.status === 409, `badState=${String(badState)}`);
   }
+  assert.deepEqual(counts(), beforeBadState);
+  // 匹配当前状态的 JSON 对象也必须按版本冲突 409 拒绝，不能经预研错误重渲染丢失 versionState 后回退旧分支。
+  await s.denied(s.app.inject({
+    method: 'POST', url, cookies: s.cookies, headers: { 'content-type': 'application/json' },
+    payload: JSON.stringify({
+      _csrf: s.csrf, version: updated.current_version_id, versionState: updatedStateObject,
+      body: '对象状态不可回退', reportBodyMaxWords: '1000', reportType: 'research',
+      preResearchMode: 'foo', preResearchContent: 'x',
+    }),
+  }), /报告版本已变更/);
+  assert.deepEqual(counts(), beforeBadState);
   const legacy = s.app.topics.createReportReview({
     reportId: r.id, versionId: updated.current_version_id, reportBodyMaxWords: 1000,
   }, 'test');
   assert.equal(legacy.status, 'queued', '未带 versionState 的旧调用仅按 versionId 校验');
   assert.equal(legacy.pre_research_mode, 'none');
+});
+
+test('再审议纠错页后暂存版本同 ID 被替换且 token 变化：旧表单提交 409 且零写入', async (t) => {
+  const s = await setup(t);
+  const r = s.seed('暂存 ID 复用报告');
+  const stage = async (label, raw) => {
+    const draft = s.app.store.createDraft({ sourceName: `暂存复用-${label}.md`, raw, actor: 'test', overrides: { target: r.id } });
+    const res = await s.post(`/admin/drafts/${draft.id}/commit`, {
+      target: r.id, title: r.title, summary: `暂存摘要 ${label}`, category: 'external', tags: '原标签', mode: 'stage',
+    });
+    assert.equal(res.statusCode, 303, res.body);
+  };
+  await stage('v2', '# 暂存 ID 复用报告\n\n> 版本：v2.4\n\n旧暂存正文 STAGED_REUSE_OLD_361。');
+  const staged1 = s.app.store.getReport(r.id);
+  const stagedId = staged1.staged_version_id;
+  assert.ok(stagedId, '存在暂存版本');
+  const url = `/admin/reports/${r.id}/review`;
+  const page1 = await s.app.inject({ url, cookies: s.cookies });
+  assert.equal(page1.statusCode, 200);
+  assert.equal(hiddenFieldValue(page1.body, 'version'), String(stagedId));
+  const oldState = hiddenFieldValue(page1.body, 'versionState');
+  const oldParsed = JSON.parse(oldState);
+  assert.equal(oldParsed.staged, stagedId);
+  assert.ok(oldParsed.token);
+
+  const counts = () => ({
+    topics: s.db.get('SELECT COUNT(*) AS n FROM topics').n,
+    pre: s.db.get('SELECT COUNT(*) AS n FROM topic_pre_research').n,
+    events: s.db.get('SELECT COUNT(*) AS n FROM topic_events').n,
+    audits: s.db.get("SELECT COUNT(*) AS n FROM audit WHERE action = 'report.review'").n,
+  });
+  const zero = counts();
+
+  // 先触发一次预研校验错误，纠错页必须保留原 version 与 versionState 隐藏字段。
+  let res = await s.post(url, {
+    version: stagedId, versionState: oldState, body: '保留纠错表单', reportBodyMaxWords: '1000',
+    reportType: 'research', preResearchMode: 'manual', preResearchContent: 'a\0b',
+  });
+  assert.equal(res.statusCode, 400);
+  assert.equal(hiddenFieldValue(res.body, 'version'), String(stagedId));
+  assert.equal(hiddenFieldValue(res.body, 'versionState'), oldState);
+  assert.deepEqual(counts(), zero);
+
+  // 丢弃暂存版本后新建的暂存版本复用同一整数 ID，但 stage_token 改变。
+  res = await s.post(`/admin/versions/${stagedId}/delete`);
+  assert.equal(res.statusCode, 303, res.body);
+  await stage('v2-new', '# 暂存 ID 复用报告\n\n> 版本：v2.4\n\n新暂存正文 STAGED_REUSE_NEW_361。');
+  const staged2 = s.app.store.getReport(r.id);
+  assert.equal(staged2.staged_version_id, stagedId, '暂存版本 ID 被 SQLite 复用');
+  const page2 = await s.app.inject({ url, cookies: s.cookies });
+  const newState = hiddenFieldValue(page2.body, 'versionState');
+  const newParsed = JSON.parse(newState);
+  assert.equal(newParsed.staged, stagedId);
+  assert.notEqual(newParsed.token, oldParsed.token, 'stage_token 必须随新暂存版本变化');
+
+  // 用旧纠错表单（旧 versionState）提交：服务层按状态冲突拒绝，不静默绑定新暂存版本。
+  const beforeReject = counts();
+  assert.deepEqual(beforeReject, zero);
+  await s.denied(s.post(url, {
+    version: stagedId, versionState: oldState, body: '纠错提交', reportBodyMaxWords: '1000',
+    reportType: 'research', preResearchMode: 'manual', preResearchContent: '合法纠错底稿',
+  }), /报告版本已变更/);
+  assert.deepEqual(counts(), beforeReject);
+  assert.equal(s.app.store.getReport(r.id).staged_version_id, stagedId);
+  assert.ok(s.db.get('SELECT content FROM versions WHERE id = :id', { id: stagedId }).content.includes('STAGED_REUSE_NEW_361'));
 });
 
 test('再审议预研生命周期：暂存版优先、冻结重排、取消新建默认 none 与删除清理', async (t) => {

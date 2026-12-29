@@ -646,6 +646,54 @@ test('报告再审议预研表单与创建：真实 URL 编码 128 KiB 边界、
   assert.ok(!logs.join('\n').includes('PRERESEARCH'));
 });
 
+test('报告再审议事务原子性：私有表或审计写入失败均整体回滚且正文不进入日志', async () => {
+  const { app, db, logs } = await makeApp();
+  const admin = await adminCookie(app);
+  const cookies = { rs_sess: admin.cookie };
+  const prepare = async (title, marker) => {
+    const report = seedReviewReport(app, title);
+    const page = await app.inject({ url: `/admin/reports/${report.id}/review`, cookies });
+    return {
+      url: `/admin/reports/${report.id}/review`,
+      payload: {
+        _csrf: admin.csrf, version: report.current_version_id, versionState: hiddenValue(page.body, 'versionState'),
+        body: '事务回滚核对', reportBodyMaxWords: '1000', reportType: 'research',
+        preResearchMode: 'manual', preResearchContent: `# ${marker}\n\n私有事务正文。\n`,
+      },
+      marker,
+    };
+  };
+
+  // 私有表写入失败：任务行随事务回滚，不写事件与审计。
+  const privateFailure = await prepare('私有写入失败再审议', 'RR_TX_PRIVATE_MARKER_361');
+  let baseline = tableCounts(db);
+  db.run("CREATE TRIGGER fail_review_pre BEFORE INSERT ON topic_pre_research BEGIN SELECT RAISE(ABORT, 'simulated review private write failure'); END");
+  let res;
+  try {
+    res = await post(app, privateFailure.url, privateFailure.payload, cookies);
+  } finally {
+    db.run('DROP TRIGGER fail_review_pre');
+  }
+  assert.equal(res.statusCode, 500);
+  assert.deepEqual(tableCounts(db), baseline);
+  assert.ok(!res.body.includes(privateFailure.marker));
+  assert.ok(!logs.join('\n').includes(privateFailure.marker));
+
+  // 审计写入失败：已写入的议题、私有记录与事件也一并回滚。
+  const auditFailure = await prepare('审计写入失败再审议', 'RR_TX_AUDIT_MARKER_361');
+  baseline = tableCounts(db);
+  db.run("CREATE TRIGGER fail_review_audit BEFORE INSERT ON audit WHEN NEW.action = 'report.review' BEGIN SELECT RAISE(ABORT, 'simulated review audit write failure'); END");
+  try {
+    res = await post(app, auditFailure.url, auditFailure.payload, cookies);
+  } finally {
+    db.run('DROP TRIGGER fail_review_audit');
+  }
+  assert.equal(res.statusCode, 500);
+  assert.deepEqual(tableCounts(db), baseline);
+  assert.ok(!res.body.includes(auditFailure.marker));
+  assert.ok(!logs.join('\n').includes(auditFailure.marker));
+});
+
 // ---------- 生命周期、重提与清理 ----------
 
 test('生命周期：manual 冻结、claim/轮询隔离、requeue 拒绝携参并保留快照', async () => {
@@ -714,6 +762,157 @@ test('生命周期：manual 冻结、claim/轮询隔离、requeue 拒绝携参�
   assert.equal(claim2.json().topic.resubmits, 0);
   assert.equal(claim2.json().topic.preResearch.sha256, sha);
   assert.equal(claim2.json().topic.preResearch.content, normalized);
+});
+
+test('双 BOM 人工预研：冻结仅去首个 BOM，领取与重领保持原正文和摘要', async () => {
+  const { app, db, sent } = await makeApp();
+  const admin = await adminCookie(app);
+  const cookies = { rs_sess: admin.cookie };
+  const raw = '\uFEFF\uFEFF# 双 BOM 预研底稿 RR_DOUBLE_BOM_361\n\n候选方案与反例。\n';
+  const expected = raw.slice(1);
+  assert.equal(expected.charCodeAt(0), 0xFEFF, '规范化只去除开头一个 BOM');
+  const bytes = Buffer.byteLength(expected, 'utf8');
+  const sha = createHash('sha256').update(expected, 'utf8').digest('hex');
+  const assertClaimPayload = (claim, id) => {
+    assert.equal(claim.topic.id, id);
+    assert.equal(claim.topic.preResearch.mode, 'manual');
+    assert.equal(claim.topic.preResearch.content, expected);
+    assert.equal(claim.topic.preResearch.bytes, bytes);
+    assert.equal(claim.topic.preResearch.sha256, sha);
+  };
+
+  // 常规讨论：审批冻结，首次领取与执行中重启重领均返回同一份带 BOM 正文和摘要。
+  const first = await createPendingDiscussion(app, db, sent, { title: '双 BOM 讨论议题', email: 'doublebom-d@example.com' });
+  let res = await approveManual(app, first.id, admin.csrf, cookies, raw);
+  assert.equal(res.statusCode, 303, res.body);
+  let privateRow = db.get('SELECT * FROM topic_pre_research WHERE topic_id = :id', { id: first.id });
+  assert.equal(privateRow.content, expected);
+  assert.equal(privateRow.bytes, bytes);
+  assert.equal(privateRow.sha256, sha);
+  const claim1 = (await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: workerHeaders })).json();
+  assertClaimPayload(claim1, first.id);
+  const claim2 = (await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: workerHeaders })).json();
+  assertClaimPayload(claim2, first.id);
+  assert.notEqual(claim2.leaseToken, claim1.leaseToken);
+  res = await post(app, `/admin/topics/${first.id}/cancel`, { _csrf: admin.csrf }, cookies);
+  assert.equal(res.statusCode, 303);
+
+  // 报告再审议：创建冻结后领取，失败重排再次领取仍一致（不因二次 BOM 规范化被判损坏）。
+  const report = seedReviewReport(app, '双 BOM 再审议报告');
+  const page = await app.inject({ url: `/admin/reports/${report.id}/review`, cookies });
+  res = await post(app, `/admin/reports/${report.id}/review`, {
+    _csrf: admin.csrf, version: report.current_version_id, versionState: hiddenValue(page.body, 'versionState'),
+    body: '核对双 BOM 底稿', reportBodyMaxWords: '1000', reportType: 'research',
+    preResearchMode: 'manual', preResearchContent: raw,
+  }, cookies);
+  assert.equal(res.statusCode, 303, res.body);
+  const topic = db.get('SELECT * FROM topics WHERE id = :id', { id: Number(res.headers.location.split('/').pop()) });
+  assert.equal(topic.pre_research_mode, 'manual');
+  privateRow = db.get('SELECT * FROM topic_pre_research WHERE topic_id = :id', { id: topic.id });
+  assert.equal(privateRow.content, expected);
+  assert.equal(privateRow.bytes, bytes);
+  assert.equal(privateRow.sha256, sha);
+  const claim3 = (await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: workerHeaders })).json();
+  assertClaimPayload(claim3, topic.id);
+  res = await app.inject({
+    method: 'POST', url: `/internal/worker/topics/${topic.id}/fail`, headers: workerHeaders,
+    payload: { message: '测试中断', generation: claim3.maintenanceGeneration, leaseToken: claim3.leaseToken },
+  });
+  assert.equal(res.statusCode, 200);
+  res = await post(app, `/admin/topics/${topic.id}/requeue`, { _csrf: admin.csrf }, cookies);
+  assert.equal(res.statusCode, 303);
+  const claim4 = (await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: workerHeaders })).json();
+  assertClaimPayload(claim4, topic.id);
+  assert.equal(claim4.topic.resubmits, 0);
+  res = await post(app, `/admin/topics/${topic.id}/cancel`, { _csrf: admin.csrf }, cookies);
+  assert.equal(res.statusCode, 303);
+});
+
+test('再审议领取 Fail-Closed：manual 私有记录缺行或摘要不一致时中断异常任务、释放租约且不阻塞后续任务', async () => {
+  const { app, db } = await makeApp();
+  const admin = await adminCookie(app);
+  const cookies = { rs_sess: admin.cookie };
+  const claimOnce = async () => {
+    const res = await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: workerHeaders });
+    assert.equal(res.statusCode, 200, res.body);
+    return { json: res.json(), body: res.body };
+  };
+  const createReview = async (title, marker) => {
+    const report = seedReviewReport(app, title);
+    const page = await app.inject({ url: `/admin/reports/${report.id}/review`, cookies });
+    const content = `# ${marker}\n\n再审议人工底稿正文。\n`;
+    const res = await post(app, `/admin/reports/${report.id}/review`, {
+      _csrf: admin.csrf, version: report.current_version_id, versionState: hiddenValue(page.body, 'versionState'),
+      body: `${title} 审议要求`, reportBodyMaxWords: '1000', reportType: 'research',
+      preResearchMode: 'manual', preResearchContent: content,
+    }, cookies);
+    assert.equal(res.statusCode, 303, res.body);
+    const id = Number(res.headers.location.split('/').pop());
+    return { id, content, topic: db.get('SELECT * FROM topics WHERE id = :id', { id }) };
+  };
+  const assertInterrupted = (id, marker) => {
+    const bad = db.get('SELECT * FROM topics WHERE id = :id', { id });
+    assert.equal(bad.status, 'failed');
+    assert.equal(db.get('SELECT COUNT(*) AS n FROM topic_execution_leases WHERE topic_id = :id', { id }).n, 0);
+    const events = db.all('SELECT message FROM topic_events WHERE topic_id = :id', { id }).map((e) => e.message || '').join('\n');
+    assert.match(events, /人工预研材料记录缺失或完整性校验失败/);
+    assert.ok(!events.includes(marker));
+  };
+
+  // 场景一：queued 中的 manual 再审议私有记录缺失，异常任务中断，同次领取返回后续健康任务。
+  const badA = await createReview('队列缺行再审议', 'RR_CLAIM_QUEUED_MISSING_361');
+  db.run('DELETE FROM topic_pre_research WHERE topic_id = :id', { id: badA.id });
+  const goodA = await createReview('队列缺行后续健康', 'RR_CLAIM_HEALTHY_A_361');
+  const claimA = await claimOnce();
+  assert.equal(claimA.json.topic.id, goodA.id);
+  assert.equal(claimA.json.topic.preResearchMode, 'manual');
+  assert.equal(claimA.json.topic.preResearch.content, goodA.content);
+  assert.ok(!claimA.body.includes('RR_CLAIM_QUEUED_MISSING_361'));
+  assertInterrupted(badA.id, 'RR_CLAIM_QUEUED_MISSING_361');
+  app.topics.cancel(goodA.id, 'admin');
+
+  // 场景二：queued 中的 manual 再审议摘要不一致，同样中断并继续领取后续任务。
+  const badB = await createReview('队列摘要错误再审议', 'RR_CLAIM_QUEUED_SHA_361');
+  db.run('UPDATE topic_pre_research SET sha256 = :sha WHERE topic_id = :id', { id: badB.id, sha: '0'.repeat(64) });
+  const goodB = await createReview('队列摘要后续健康', 'RR_CLAIM_HEALTHY_B_361');
+  const claimB = await claimOnce();
+  assert.equal(claimB.json.topic.id, goodB.id);
+  assert.equal(claimB.json.topic.preResearch.content, goodB.content);
+  assert.ok(!claimB.body.includes('RR_CLAIM_QUEUED_SHA_361'));
+  assertInterrupted(badB.id, 'RR_CLAIM_QUEUED_SHA_361');
+  app.topics.cancel(goodB.id, 'admin');
+
+  // 场景三：discussing 中的 manual 再审议重领时私有记录缺失，释放旧租约并继续领取后续任务。
+  const badC = await createReview('重领缺行再审议', 'RR_CLAIM_ACTIVE_MISSING_361');
+  const goodC = await createReview('重领缺行后续健康', 'RR_CLAIM_HEALTHY_C_361');
+  const firstC = await claimOnce();
+  assert.equal(firstC.json.topic.id, badC.id);
+  assert.equal(firstC.json.topic.preResearch.content, badC.content);
+  db.run('DELETE FROM topic_pre_research WHERE topic_id = :id', { id: badC.id });
+  const claimC = await claimOnce();
+  assert.equal(claimC.json.topic.id, goodC.id);
+  assert.equal(claimC.json.topic.preResearch.content, goodC.content);
+  assert.ok(!claimC.body.includes('RR_CLAIM_ACTIVE_MISSING_361'));
+  assertInterrupted(badC.id, 'RR_CLAIM_ACTIVE_MISSING_361');
+  const staleComplete = await app.inject({
+    method: 'POST', url: `/internal/worker/topics/${badC.id}/complete`, headers: workerHeaders,
+    payload: { markdown: '# 旧租约不应成功', generation: firstC.json.maintenanceGeneration, leaseToken: firstC.json.leaseToken },
+  });
+  assert.equal(staleComplete.statusCode, 409);
+  app.topics.cancel(goodC.id, 'admin');
+
+  // 场景四：discussing 中的 manual 再审议重领时摘要错误，同样释放租约并继续领取后续任务。
+  const badD = await createReview('重领摘要错误再审议', 'RR_CLAIM_ACTIVE_SHA_361');
+  const goodD = await createReview('重领摘要后续健康', 'RR_CLAIM_HEALTHY_D_361');
+  const firstD = await claimOnce();
+  assert.equal(firstD.json.topic.id, badD.id);
+  db.run('UPDATE topic_pre_research SET sha256 = :sha WHERE topic_id = :id', { id: badD.id, sha: '0'.repeat(64) });
+  const claimD = await claimOnce();
+  assert.equal(claimD.json.topic.id, goodD.id);
+  assert.equal(claimD.json.topic.preResearch.content, goodD.content);
+  assert.ok(!claimD.body.includes('RR_CLAIM_ACTIVE_SHA_361'));
+  assertInterrupted(badD.id, 'RR_CLAIM_ACTIVE_SHA_361');
+  app.topics.cancel(goodD.id, 'admin');
 });
 
 test('领取 Fail-Closed：manual 私有记录缺失或摘要不一致时明确中断异常议题并释放执行资格，不阻塞后续队列', async () => {
