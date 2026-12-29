@@ -1,0 +1,358 @@
+{
+  "description": "第四轮有限自动续修双端共用合成正例：正常 standard r4、protocol 2 混合兼容五席快照（主主持/质疑/核验经已登记兼容路由，顾问/第二主持为原生席位）、五席双阶段齐全、质疑席唯一明确内容类 REVISE 且其兼容映射请求名与上游模型不同、另有来自两家不同规范厂商族的有效计票赞成。archiveDigest 为合成清单摘要；configDigest 由冻结配置计算。",
+  "commit": "5b228194e990cb848513e4eb55d771062977d825",
+  "frozenConfig": {
+    "protocol": 2,
+    "configId": "r4-mixed-fixture",
+    "id": "r4-mixed-fixture",
+    "baselineId": "fixture-v2",
+    "registryRevision": "registry-v2",
+    "bindings": {
+      "binding-host": {
+        "runnerType": "claude",
+        "modelId": "deepseek-chat",
+        "effort": "high",
+        "upstreamProviderId": null,
+        "routeId": "route-deepseek-compat",
+        "routeRevision": "1",
+        "originVendor": "deepseek",
+        "modelFamily": "deepseek",
+        "canonicalOriginKey": "deepseek:deepseek",
+        "originAssurance": "approved-route"
+      },
+      "binding-primary-chair": {
+        "runnerType": "claude",
+        "modelId": "deepseek-chat",
+        "effort": "high",
+        "upstreamProviderId": null,
+        "routeId": "route-deepseek-compat",
+        "routeRevision": "1",
+        "originVendor": "deepseek",
+        "modelFamily": "deepseek",
+        "canonicalOriginKey": "deepseek:deepseek",
+        "originAssurance": "approved-route",
+        "votingPolicy": "non_voting"
+      },
+      "binding-skeptic": {
+        "runnerType": "claude",
+        "modelId": "deepseek-r1",
+        "effort": "high",
+        "upstreamProviderId": null,
+        "routeId": "route-deepseek-compat",
+        "routeRevision": "1",
+        "originVendor": "deepseek",
+        "modelFamily": "deepseek",
+        "canonicalOriginKey": "deepseek:deepseek",
+        "originAssurance": "approved-route",
+        "votingPolicy": "strong"
+      },
+      "binding-advisor": {
+        "runnerType": "agy",
+        "modelId": "gemini-3.8-flash-high",
+        "effort": "high",
+        "upstreamProviderId": null,
+        "routeId": null,
+        "routeRevision": null,
+        "originVendor": "google",
+        "modelFamily": "gemini",
+        "canonicalOriginKey": "google:gemini",
+        "originAssurance": "approved-route",
+        "votingPolicy": "ordinary_optional"
+      },
+      "binding-verifier": {
+        "runnerType": "codex",
+        "modelId": "gpt-6.1-sol",
+        "effort": "high",
+        "upstreamProviderId": null,
+        "routeId": null,
+        "routeRevision": null,
+        "originVendor": "openai",
+        "modelFamily": "gpt",
+        "canonicalOriginKey": "openai:gpt",
+        "originAssurance": "approved-route",
+        "votingPolicy": "ordinary_required"
+      },
+      "binding-secondary-chair": {
+        "runnerType": "codex",
+        "modelId": "gpt-6-sol",
+        "effort": "medium",
+        "upstreamProviderId": null,
+        "routeId": null,
+        "routeRevision": null,
+        "originVendor": "openai",
+        "modelFamily": "gpt",
+        "canonicalOriginKey": "openai:gpt",
+        "originAssurance": "approved-route",
+        "votingPolicy": "non_voting"
+      },
+      "binding-final-review": {
+        "runnerType": "codex",
+        "modelId": "gpt-6.1-sol",
+        "effort": "high",
+        "upstreamProviderId": null,
+        "routeId": null,
+        "routeRevision": null,
+        "originVendor": "openai",
+        "modelFamily": "gpt",
+        "canonicalOriginKey": "openai:gpt",
+        "originAssurance": "approved-route",
+        "votingPolicy": "non_voting"
+      }
+    },
+    "host": { "bindingRef": "binding-host" },
+    "council": {
+      "seats": [
+        { "id": "primary-chair", "role": "chair", "bindingRef": "binding-primary-chair", "canonicalOriginKey": "deepseek:deepseek", "routeId": "route-deepseek-compat", "routeRevision": "1", "votingPolicy": "non_voting" },
+        { "id": "skeptic", "role": "skeptic", "bindingRef": "binding-skeptic", "canonicalOriginKey": "deepseek:deepseek", "routeId": "route-deepseek-compat", "routeRevision": "1", "votingPolicy": "strong" },
+        { "id": "advisor", "role": "advisor", "bindingRef": "binding-advisor", "canonicalOriginKey": "google:gemini", "routeId": null, "routeRevision": null, "votingPolicy": "ordinary_optional" },
+        { "id": "verifier", "role": "verifier", "bindingRef": "binding-verifier", "canonicalOriginKey": "openai:gpt", "routeId": null, "routeRevision": null, "votingPolicy": "ordinary_required" },
+        { "id": "secondary-chair", "role": "chair", "bindingRef": "binding-secondary-chair", "canonicalOriginKey": "openai:gpt", "routeId": null, "routeRevision": null, "votingPolicy": "non_voting" }
+      ]
+    },
+    "finalReview": { "bindingRef": "binding-final-review" },
+    "policies": {
+      "pipelineRevision": "locked-policy-v1.9",
+      "diversityRevision": "diversity-v2",
+      "reviewEvidenceVersion": 2,
+      "safetyRevision": "qualified-policy-v2"
+    },
+    "engine": {
+      "discussionCommit": "5b228194e990cb848513e4eb55d771062977d825",
+      "pluginCommit": "08ea53eef884cc62551ad47f81bcf634badd2895"
+    },
+    "routes": [
+      {
+        "id": "route-deepseek-compat",
+        "version": "1",
+        "name": "DeepSeek 官方 Anthropic 兼容端点",
+        "endpoint": "https://api.deepseek.com/anthropic",
+        "credentialRef": "cred-deepseek-compat",
+        "originVendor": "deepseek",
+        "modelFamily": "deepseek",
+        "originAssurance": "approved-route",
+        "models": {
+          "claude-sonnet-5-5": { "upstreamModel": "deepseek-flash", "originVendor": "deepseek", "modelFamily": "deepseek" },
+          "claude-opus-5-5": { "upstreamModel": "deepseek-v4-pro", "originVendor": "deepseek", "modelFamily": "deepseek" },
+          "claude-3-7-sonnet-20250219": { "upstreamModel": "deepseek-flash", "originVendor": "deepseek", "modelFamily": "deepseek" },
+          "deepseek-flash": { "upstreamModel": "deepseek-flash", "originVendor": "deepseek", "modelFamily": "deepseek" },
+          "deepseek-v4-pro": { "upstreamModel": "deepseek-v4-pro", "originVendor": "deepseek", "modelFamily": "deepseek" },
+          "deepseek-chat": { "upstreamModel": "deepseek-flash", "originVendor": "deepseek", "modelFamily": "deepseek" },
+          "deepseek-reasoner": { "upstreamModel": "deepseek-v4-pro", "originVendor": "deepseek", "modelFamily": "deepseek" },
+          "deepseek-r1": { "upstreamModel": "deepseek-v4-pro", "originVendor": "deepseek", "modelFamily": "deepseek" },
+          "deepseek/deepseek-r1": { "upstreamModel": "deepseek-v4-pro", "originVendor": "deepseek", "modelFamily": "deepseek" },
+          "*": { "upstreamModel": "*", "originVendor": "deepseek", "modelFamily": "deepseek" }
+        }
+      }
+    ]
+  },
+  "attemptId": "run-0001-r4-1",
+  "archiveDigest": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+  "source": {
+    "kind": "first",
+    "eventId": null,
+    "previousFinalQueuedAt": false,
+    "reviewSource": null,
+    "finalReview": false,
+    "finalCouncilHit": false,
+    "strategySwitch": false,
+    "legacy": false
+  },
+  "evidence": {
+    "stage": "r4",
+    "stage_status": "done",
+    "entered_r4": true,
+    "blocked_before": "rev4",
+    "preparation_failed": false,
+    "delivery": {
+      "responses": true,
+      "critiques": true,
+      "revisions": false,
+      "synthesis": true,
+      "summary_parsed": true,
+      "seat_artifacts": 5
+    },
+    "verdict": {
+      "status": "completed",
+      "plugin_exit": 0,
+      "depth": "standard",
+      "complete": true,
+      "quorum_met": true,
+      "local_quorum_met": true,
+      "collected_only": false,
+      "voting_mode": null,
+      "required_delivery_met": true,
+      "passable": false,
+      "not_passable_reasons": ["强席位最终表决为异议"],
+      "problems": [],
+      "degraded_seats": [],
+      "strong_unparsed": [],
+      "voting_contract_problems": [],
+      "ordinary_objections": [],
+      "strong_objections": [
+        { "index": 1, "seat": "skeptic", "phase": "critiques", "verdict": "REVISE" }
+      ],
+      "seat_verdicts": [
+        {
+          "index": 0,
+          "seat": "chair",
+          "persona": "strategy-analyst",
+          "policy": "non_voting",
+          "canonicalOriginKey": "deepseek:deepseek",
+          "responses": "APPROVE",
+          "critiques": "APPROVE",
+          "final_phase": "critiques",
+          "final": "APPROVE"
+        },
+        {
+          "index": 1,
+          "seat": "skeptic",
+          "persona": "security-auditor",
+          "policy": "strong",
+          "canonicalOriginKey": "deepseek:deepseek",
+          "responses": "APPROVE",
+          "critiques": "REVISE",
+          "final_phase": "critiques",
+          "final": "REVISE"
+        },
+        {
+          "index": 2,
+          "seat": "advisor",
+          "persona": "context-manager",
+          "policy": "ordinary_optional",
+          "canonicalOriginKey": "google:gemini",
+          "responses": "APPROVE",
+          "critiques": "APPROVE",
+          "final_phase": "critiques",
+          "final": "APPROVE"
+        },
+        {
+          "index": 3,
+          "seat": "verifier",
+          "persona": "code-reviewer",
+          "policy": "ordinary_required",
+          "canonicalOriginKey": "openai:gpt",
+          "responses": "APPROVE",
+          "critiques": "APPROVE",
+          "final_phase": "critiques",
+          "final": "APPROVE"
+        },
+        {
+          "index": 4,
+          "seat": "chair",
+          "persona": "research-synthesizer",
+          "policy": "non_voting",
+          "canonicalOriginKey": "openai:gpt",
+          "responses": "APPROVE",
+          "critiques": "APPROVE",
+          "final_phase": "critiques",
+          "final": "APPROVE"
+        }
+      ],
+      "seat_origin_proofs": [
+        {
+          "seatId": "primary-chair",
+          "verified": true,
+          "modelVerified": true,
+          "routeId": "route-deepseek-compat",
+          "routeRevision": "1",
+          "expectedOrigin": "deepseek:deepseek",
+          "requestModel": "deepseek-chat",
+          "actualModel": "deepseek-flash",
+          "expectedModel": "deepseek-flash",
+          "requestCorrelationIds": ["pc-req-1", "pc-req-2"],
+          "responseSha256": [
+            "1111111111111111111111111111111111111111111111111111111111111111",
+            "2222222222222222222222222222222222222222222222222222222222222222"
+          ],
+          "artifactSha256": {
+            "independent-advice": "3333333333333333333333333333333333333333333333333333333333333333",
+            "cross-critique": "4444444444444444444444444444444444444444444444444444444444444444"
+          }
+        },
+        {
+          "seatId": "skeptic",
+          "verified": true,
+          "modelVerified": true,
+          "routeId": "route-deepseek-compat",
+          "routeRevision": "1",
+          "expectedOrigin": "deepseek:deepseek",
+          "requestModel": "deepseek-r1",
+          "actualModel": "deepseek-v4-pro",
+          "expectedModel": "deepseek-v4-pro",
+          "requestCorrelationIds": ["sk-req-1", "sk-req-2", "sk-req-3"],
+          "responseSha256": [
+            "5555555555555555555555555555555555555555555555555555555555555555",
+            "6666666666666666666666666666666666666666666666666666666666666666",
+            "7777777777777777777777777777777777777777777777777777777777777777"
+          ],
+          "artifactSha256": {
+            "independent-advice": "8888888888888888888888888888888888888888888888888888888888888888",
+            "cross-critique": "9999999999999999999999999999999999999999999999999999999999999999"
+          }
+        },
+        {
+          "seatId": "advisor",
+          "seat": "advisor",
+          "persona": "context-manager",
+          "expectedOrigin": "google:gemini",
+          "actualModel": "gemini-3.8-flash-high",
+          "requestCorrelationIds": [],
+          "verified": true
+        },
+        {
+          "seatId": "verifier",
+          "seat": "verifier",
+          "persona": "code-reviewer",
+          "expectedOrigin": "openai:gpt",
+          "actualModel": "gpt-6.1-sol",
+          "requestCorrelationIds": [],
+          "verified": true
+        },
+        {
+          "seatId": "secondary-chair",
+          "seat": "chair",
+          "persona": "research-synthesizer",
+          "expectedOrigin": "openai:gpt",
+          "actualModel": "gpt-6-sol",
+          "requestCorrelationIds": [],
+          "verified": true
+        }
+      ],
+      "approving_origins": 3,
+      "blocking": [
+        {
+          "ordinal": 0,
+          "seatIndex": 1,
+          "seat": "skeptic",
+          "phase": "critiques",
+          "materialRole": "report",
+          "startLine": 1,
+          "endLine": 1,
+          "quote": "abc",
+          "quoteDigest": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+          "targetDigest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "requirementSummary": "按合成正例修订报告中的可核实内容缺口",
+          "origin": "stage",
+          "verification": {
+            "quoteMatched": true,
+            "rangeValid": true,
+            "targetLocated": true,
+            "digestValid": true
+          }
+        }
+      ],
+      "counts": {
+        "seat_verdicts": 5,
+        "seat_origin_proofs": 5,
+        "strong_objections": 1,
+        "strong_unparsed": 0,
+        "ordinary_objections": 0,
+        "degraded_seats": 0,
+        "problems": 0,
+        "voting_contract_problems": 0,
+        "not_passable_reasons": 1,
+        "blocking": 1
+      }
+    }
+  }
+}
