@@ -507,7 +507,7 @@ export function defaultsV2() {
       safetyRevision: 'qualified-policy-v2',
     },
     engine: {
-      discussionCommit: 'bd6b750968d0b039b3293e9d877d5ef14a8c5639',
+      discussionCommit: '3b04180d16279dd43876c90dbd8ecb0b303207ec',
       pluginCommit: '08ea53eef884cc62551ad47f81bcf634badd2895',
     },
   };

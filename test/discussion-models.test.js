@@ -16,6 +16,7 @@ import {
   checkQuorumDiversity,
   checkModelConfig,
   inferOrigin,
+  resolveInterpretationRunners,
   defaultsV2,
   validateCompatibleRoutes,
   verifyCandidate,
@@ -1972,4 +1973,49 @@ test('智谱兼容路由只接纳显式模型并沿用来源、核验席与独�
   assert.equal(checked.bindings[checked.finalReview.bindingRef].canonicalOriginKey, 'openai:gpt');
   config.bindings['binding-verifier'].modelId = 'glm-unknown';
   assert.throws(() => checkModelConfig(config), /未包含模型|未覆盖模型/);
+});
+
+test('智谱端点漂移禁止保存及解读，设置页禁用并告警，其他路由仍可保存或重置', () => {
+  const old = process.env.CLAUDE_ROUTES_JSON;
+  const routes = loadRegisteredRoutes();
+  const frozen = defaultsV2();
+  const active = defaultsV2();
+  const id = 'route-zhipu-compat';
+  for (const b of Object.values(active.bindings)) {
+    if (b.runnerType === 'claude') Object.assign(b, { routeId: id, modelId: 'glm-5.4' });
+  }
+  const checked = checkModelConfig(active);
+  routes.find(r => r.id === id).endpoint = 'https://gateway.invalid';
+  process.env.CLAUDE_ROUTES_JSON = JSON.stringify({ routes });
+  try {
+    assert.doesNotThrow(() => checkModelConfig(frozen));
+    assert.equal(inferOrigin('claude', 'glm-5.4', null, id).assurance, 'unknown');
+    const options = resolveInterpretationRunners({
+      discussionModels: { info: () => ({ active: checked }) }, worker: { agents: { claude: '2.1' } },
+    });
+    const claude = options.find(o => o.runnerType === 'claude');
+    assert.equal(claude.enabled, false);
+    assert.match(claude.reason, /智谱官方路由端点已漂移/);
+    for (const [routeId, model] of [[id, 'glm-5.4'], ['native', 'claude-sonnet-5-5'],
+      ['route-deepseek-compat', 'deepseek-v4-pro'], ['route-opencode-compat', 'glm-5.3'], [null, null]]) {
+      const { db, models, online } = fixture();
+      try {
+        online(2);
+        const form = { protocol: 2, routeId, host_model: model, 'primary-chair_model': model, verifier_model: model };
+        if (routeId === id) {
+          assert.throws(() => models.save(form, 'admin'), /智谱官方路由端点已漂移/);
+          const info = models.info();
+          assert.equal(info.registeredRoutes.find(r => r.id === id).endpointDrifted, true);
+          const html = String(discussionModelsBlock({ ...info, active: checked }, 'csrf'));
+          assert.match(html, /value="route-zhipu-compat"\s+disabled/);
+          assert.match(html, /智谱官方路由端点已漂移，该路由已停用/);
+        } else {
+          assert.doesNotThrow(() => models.save(form, 'admin', { reset: !routeId }));
+        }
+      } finally { db.close(); }
+    }
+  } finally {
+    if (old === undefined) delete process.env.CLAUDE_ROUTES_JSON;
+    else process.env.CLAUDE_ROUTES_JSON = old;
+  }
 });

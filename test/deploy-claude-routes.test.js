@@ -39,7 +39,7 @@ for (const script of ['deploy.sh', 'discuss-setup.sh']) {
     const source = readFileSync(new URL(`../deploy/${script}`, import.meta.url), 'utf8');
     const fragment = source.match(/python3 -c '\n(import json, sys, os\ndefault_path, target_path[\s\S]*?)\n' /);
     assert.ok(fragment);
-    const python = script === 'deploy.sh' ? fragment[1].replaceAll('\\"', '"').replaceAll('\\\\', '\\') : fragment[1];
+    const python = script === 'deploy.sh' ? fragment[1].replace(/\\(["\\])/g, '$1') : fragment[1];
     const dir = mkdtempSync(join(tmpdir(), 'zhipu-merge-'));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const defaults = join(dir, 'default.json');

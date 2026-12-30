@@ -412,7 +412,8 @@ def zhipu_snapshot(route, deadline=None, cancelled=None):
     except (OSError, RouteConfigurationError):
         secret = None
     payload = fetch_zhipu_balance(secret, deadline=deadline, cancelled=cancelled)
-    if (cancelled and cancelled()) or (deadline is not None and time.monotonic() >= deadline):
+    remaining = _deadline_remaining(deadline)
+    if (cancelled and cancelled()) or (remaining is not None and remaining <= 0):
         raise Cancelled()
     return payload
 
@@ -17766,6 +17767,10 @@ class Worker:
                     isolated = run_agent(["sh", "-c", 'test -x "$HOME/.local/bin/claude"'],
                                          timeout=10, cwd="/", user=SEAT_USER)
                     config["_seatIsolation"] = isolated.returncode == 0
+                bindings = config.get("bindings") or {}
+                if isinstance(bindings, dict) and any(isinstance(b, dict) and b.get("routeId") == ZHIPU_ROUTE
+                                                      for b in bindings.values()) and not self.proxy:
+                    raise RouteConfigurationError("智谱探测需要回环代理")
                 if config.get("protocol") == 2 and self.proxy:
                     routes_by_id = {}
                     for r in load_registered_routes():
@@ -17775,7 +17780,6 @@ class Worker:
                         if isinstance(r, dict) and r.get("id") and r["id"] not in routes_by_id and r["id"] != ZHIPU_ROUTE:
                             routes_by_id[r["id"]] = r
                     models_by_route = {}
-                    bindings = config.get("bindings") or {}
                     if isinstance(bindings, dict):
                         for b in bindings.values():
                             if not isinstance(b, dict):
@@ -17789,6 +17793,8 @@ class Worker:
                     route_tokens = {}
                     for rid, allowed_models in models_by_route.items():
                         route_obj = routes_by_id.get(rid)
+                        if rid == ZHIPU_ROUTE and (not route_obj or not allowed_models):
+                            raise RouteConfigurationError("智谱路由未登记或模型为空")
                         if not route_obj:
                             continue
                         check_zhipu_route(route_obj)

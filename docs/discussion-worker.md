@@ -343,7 +343,7 @@ DISCUSS_DIR/                          讨论组项目（规约、脚本）；deb
 | 插件配置 | `.claude/octopus-providers.json`（项目专用配置） | 部署时模型用户缺少全局插件配置则以它初始化 |
 | 插件固定副本 | `.claude/octopus-pin.json`（固定的插件版本与提交）与 `scripts/octopus-pin.sh`（下载、核对并安装副本） | 部署时入口读取固定配置则以模型用户运行安装脚本，失败即中止部署；入口不读取（旧讨论组版本）时跳过，见 §5。兼容测试同样只对这类版本要求这两个文件，旧锁定仍可通过测试并部署 |
 
-**当前锁定**：讨论组提交 `bd6b750968d0b039b3293e9d877d5ef14a8c5639`，内部固定 claude-octopus `11.23.0`（`08ea53eef884cc62551ad47f81bcf634badd2895`），正式 Council 固定串行派发。五席模型绑定、模型快照、额度预检及终审按当前锁定版本的协议验收；引文核验由讨论组和插件负责，站点只按入口判定采纳，不重复核验。
+**当前锁定**：讨论组提交 `3b04180d16279dd43876c90dbd8ecb0b303207ec`，内部固定 claude-octopus `11.23.0`（`08ea53eef884cc62551ad47f81bcf634badd2895`），正式 Council 固定串行派发。五席模型绑定、模型快照、额度预检及终审按当前锁定版本的协议验收；引文核验由讨论组和插件负责，站点只按入口判定采纳，不重复核验。
 
 **路由模型映射升级（破坏性）**：随包默认路由的模型映射（`originVendor`/`modelFamily`）属于包所有；部署时的增量合并会把已登记路由的模型映射、`version` 与 `name` 同步为包内定义（`credentialRef`、额外私有模型等自定义内容保留）。`endpoint` 仅在现有值仍属于随包曾发布的官方默认端点（如 OpenCode 的 `/inference/anthropic`、`/inference/go`、`/inference/go/anthropic`）时自动升级为当前默认；自定义网关端点保留并打印“端点与随包默认不同（保留现有值，请人工确认）”告警，需要人工核对。升级后，已激活或已保存、内嵌旧路由模型快照的模型配置会被校验拒绝并隔离，active 回落到当前协议的安全基线，需要在后台重新选择路由与席位。
 
@@ -409,11 +409,13 @@ python3 /opt/ai-sota-discuss/worker.py --lock-clauses TOPIC_ID PUBLIC_ID PREVIOU
 
 新版执行器在 `/internal/worker/claim` 同时声明 `autoR4Protocol=1` 与 `r4TrackingProtocol=1`；站点响应 `topic.autoR4` 附 `trackingVersion`、当前 `originResumeEventId`/`dispatchResumeEventId`/`executionMode` 与自动周期 `autoNo`。在正常 r4 被采纳、最终门禁阻断时，执行器从调度器核验的正式归档构造 #325 `r4Attempt v1`（含冻结快照、来源、五席票源证明、交付与逐项阻塞证据），候选按白名单只携带协议判定字段，不携带综合稿/摘要；阻塞项逐项严格匹配冻结席位、阶段、角色、原文区间与修改对象，独立计算引用/目标摘要并核对所有校验条件，任何异常、冲突、越界、超限或无法无损表达的条目都拒绝整组申请，模型自填的校验布尔值、伪造摘要、席位索引与名称冲突或名称子串命中均不授权。候选先在 `STATE_DIR/r4-pending/` 私有冻结待提交载荷，再失效阶段/法定人数并经核心 `/fail` 提交（落盘成功后才消费周期结果状态）；成功回执清除待提交，响应未知保留原身份重试，409/404 停止旧执行，归档缺失、研讨不完整、`strong_unparsed` 或预算/资格不满足时不提交自动申请并回普通失败路径。r4 已通过原放行门禁但追踪归档缺失或判定不完整时仅降级为追踪缺失并保持终态确认 `unknown`，绝不抛出异常改变已通过门禁。
 
-需要上报阻塞项摘要或周期结果时，执行器复用既有 `/report`、`/fail`、`/complete` 可选字段：`strongBlockersSync` 单条严格白名单仅含稳定 ID、首/末轮次、席位、状态、关联/证据标记与计数/摘要，不含正文、引文、路径或未知字段；单批最多 24 条且不超过 24 KiB（按最坏批号/缺口开销试算，超限不抛异常而是显式留缺口），最多 10 批；自动续修候选先在 `STATE_DIR/r4-pending/` 原子冻结待提交载荷（含失效阶段清单），再持久化阶段失效与清理 quorum，重领时幂等补齐未完成失效后才提交核心 `/fail`，响应未知保留原身份重提；在有效租约内、核心 `/fail` 或 `/complete` 之前按批有序预同步，每批共享单调时钟截止与取消回调，5xx/网络失败最多重试 1 次，4xx、`active=false` 或取消立即停止剩余批次并继续核心回调（终态显式携带 `syncIncomplete` 与原因）。只有协商到 `trackingVersion` 且收到站点确认本批受理的匹配回执才推进同步水位，旧站点或写表降级保留待同步记录以便后续升级补传。`r4CycleResult` 区分 `passed`/`blocked`/`technical_failed` 与固定子原因，有效结果必须带真实正式归档（含必需席位产物、summary、verdict 与综合稿的完整清单）的 `attemptId` 与 64 位 `archiveDigest`，归档缺失、部分或读取截断不得伪造摘要；技术失败不得携带已确认尝试；兼容席位 CLI 用量须先校验必需的 `input_tokens`/`output_tokens` 等字段，缺字段不得折算为零，实际包含原生 Codex 席位却无采集记录时对应投入维度记缺失；只有收到匹配协议且完整包含并匹配 `startEventId`/`originResumeEventId`/`dispatchResumeEventId`/`autoNo`/`executionMode` 的明确受理回执才清除待补报的有效结果，旧站点或缺失受理字段时在终态 `/fail` 或 `/complete` 携带原始结果且不把未确认结果标为已确认，完成回调另带 `r4FinalConfirmation`。站点侧附表、事务隔离与后台统计由后续代码片接入。当前锁定讨论组提交 `bd6b750968d0b039b3293e9d877d5ef14a8c5639` 与 `verdict-*.json` 契约样本不变，无数据库迁移、新依赖或控制面改动。
+需要上报阻塞项摘要或周期结果时，执行器复用既有 `/report`、`/fail`、`/complete` 可选字段：`strongBlockersSync` 单条严格白名单仅含稳定 ID、首/末轮次、席位、状态、关联/证据标记与计数/摘要，不含正文、引文、路径或未知字段；单批最多 24 条且不超过 24 KiB（按最坏批号/缺口开销试算，超限不抛异常而是显式留缺口），最多 10 批；自动续修候选先在 `STATE_DIR/r4-pending/` 原子冻结待提交载荷（含失效阶段清单），再持久化阶段失效与清理 quorum，重领时幂等补齐未完成失效后才提交核心 `/fail`，响应未知保留原身份重提；在有效租约内、核心 `/fail` 或 `/complete` 之前按批有序预同步，每批共享单调时钟截止与取消回调，5xx/网络失败最多重试 1 次，4xx、`active=false` 或取消立即停止剩余批次并继续核心回调（终态显式携带 `syncIncomplete` 与原因）。只有协商到 `trackingVersion` 且收到站点确认本批受理的匹配回执才推进同步水位，旧站点或写表降级保留待同步记录以便后续升级补传。`r4CycleResult` 区分 `passed`/`blocked`/`technical_failed` 与固定子原因，有效结果必须带真实正式归档（含必需席位产物、summary、verdict 与综合稿的完整清单）的 `attemptId` 与 64 位 `archiveDigest`，归档缺失、部分或读取截断不得伪造摘要；技术失败不得携带已确认尝试；兼容席位 CLI 用量须先校验必需的 `input_tokens`/`output_tokens` 等字段，缺字段不得折算为零，实际包含原生 Codex 席位却无采集记录时对应投入维度记缺失；只有收到匹配协议且完整包含并匹配 `startEventId`/`originResumeEventId`/`dispatchResumeEventId`/`autoNo`/`executionMode` 的明确受理回执才清除待补报的有效结果，旧站点或缺失受理字段时在终态 `/fail` 或 `/complete` 携带原始结果且不把未确认结果标为已确认，完成回调另带 `r4FinalConfirmation`。站点侧附表、事务隔离与后台统计由后续代码片接入。当前锁定讨论组提交 `3b04180d16279dd43876c90dbd8ecb0b303207ec` 与 `verdict-*.json` 契约样本不变，无数据库迁移、新依赖或控制面改动。
 
 ## 智谱 Claude 兼容路由的预检与归档
 
 执行器 1.25.0 对使用智谱的阶段、手工刷新和翻译解读按账户查询官方用量。长期密钥留在调度器，Claude 通过回环短令牌调用，原生席位不复用智谱余额文件。预检只认 5 小时与周模型额度，任一窗口已用达到 80% 提示风险，达到 95% 阻断，达到 100% 视为耗尽。认证错误需要维护，限流等待重查。未知额度在讨论阶段提示风险，在翻译解读中拒绝放行。
+
+按方案 §4.3.3，代理只透传认证码 1001 和已确认的额度业务码。1305、1309、1311 属于过载或套餐错误，不在该白名单内，代理只返回固定错误分类。原生 OpenCode 仍按其独立诊断分类。
 
 阶段记录位于 `sota/usage/<tag>/host.json` 的 `claude_usage`。净变化以百分点计，属于同期账号变化。缺失、用量下降、重置时间变化超过 60 秒或窗口不可比时不计算净值。
 

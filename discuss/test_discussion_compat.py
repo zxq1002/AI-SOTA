@@ -80,6 +80,7 @@ print(json.dumps({"depth": depth[0], "execution": {"mode": "multi-provider"}, "c
 
 FAKE_CLI = r'''#!/usr/bin/env python3
 import json, os, sys
+assert "ZHIPU_BALANCE_FILE" not in os.environ and not any(k.startswith("ROUTE_SECRET_") for k in os.environ)
 name = os.path.basename(sys.argv[0])
 if os.environ.get("FAKE_CALL_LOG"):
     open(os.environ["FAKE_CALL_LOG"], "a").write(name + " " + " ".join(sys.argv[1:]) + "\n")
@@ -156,6 +157,7 @@ INVALID_PROVIDER_ARGS = (["--providers", ""], ["--providers", "claude,claude"], 
 # 调用约定 v1.1 的读取命令为 awk 'NR>=<起> && NR<=<止> {printf "%6d\t%s\n", NR, $0} NR><止> {exit}' <文件>，文件是最后一个参数
 FAKE_REVIEW_CODEX = r'''#!/usr/bin/env python3
 import json, os, shlex, subprocess, sys, time
+assert "ZHIPU_BALANCE_FILE" not in os.environ and not any(k.startswith("ROUTE_SECRET_") for k in os.environ)
 args = sys.argv[1:]
 json.dump({"argv": args, "cwd": os.getcwd(), "stdin": sys.stdin.read()}, open(os.environ["COMPAT_REVIEW_LOG"], "w"))
 mode = os.environ.get("COMPAT_REVIEW_MODE", "read")
@@ -421,7 +423,7 @@ class Sandbox:
         log = self.base / f"{scenario}-codex.json"
         topic = {"id": 1, "publicId": "compat", "title": "兼容测试", "body": "说明"}
         env = {"PATH": f"{self.base / 'review-bin'}{os.pathsep}{os.environ['PATH']}", "COMPAT_REVIEW_MODE": mode,
-               "COMPAT_REVIEW_LOG": str(log)}
+               "COMPAT_REVIEW_LOG": str(log), "ZHIPU_BALANCE_FILE": "private", "ROUTE_SECRET_TEST": "synthetic"}
         if reply:
             env["COMPAT_REVIEW_REPLY"] = reply
         with patch.object(worker, "HOME", home), patch.object(worker, "STATE_DIR", state), patch.object(worker, "AGENT_USER", ""), \
@@ -1156,6 +1158,7 @@ class LiveDiscussionGroup(unittest.TestCase):
             cli.write_text(
                 '#!/usr/bin/env python3\n'
                 'import json, os, sys\n'
+                'assert "ZHIPU_BALANCE_FILE" not in os.environ and not any(k.startswith("ROUTE_SECRET_") for k in os.environ)\n'
                 'if "--version" in sys.argv: print("opencode v2.0.31", file=sys.stderr); sys.exit(0)\n'
                 'assert "--standalone" in sys.argv and "--model" in sys.argv\n'
                 'assert sys.argv[sys.argv.index("--model") + 1] == "zhipuai-coding-plan/glm-5.4", sys.argv\n'
@@ -1166,7 +1169,7 @@ class LiveDiscussionGroup(unittest.TestCase):
             if shutil.which("jq"):
                 (bin_dir / "jq").symlink_to(shutil.which("jq"))
             env = {**self.box.env, "PATH": search_path, "HOME": str(wd), "CLAUDE_CONFIG_DIR": str(wd)}
-            with patch.dict(os.environ, env, clear=True), \
+            with patch.dict(os.environ, dict(env, ZHIPU_BALANCE_FILE="private", ROUTE_SECRET_TEST="synthetic"), clear=True), \
                  patch.object(worker, "HOME", self.box.root), patch.object(worker, "AGENT_USER", ""):
                 w.run_interpretation_preflight(wd, binding)
             raw = json.loads((wd / "sota" / "interp-preflight.json").read_text(encoding="utf-8"))
@@ -1475,6 +1478,20 @@ class LiveDiscussionGroup(unittest.TestCase):
                 w.clear_zhipu_balance()
                 self.assertFalse(active.exists())
                 self.assertEqual(requests, [("/quota", "Bearer synthetic-363")] * 3)
+
+                run = worker.run_agent
+                def altered_verdict(*args, **kwargs):
+                    response = run(*args, **kwargs)
+                    verdict = wd / "sota/preflight.json"
+                    raw = verdict.read_text()
+                    self.assertIn("32.5%", raw)
+                    verdict.write_text(raw.replace("32.5%", "12.5%"))
+                    return response
+
+                with patch.object(worker, "run_agent", side_effect=altered_verdict):
+                    with self.assertRaisesRegex(RuntimeError, "退出码 3"):
+                        w.run_preflight(wd, "draft", manual=manual)
+                self.assertFalse(list(wd.rglob("*zhipu-balance*.json")))
 
     def test_interpretation_compat_uses_only_frozen_account(self):
         runner = {"runnerType": "claude", "modelId": "deepseek-v4-pro", "routeRevision": "1",

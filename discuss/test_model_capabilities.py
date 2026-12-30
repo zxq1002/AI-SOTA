@@ -697,7 +697,8 @@ class SnapshotTests(unittest.TestCase):
                 'baseUrl': 'http://127.0.0.1:43210',
                 'tokens': {'route-custom-gw': 'short-lived-proxy-token-xyz'},
             })
-            with patch.dict('os.environ', {'CLAUDE_ROUTES_SECRETS_FILE': str(secret_file)}, clear=False), \
+            with patch.dict('os.environ', {'CLAUDE_ROUTES_SECRETS_FILE': str(secret_file),
+                                           'ANTHROPIC_AUTH_TOKEN': 'sentinel', 'CLAUDE_ROUTES_JSON': 'sentinel'}), \
                  patch('os.geteuid', return_value=99999), \
                  patch.object(cap, 'command', return_value=(0, '{"type":"result","is_error":false,"result":"MODEL_OK"}')) as cmd_proxy:
                 res_with_proxy = {r['id']: r for r in cap.validate(v2_cfg_with_proxy, info, '/')}
@@ -708,6 +709,8 @@ class SnapshotTests(unittest.TestCase):
                 self.assertEqual(res_with_proxy['verifier']['method'], 'probe')
                 called_args = cmd_proxy.call_args.args[0]
                 called_env = cmd_proxy.call_args.kwargs.get('env') or {}
+                self.assertNotIn('ANTHROPIC_AUTH_TOKEN', called_env)
+                self.assertNotIn('CLAUDE_ROUTES_JSON', called_env)
                 self.assertEqual(called_env.get('ANTHROPIC_BASE_URL'), 'http://127.0.0.1:43210')
                 self.assertEqual(called_env.get('ANTHROPIC_API_KEY'), 'short-lived-proxy-token-xyz')
                 # 经回环代理探测时保持绑定请求模型名（由代理侧负责改写为 upstreamModel 并注入长期密钥）

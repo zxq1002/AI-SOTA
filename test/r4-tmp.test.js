@@ -18,7 +18,7 @@ test('DISCUSS_AUTO_R4_TOPICS 解析：空白关闭、去空白、去重与非法
 
 test('r4-auto-revision 合成正例样本结构与摘要格式自洽', () => {
   const fx = JSON.parse(readFileSync(new URL('./fixtures/r4-auto-revision.json', import.meta.url), 'utf8'));
-  assert.equal(fx.commit, 'bd6b750968d0b039b3293e9d877d5ef14a8c5639');
+  assert.equal(fx.commit, '3b04180d16279dd43876c90dbd8ecb0b303207ec');
   assert.equal(fx.frozenConfig.protocol, 2);
   assert.equal(fx.frozenConfig.council.seats.length, 5);
   assert.ok(fx.frozenConfig.council.seats.some((s) => s.routeId === 'route-deepseek-compat'));
