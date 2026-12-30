@@ -16,9 +16,9 @@ Relates to #369
 
 ### 1.2 可量化成功标准
 
-- **只读 SSH 瞬时断连可恢复**：发布验收链路中纳入范围的全部只读 SSH 检查遇到退出码 `255` 且 stderr 匹配瞬时传输错误时，按明确上限重试（默认最多 4 次尝试，即首次 + 3 次重试，退避 `2s / 4s / 6s`，总退避 12 秒，覆盖实测 6 秒限流窗口且满足 `verify-deploy-issues.mjs` 对 `verify-release` 的 90 秒超时预算）；传输恢复后验收通过，超过上限仍 Fail-Closed 保持维护。
-- **验收握手收敛**：`verify_running_image` 由 3 次独立 `rsh` 合并为 1 次只读远端命令（握手次数减少 2/3），保留镜像 ID 格式、revision 与容器健康三项强校验，并原样暴露 SSH 退出码 `255`。
-- **永久错误与业务失败零重试**：`Permission denied`、`Host key verification failed` 等永久 SSH 错误、未知 stderr 的 `255`、镜像 revision 不符、容器非 `healthy`、`/healthz` 失败、worker 版本/锁定提交/心跳起点/状态不满足及维护归属变化均执行 0 次重试，立即 Fail-Closed。
+- **只读 SSH 瞬时断连可恢复**：发布验收链路中纳入范围的全部只读 SSH 检查遇到退出码 `255` 且 stderr 匹配瞬时传输错误时，按明确上限重试（默认最多 4 次尝试，即首次 + 3 次重试，退避 `2s / 4s / 6s`，总退避 12 秒，覆盖实测 6 秒限流窗口）；传输恢复后验收通过，超过上限仍 Fail-Closed 保持维护。同时，`verify_accepted_release`（`verify-release`）设立 **70 秒整体时间预算**（自 `detect_remote` 前起算，计入探测、连接/命令耗时、退避与 HTTP 检查，距控制面 90 秒硬超时保留 20 秒余量），预算不足以完成退避与单次连接尝试（`delay + 10s`）或步间预算耗尽时立即停止并输出明确分类错误，不拖到 90 秒被外层强杀；`verify_owned_release_health` 无此 70 秒跨步上限（仅受单次调用重试上限与既有就绪窗口约束）。
+- **验收握手收敛**：`verify_running_image` 由 3 次独立 `rsh` 合并为 1 次只读远端命令（握手次数减少 2/3），三条 `inspect` 均沿用 `detect_remote` 探测出的 `$DOCKER`（兼容直接 `docker` 与 `sudo -n docker`）且远端使用纯 POSIX `sh` 语法（兼容 `/bin/sh` / `dash`），保留镜像 ID 格式、revision 与容器健康三项强校验，并原样暴露 SSH 退出码 `255`。
+- **永久错误与业务失败零重试**：拆清三层边界——(a) 永久 SSH 错误（如 `Permission denied`、`Host key verification failed`）、未知 stderr 的 `255` 与全部非 `255` 业务/控制失败均执行 **0 次 SSH 传输重试**；(b) 单次验收检查（首次/最终 `verify_running_image`、最终 `release_http_health`、`release_db check` 及 `verify_accepted_release` 全部检查含 `worker-live`）遇非 `255` 业务失败**立即 Fail-Closed**；(c) 仅 `verify_owned_release_health` 既有启动就绪轮询（`seq 1 18`、间隔 5 秒）对 `systemctl is-active` 非 `255` 与 `release_db worker` 非控制闸门异常的退出码 `1` 继续有界等待，遇归属/维护状态异常立即中止，窗口耗尽仍无合格 `idle` 心跳则 Fail-Closed 保持维护，任何不合格心跳均不放行。
 - **写操作与排除项零重试**：所有写操作/变更命令、`detect_remote` 与 `finish_owned_release`（含 `release_db release` 和 `accepted-baseline`）在注入 SSH 失败时仅执行 1 次，绝不自动重试。
 - **就绪心跳即时上报**：`discuss/worker.py` 在默认 `HEARTBEAT_SEC=60` 下，完成启动检查从 `starting`/`blocked` 切入 `idle`（含冷启动恰有待办模型校验任务的边界）后通过单线程 `threading.Event` 唤醒心跳线程，数秒内（远低于 60 秒）发出合格 `idle` 心跳；保持单写者无并发乱序，不产生心跳风暴。
 - **失败阶段与文案可区分**：SSH 传输层失败、永久 SSH 失败、维护归属变化、镜像/容器健康不符、`/healthz` 失败与执行器心跳不满足的日志与错误文案清晰可区分；最终独立镜像/健康核验失败时 `stage` 输出为 `health`，`report-deploy-failure` 回写「人工发布未完成：站点验收」。
@@ -48,6 +48,7 @@ Relates to #369
   - 启用 `set -euo pipefail`；`rsh()` 封装 `ssh "${SSH_OPTS[@]}" "$DEPLOY_HOST" "$@"`，`SSH_OPTS` 固定包含 `-o ConnectTimeout=10 -o ServerAliveInterval=30 -o BatchMode=yes` 及可选端口/私钥。
   - **关键实现约束 1（`warn` 输出流）**：`warn()` 当前写入 `stdout` 而非 `stderr`（第 62 行），在 `$(...)` 命令替换内调用会污染捕获输出。新增重试辅助函数记录重试提示时必须直接写往 `stderr`。
   - **关键实现约束 2（全局 `EXIT` trap）**：`prepare_discuss_repo()` 注册了全局 `trap 'rm -rf "$DISCUSS_EXPORT"' EXIT`（第 803 行）；重试辅助函数内部使用临时文件捕获 stdout/stderr 时，必须显式删除临时文件，严禁注册 `trap ... EXIT` 覆盖既有清理钩子。
+  - **关键实现约束 3（`$DOCKER` 探测与远端 POSIX `sh` 语法）**：`detect_remote()` 根据权限将 `DOCKER` 设为 `"docker"`、`"sudo -n docker"` 或 `""`。合并后的 `verify_running_image` 必须沿用 `$DOCKER` 并在为空时以非 `255` 退出码 `1` 立即失败；远端命令须使用纯 POSIX `sh` 语法（禁止 `[[ ... ]]` 等 bash 扩展），确保目标机默认 `/bin/sh`（如 Ubuntu `dash`）可执行。
   - **调用兼容**：`deploy/deploy.sh` 第 1138、1152 行在建立维护前后直接调用 `running_image_revision` 核对切换前镜像提交，本次必须保留该函数的既有签名与返回契约，避免扩大 `deploy.sh` 改动面。
 - **`deploy/release-guard.sh`**：
   - `release_db()` 在函数体内通过 `< "$ROOT/scripts/ci/deployment-release.mjs"` 将脚本注入远端容器 stdin；因此重试单位必须是完整的只读调用，每次尝试重新调用函数以重新打开 stdin 重定向。
@@ -55,8 +56,8 @@ Relates to #369
   - 现有 `verify_owned_release_health()` 中，执行器验收循环（`seq 1 18`，间隔 5 秒）遇到 `systemctl is-active` 或 `release_db worker` 的 SSH `255` 时会被 `if ...; then break; fi` 静默当作「尚未就绪」而空等 18 轮并误报心跳失败；`release_db check` 遇到 SSH `255` 会直接误报「执行器验收期间维护归属已变化」。
   - `release_stage()` 通过 `printf 'stage=%s\n' "$1" >> "$GITHUB_OUTPUT"` 追加阶段，GitHub Actions 按后写覆盖前写读取最终 `stage`。
 - **控制面约束（只读对照，本次不修改）**：
-  - `scripts/ci/verify-deploy-issues.mjs` 调用 `bash deploy/deploy.sh verify-release` 时设置 `timeout: 90_000`（90 秒）。重试退避上限必须为最坏情况的只读验收链留足时间余量，避免触发外层强杀。
-  - `scripts/ci/deployment-release.mjs` 中 `checkWorker()` 要求 `at > after`、`0 <= Date.now() - at <= 120_000`、`version === workerVersion`、`state === 'idle'`（`worker-live` 允许 `idle`/`running`/`waiting`/`checking`）、`discussion.commit === pinned`、`discussion.pinned === pinned`、`discussion.verified === true`；写操作 `acquire` / `release` 在 `BEGIN IMMEDIATE` 事务内原子校验 `owns(gate)`。
+  - `scripts/ci/verify-deploy-issues.mjs` 调用 `bash deploy/deploy.sh verify-release` 时设置 `timeout: 90_000`（90 秒）。`deploy/deploy.sh` 设置 `ConnectTimeout=10`，单次只读调用若连续 3 次连接超时再恢复，仅失败连接与退避就耗时 `3×10 + 12 = 42` 秒，两处调用即可达 84 秒，未计 `detect_remote`、成功命令与 10 秒超时的 `release_http_health`，因此必须为 `verify-release` 引入计入实际耗时的整体时间预算。
+  - `scripts/ci/deployment-release.mjs` 中 `checkWorker()` 要求 `at > after`、`0 <= Date.now() - at <= 120_000`、`version === workerVersion`、`state === 'idle'`（`worker-live` 允许 `idle`/`running`/`waiting`/`checking`）、`discussion.commit === pinned`、`discussion.pinned === pinned`、`discussion.verified === true`；写操作 `acquire` / `release` 在 `BEGIN IMMEDIATE` 事务内原子校验 `owns(gate)`。第 55–64、99–108、146 行将 `owns(gate)`/`guard()`/`idle()` 与 `checkWorker()` 的全部校验失败统一以退出码 `1` 返回，且 `checkWorker()` 将尚未收到新心跳、`starting`/`blocked`、版本不符、锁定提交或 `verified` 不符收敛为同一条报错文案（`尚无本次发布后的就绪心跳，或执行器版本与讨论组锁定提交不一致`）；在不修改控制面的前提下，外层无法仅凭退出码区分「冷启动未就绪」与「版本/锁定提交持续不符」。
   - `scripts/ci/deploy-failure.mjs` 已定义 `DEPLOY_FAILURE_STAGES.health = '站点验收'`、`worker = '执行器验收'`，无需修改。
 - **`discuss/worker.py` 与站点心跳接口**：
   - 当前 `VERSION = "1.25.0"`，`HEARTBEAT_SEC = int(os.environ.get("WORKER_HEARTBEAT_SEC", "60"))`。
@@ -92,15 +93,16 @@ Relates to #369
 | 调用点 / 函数 | 具体操作 | 是否带 stdin | 是否重试 | 退出码 `255` 处置 | 非 `255` 非零处置 |
 |---|---|---|---|---|---|
 | `verify_owned_release_health` | 首次 `verify_running_image` | 否 | 是（仅瞬时 `255`） | 重试耗尽或永久错误立即 `die`（SSH 失败） | 立即 `die`（镜像/健康不符） |
+| `verify_owned_release_health` | 首次 `release_http_health`（本地 Node fetch） | 否 | 否 | 不适用 | 沿用既有 5 次启动探测，耗尽立即 `die`（站点 `/healthz` 失败） |
 | `verify_owned_release_health` | `release_db check` | 是 | 是（仅瞬时 `255`） | 重试耗尽或永久错误立即 `die`（SSH 失败，不误报归属变化） | 立即 `die`（维护归属已变化） |
 | `verify_owned_release_health` | `rsh 'systemctl is-active --quiet ai-sota-discuss.service'` | 否 | 是（仅瞬时 `255`） | 重试耗尽或永久错误立即 `die`（SSH 失败，不空等 18 轮） | 视为尚未活跃，按既有 `seq 1 18` 继续等待 |
-| `verify_owned_release_health` | `release_db worker <after> <ver> <pinned>` | 是 | 是（仅瞬时 `255`） | 重试耗尽或永久错误立即 `die`（SSH 失败，不空等 18 轮） | 视为尚无合格心跳，按既有 `seq 1 18` 继续等待 |
+| `verify_owned_release_health` | `release_db worker <after> <ver> <pinned>` | 是 | 是（仅瞬时 `255`） | 重试耗尽或永久错误立即 `die`（SSH 失败，不空等 18 轮） | 0 次 SSH 重试；stderr 命中维护归属/维护状态/在途议题异常立即 `die`；其余 `checkWorker` 统一退出码 `1` 保守交由既有 `seq 1 18` 继续观测，耗尽后 Fail-Closed `die` 保持维护（绝不放行） |
 | `verify_owned_release_health` | 最终 `verify_running_image` | 否 | 是（仅瞬时 `255`） | `stage=health`，立即 `die`（SSH 失败） | `stage=health`，立即 `die`（镜像/健康不符） |
 | `verify_owned_release_health` | 最终 `release_http_health`（本地 Node fetch） | 否 | 否 | 不适用 | `stage=health`，立即 `die`（站点 `/healthz` 失败） |
 | `verify_accepted_release` | `verify_running_image` | 否 | 是（仅瞬时 `255`） | 立即 `die`（SSH 失败） | 立即 `die`（镜像/健康不符） |
 | `verify_accepted_release` | `release_db accepted` | 是 | 是（仅瞬时 `255`） | 立即 `die`（SSH 失败） | 立即 `die`（验收记录无法确认） |
 | `verify_accepted_release` | `rsh 'systemctl is-active --quiet ai-sota-discuss.service'` | 否 | 是（仅瞬时 `255`） | 立即 `die`（SSH 失败） | 立即 `die`（执行器服务不活跃） |
-| `verify_accepted_release` | `release_db worker-live 0 <ver> <pinned>` | 是 | 是（仅瞬时 `255`） | 立即 `die`（SSH 失败） | 立即 `die`（执行器心跳不满足） |
+| `verify_accepted_release` | `release_db worker-live 0 <ver> <pinned>` | 是 | 是（仅瞬时 `255`） | 立即 `die`（SSH 失败） | 0 次 SSH 重试，无外层轮询，立即 `die`（执行器心跳不满足） |
 | `finish_owned_release` | `release_db release` / `release_db accepted-baseline` | 是 | **否** | 写操作立即 `die`；基线维持既有告警置空降级 | 同左 |
 | `detect_remote` | 远端探测 | 否 | **否** | 保持既有行为 | 保持既有行为 |
 | 所有写/变更操作 | `acquire`、`backup`、`cp`/`mv`、`docker tag`、`compose up`、`releases` 追加等 | 按需 | **否** | 立即失败 | 立即失败 |
@@ -113,10 +115,21 @@ Relates to #369
 2. **未命中永久性 SSH 错误排除列表**（大小写不敏感匹配 stderr）：`Permission denied`、`Host key verification failed`、`REMOTE HOST IDENTIFICATION HAS CHANGED`、`Authentication failed`、`Too many authentication failures`、`Unable to negotiate`、`Bad configuration option`。命中任意一项立即返回 `255`，0 次重试。
 3. **命中瞬时传输错误白名单**（大小写不敏感匹配 stderr）：`kex_exchange_identification`、`Connection reset by`、`Connection closed by`、`Connection timed out`、`Broken pipe`。未命中白名单（包括空 stderr 或未知错误）时按 Fail-Closed 处理，立即返回 `255`，0 次重试。
 
+#### 单次业务判定、既有就绪轮询与 SSH 重试的三层边界
+
+三层职责正交、互不越界：
+
+1. **底层 SSH 传输重试层**：只处理命中双门禁的瞬时 `255`，对任何非 `255`（含退出码 `1`）和永久/未知 `255` 一律 0 次重试，原样透传退出码与 stderr。
+2. **单次验收判定层**：`verify_running_image`（首次/最终/事后）、最终 `release_http_health`、`release_db check` 及 `verify_accepted_release` 全链路（含 `release_db worker-live`）均无外层轮询，任何业务/状态失败立即 `die`。
+3. **既有就绪轮询层（仅 `verify_owned_release_health` 的 `seq 1 18`）**：每轮先 `release_db check`（非 `255` 立即 `die` 停止验收）；再查 `systemctl is-active`（非 `255` 视为尚未活跃继续等）；最后查 `release_db worker`——由于控制面 `scripts/ci/deployment-release.mjs` 保持不变且将全部失败统一返回退出码 `1`，采取保守分层策略：若 `release_db worker` 的 stderr 明确命中维护控制状态异常（`维护归属或代次已变化` / `现有维护状态无法确认` / `仍有正在讨论的议题`），立即 `die` 终止验收；其余不可区分的退出码 `1`（覆盖正常冷启动 `starting`/`blocked` 与持续版本/锁定提交不符）不做 SSH 重试，交由既有 18 轮有界窗口继续观测，若持续不合格则在窗口耗尽后 Fail-Closed `die` 保持维护并输出末次 stderr 摘要。确保归属变化即时停止、正常冷启动不被误杀、且任何不合格心跳绝不被放行。
+
 #### 重试边界与不变量
 
 - **重试单位与 stdin 语义**：辅助函数接收完整的只读命令及参数（例如 `rsh ...` 或 `release_db check`），每次尝试重新执行该命令。`release_db` 的 `< "$ROOT/scripts/ci/deployment-release.mjs"` 输入重定向位于函数体内，随每次尝试重新打开文件并送入远端，不在 `rsh` 内部缓存或重放 stdin。
-- **有界上限与退避**：默认最多 4 次尝试（首次 + 3 次重试），重试间隔依次为 `2s`、`4s`、`6s`（累计退避 12 秒）。该值覆盖故障实测的 6 秒 `MaxStartups` 限流窗口，且即便 `verify_accepted_release` 中 4 个只读调用遇瞬时故障也能在 `verify-deploy-issues.mjs` 的 90 秒硬超时内完成有界重试或明确报错。
+- **有界上限与退避**：单次只读调用默认最多 4 次尝试（首次 + 3 次重试），重试间隔依次为 `2s`、`4s`、`6s`（累计退避 12 秒），覆盖故障实测的 6 秒 `MaxStartups` 限流窗口。
+- **`verify-release` 整体时间预算（70 秒）**：仅作用于 `verify_accepted_release`（不限制 `verify_owned_release_health` 的 85 秒执行器就绪窗口）。在 `verify_accepted_release` 入口、`detect_remote` 执行前记录起始时刻，设定整体截止时间 `deadline = start + 70s`（相对 `verify-deploy-issues.mjs` 的 90 秒硬超时保留 20 秒安全余量，覆盖脚本启动、`RELEASE_URL` 解析与至多一次 10 秒 `ConnectTimeout` 或 10 秒 `/healthz` 超时），全程计入 `detect_remote`、每次 SSH 连接/命令执行、退避与 `release_http_health` 耗时：
+  - **重试前预算闸门**：准备执行退避 `delay` 并发起下一次重试前，计算剩余预算 `rem = deadline - now`；仅当 `rem >= delay + 10`（10 秒对应 `ConnectTimeout=10` 单次连接保留量）时才继续退避重试；不足时不 sleep、不再发起新尝试，立即返回 `255` 并输出「SSH 瞬时传输失败且 `verify-release` 时间预算不足，停止重试」及原始 stderr 摘要。
+  - **步间预算闸门**：在 `verify_accepted_release` 进入每个后续检查步骤（`verify_running_image`、`release_http_health`、`release_db accepted`、`systemctl is-active`、`release_db worker-live`）首次尝试前校验 `rem > 0`；若 `rem <= 0`，不再发起新连接，直接 `die` 并输出「`verify-release` 整体时间预算耗尽」明确失败信息。
 - **禁止隐式额外握手**：低层只读重试辅助函数本身只做退避等待，**绝不在重试间隔中额外插入 `release_db check`**，既避免限流窗口内加倍 SSH 握手，也避免在 `verify_accepted_release`（维护已解除、`gate.mode === 'normal'`）中触发误报错。`verify_owned_release_health` 外层循环既有的 `release_db check` 继续享受只读重试，最终解锁仍由 `release_db release` 的 SQLite `BEGIN IMMEDIATE` 原子校验 `owns(gate)` 兜底。
 - **输出流与退出码隔离**：重试辅助函数捕获子调用的 `stderr` 用于分类；成功后仅透传原始 `stdout` 与退出码 `0`；重试提示直接写入 `stderr`（不调用输出到 `stdout` 的 `warn()`）；失败时透传原 `stderr` 与真实退出码（特别是 `255`），避免与 `$(...)` 命令替换产生污染，也避免注册任何 `trap ... EXIT` 覆盖 `deploy.sh` 的导出目录清理。
 
@@ -124,15 +137,16 @@ Relates to #369
 
 现实现的 3 次独立 `rsh` 合并为 **1 次只读远端 shell 命令**：
 
-```bash
-# 概念契约：远端单次采集三项状态，业务失败显式返回 1（不占用 SSH 退出码 255）
-img=$(docker inspect --type container --format '{{.Image}}' ai-report-site) || exit 1
-[[ "$img" == sha256:* ]] || { printf '%s\n' "$img"; exit 1; }
-rev=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$img") || exit 1
-health=$(docker inspect --type container --format '{{.State.Health.Status}}' ai-report-site) || exit 1
+```sh
+# 概念契约：本地先校验 [ -n "$DOCKER" ]，再将 $DOCKER（docker 或 sudo -n docker）展开入远端单次 POSIX sh 命令
+img=$($DOCKER inspect --type container --format '{{.Image}}' ai-report-site) || exit 1
+case "$img" in sha256:*) ;; *) exit 1 ;; esac
+rev=$($DOCKER image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$img") || exit 1
+health=$($DOCKER inspect --type container --format '{{.State.Health.Status}}' ai-report-site) || exit 1
 printf '%s\n%s\n%s\n' "$img" "$rev" "$health"
 ```
 
+- **权限与远端 shell 兼容**：本地调用前须校验 `[ -n "${DOCKER:-}" ]`（`verify_accepted_release` 在 `detect_remote` 后同样校验），`$DOCKER` 为空时以退出码 `1` 立即失败（0 次重试）；三条 `inspect` 统一复用 `$DOCKER`（适配无直接 Docker 权限、依赖 `sudo -n docker` 的部署账号）；远端命令仅使用 POSIX `sh` 语法，不依赖远端默认 shell 为 `bash`。
 - **本地强校验不变**：重试辅助函数成功返回后，本地按换行解析（拒绝空输出、额外行或截断），逐项校验：镜像 ID 严格匹配 `^sha256:[0-9a-f]{64}$`、revision 严格等于 `$RELEASE_SHA`、健康状态严格等于 `healthy`。任一不满足时输出具体不符项并返回 `1`（不重试）。
 - **退出码透明**：只有 SSH 传输失败返回 `255` 进入有界重试；远端 Docker 命令失败（如容器不存在）显式返回 `1`，与 SSH 故障清晰区分。
 - **兼容保留**：`running_image_revision()` 保持现有实现与契约，继续服务 `deploy/deploy.sh` 切换前镜像核对。
@@ -173,8 +187,8 @@ printf '%s\n%s\n%s\n' "$img" "$rev" "$health"
 
 | # | Issue 验收条件 | 验证方式与测试文件 | 核心断言要点 |
 |---|---|---|---|
-| 1 | `verify_owned_release_health` 与 `verify_accepted_release` 只读调用遇瞬时 `255` 按上限重试（含带 stdin 的 `release_db`），恢复后通过，超限保持维护；`verify_running_image` 合并为单次远端命令且三项校验不放松 | CI 自动：`test/deployment-release.test.js` | 前 N 次 `255` + 瞬时 stderr 后恢复通过；超限后精确执行 4 次失败并保持维护；带 stdin 的 `release_db` 每次重读完整脚本；`verify_running_image` 成功仅调 1 次 `rsh`，镜像 ID/revision/health 任一不符立即失败 |
-| 2 | 永久 SSH 错误、业务/健康/心跳/归属失败立即失败，不重试、不放行 | CI 自动：`test/deployment-release.test.js` | `Permission denied`、`Host key verification failed`、空/未知 stderr `255`、revision 不符、`unhealthy`、`/healthz` 非 200/`ok=false`、worker 版本/锁定提交/起点/状态不符、归属变化均 0 次重试立即失败 |
+| 1 | `verify_owned_release_health` 与 `verify_accepted_release` 只读调用遇瞬时 `255` 按上限重试（含带 stdin 的 `release_db`），恢复后通过，超限保持维护；`verify_running_image` 合并为单次远端命令且三项校验不放松 | CI 自动：`test/deployment-release.test.js` | 前 N 次 `255` + 瞬时 stderr 后恢复通过；超限后精确执行 4 次失败并保持维护；带 stdin 的 `release_db` 每次重读完整脚本；`verify_running_image` 成功仅调 1 次 `rsh`，仅 `sudo -n docker` 可用时在 POSIX `/bin/sh` 下单次握手成功，`DOCKER=""` 零重试失败，镜像 ID/revision/health 任一不符立即失败；`verify-release` 在 70s 预算内恢复通过、预算不足时不再退避或尝试并明确报预算耗尽/SSH 分类错误 |
+| 2 | 永久 SSH 错误、业务/健康/心跳/归属失败立即失败，不重试、不放行 | CI 自动：`test/deployment-release.test.js` | 永久 SSH 错误/未知 `255`、单次检查（`verify_running_image`、最终 `release_http_health`、`release_db check` 及 `verify_accepted_release` 的 `worker-live` 版本/锁定提交/过期/状态不符）均 0 次重试立即 `die`；`verify_owned_release_health` 中 `release_db worker` 命中维护归属/状态异常 stderr 时 0 次 SSH 重试且不进入下轮立即 `die`，`checkWorker` 统一退出码 `1` 场景下 0 次 SSH 重试、冷启动 `starting -> idle` 收敛通过、持续版本/锁定提交/起点不符则耗尽轮询窗口 Fail-Closed 保持维护且绝不放行 |
 | 3 | 写操作（含 `release_db release`）、`detect_remote`、`finish_owned_release` 不自动重试；低层重试不额外插 `release_db check` | CI 自动：`test/deployment-release.test.js` | 注入 SSH `255` 后上述调用仅执行 1 次；低层重试期间 `release_db check` 调用计数为 0 |
 | 4 | SSH 传输失败与状态失败文案可区分；最终独立镜像/健康核验失败 `stage` 为 `health` | CI 自动：`test/deployment-release.test.js` | `release_db check` 的 SSH `255` 不含「维护归属已变化」；执行器循环遇 `255` 立即报 SSH 失败而非心跳超时；`DISCUSS_ENABLED=true` 下最终核验失败时 `GITHUB_OUTPUT` 最终 `stage=health` |
 | 5 | worker 就绪进入 `idle` 后经单线程事件唤醒立即上报合格心跳（远小于 60s），无并发乱序，周期节奏与字段不变，旧/未就绪/不符仍被拒 | CI 自动：`discuss/test_worker.py`、`test/worker.test.js`、`test/deployment-release.test.js` | 默认 60s 下数秒内上报 `idle` 心跳；首轮途中唤醒可紧接补发且并发深度 ≤ 1；冷启动经 `process_model_job` 与 `blocked -> idle` 均唤醒；稳态不重复唤醒；`deploymentRelease` 仍拒绝旧/未就绪/错版本心跳 |
@@ -186,9 +200,10 @@ printf '%s\n%s\n%s\n' "$img" "$rev" "$health"
 1. **`test/deployment-release.test.js`**（在临时目录提供假 `ssh` 可执行文件及替身 `rsh`，并加速测试内退避等待）：
    - 覆盖全部 5 类瞬时 stderr 特征（`kex_exchange_identification`、`Connection reset by peer`、`Connection closed by`、`Connection timed out`、`Broken pipe`）在前 1～3 次失败后恢复的场景，含带 stdin 的 `release_db` 只读动作。
    - 覆盖连续 4 次瞬时断连耗尽上限后失败、保持维护（不调用 `release_db release`）且报错归类为 SSH 传输失败。
-   - 覆盖 `verify_running_image` 单次 `rsh` 合并调用，以及镜像 ID 非法、revision 不符、状态 `unhealthy`、输出行数异常 4 类负例零重试失败。
+   - 覆盖 `verify_running_image` 单次 `rsh` 合并调用，以及镜像 ID 非法、revision 不符、状态 `unhealthy`、输出行数异常 4 类负例零重试失败；增加**仅 `sudo -n docker` 可用**（模拟直接 `docker` 返回权限不足退出码 `1`、`sudo -n docker` 正常，并用 POSIX `/bin/sh` 执行远端命令）在 `verify_owned_release_health` 与 `verify_accepted_release` 均仅 1 次 `rsh` 握手成功的回归，以及 `DOCKER=""` 零重试失败用例。
    - 覆盖 `Permission denied`、`Host key verification failed`、空 stderr `255`、未知 stderr `255` 零重试失败。
-   - 覆盖 `verify_owned_release_health` 执行器循环中 `release_db check` / `systemctl is-active` / `release_db worker` 遇 SSH `255` 时立即报错且不误报「维护归属已变化」或空等 18 轮；以及业务非零（`systemctl` 未活跃、`worker` 尚未就绪）继续轮询、`check` 业务非零立即报归属变化。
+   - 覆盖 `verify_owned_release_health` 执行器循环与 `verify_accepted_release` 的 `worker-live` 业务分支：`release_db check` / `systemctl is-active` / `release_db worker` 遇 SSH `255` 时立即报错且不误报「维护归属已变化」或空等 18 轮；`check` 业务非零立即报归属变化；`worker-live` 业务失败 0 次重试单次立即 `die`；`worker` 命中维护归属/状态/在途议题异常 stderr 时 0 次 SSH 重试且立即中止；`worker` 首轮 `starting` 后转 `idle` 收敛通过；`worker` 持续版本/锁定提交不符时 0 次 SSH 重试且耗尽 18 轮窗口 Fail-Closed 保持维护。
+   - 新增**模拟耗时的 `verify-release` 整体时间预算确定性边界测试**：通过模拟单调时钟推进连接耗时（10s）、退避与 `detect_remote`/HTTP 耗时（无需真实等待 70 秒），覆盖 ① 预算内恢复通过；② 剩余预算 `< delay + 10s` 时立即停止退避与下次尝试并输出 SSH 瞬时 + 预算耗尽分类错误；③ 步间剩余预算 `<= 0` 时直接中止后续步骤；④ `verify_owned_release_health` 不受 70s `verify-release` 预算误杀。
    - 覆盖 `finish_owned_release`（`release_db release` 与 `accepted-baseline` 降级）、`detect_remote` 与典型写命令注入 SSH `255` 时仅调用 1 次。
    - 覆盖 `DISCUSS_ENABLED=true` 下最终 `verify_running_image` 失败与最终 `release_http_health` 失败均输出 `stage=health`，并验证 `reportDeployFailure` 对 `stage='health'` 输出「人工发布未完成：站点验收」。
    - 验证失败/重试提示不污染命令替换 `stdout`，且不覆盖既有 `trap EXIT`。
@@ -212,6 +227,8 @@ printf '%s\n%s\n%s\n' "$img" "$rev" "$health"
 | 失败模式 | 影响 | 缓释措施 |
 |---|---|---|
 | 服务器持续被扫描导致 `MaxStartups` 限流超过 12 秒重试窗口 | 发布验收重试耗尽后仍失败并保持维护 | 属预期 Fail-Closed 保护；代码重试仅降低瞬时误伤概率，根治依赖服务器侧 fail2ban/安全组/sshd 配置 |
+| `verify-release` 慢超时累积撞上控制面 90 秒硬超时被强杀 | 传输已恢复仍无法完成验收，或丢失分类错误 | 仅对 `verify_accepted_release` 设立 70 秒整体时间预算（距 90s 保留 20s 余量），计入探测、连接/命令、退避与 HTTP 耗时，配合重试前 `delay + 10s` 闸门与步间闸门提前停止并输出明确分类错误 |
+| 非 root 部署用户无直接 Docker 权限或远端默认 `/bin/sh`（`dash`）不兼容 | 合并后的 `verify_running_image` 首次镜像检查即权限失败或语法报错并保持维护 | 沿用 `detect_remote` 探测出的 `$DOCKER`（`$DOCKER` 为空时直接退出码 `1`），远端命令严格采用纯 POSIX `sh` 语法，并用专项回归验证仅 `sudo -n docker` 可用与 `/bin/sh` 执行 |
 | 误把永久 SSH 错误、业务错误或写操作纳入重试 | 掩盖真实故障或产生重复副作用 | 仅在显式只读白名单调用点使用辅助函数；双门禁要求退出码 `255` 且匹配瞬时白名单、排除永久黑名单；回归测试锁死 `release_db release`、`detect_remote`、`finish_owned_release` 仅执行 1 次 |
 | Bash `set -e`、`warn()` 写 stdout 或 `trap EXIT` 冲突 | 吞掉退出码 `255`、污染 `$(...)` 解析值或破坏 `$DISCUSS_EXPORT` 清理 | 显式 `rc=0; cmd || rc=$?` 捕获退出码；重试日志写 stderr；临时文件用显式 `rm -f` 清理而不改 `trap`；在 `test/deployment-release.test.js` 覆盖 |
 | `worker.py` 事件唤醒导致竞态或稳态高频心跳 | 乱序覆盖或增加站点请求压力 | 严格单写者（仅 `heartbeat_loop` 调 `self.heartbeat()`）；循环内先 `clear()` 再执行后 `wait(60)`；仅状态转换及冷启动首次就绪触发一次 `set()` |
@@ -222,23 +239,23 @@ printf '%s\n%s\n%s\n' "$img" "$rev" "$health"
 
 ### 6.3 需维护者确认的假设与决策点
 
-1. **重试上限与退避默认值**：方案默认最多 4 次尝试（首次 + 3 次重试），退避 `2s / 4s / 6s`（累计 12 秒），兼顾实测 6 秒限流窗口与 `verify-release` 90 秒硬超时。如维护者期望调整上限或间隔，可在进入代码阶段前确认。
+1. **重试上限、退避与 `verify-release` 时间预算默认值**：方案默认最多 4 次尝试（首次 + 3 次重试），退避 `2s / 4s / 6s`（累计 12 秒），覆盖实测 6 秒限流窗口；`verify-release` 整体时间预算为 **70 秒**（相对控制面 90 秒硬超时保留 20 秒余量），单次重试前预留 **10 秒**（对应 `ConnectTimeout=10`）。如维护者期望调整上限、间隔或预算阈值，可在进入代码阶段前确认。
 2. **执行器版本号升位口径**：按 Issue 正文「站点 patch 与执行器版本按功能升位」规划为站点 `v1.94.1`、执行器 `1.26.0`；若维护者倾向将执行器也按 patch 升为 `1.25.1`，代码阶段可直接对齐。
 
 ## 7. 实施顺序
 
 预计总改动约 350–550 行（覆盖 `deploy/release-guard.sh`、`discuss/worker.py`、测试与文档），体量适中且验收链路紧密联动，规划为 **1 个可独立审校的 Code PR**，按以下 4 个小步提交：
 
-1. **发布验收重试与阶段归属（`deploy/release-guard.sh`）**：实现只读 SSH 瞬时错误判定与有界重试辅助函数，合并 `verify_running_image` 为单次只读远端命令并保留三项强校验，接入 `verify_owned_release_health` 与 `verify_accepted_release` 的只读调用，分离 `255` 传输失败与状态失败，并在最终健康核验前复用 `release_stage health`。
+1. **发布验收重试、预算与阶段归属（`deploy/release-guard.sh`）**：实现只读 SSH 瞬时错误判定与有界重试辅助函数，为 `verify_accepted_release` 接入 70 秒整体时间预算与 `delay + 10s` 重试前/步间闸门，合并 `verify_running_image` 为沿用 `$DOCKER` 的单次 POSIX `sh` 远端命令并保留三项强校验，接入 `verify_owned_release_health` 与 `verify_accepted_release` 的只读调用，按三层边界处理 `255` 传输失败、控制闸门异常与 `release_db worker` 统一退出码 `1`，并在最终健康核验前复用 `release_stage health`。
 2. **执行器就绪心跳唤醒（`discuss/worker.py`）**：新增 `threading.Event` 与单线程唤醒机制，覆盖冷启动（含存在模型校验任务）与 `blocked -> idle` 恢复路径，升级 `VERSION` 至 `1.26.0`。
-3. **自动化回归测试**：补充 `test/deployment-release.test.js`、`discuss/test_worker.py` 与 `test/worker.test.js` 覆盖全部正反例、写操作零重试、竞态与阶段归属断言。
+3. **自动化回归测试**：补充 `test/deployment-release.test.js`、`discuss/test_worker.py` 与 `test/worker.test.js` 覆盖全部正反例、仅 `sudo -n docker` 可用与 POSIX `/bin/sh`、`verify-release` 模拟耗时时间预算边界、三层 `release_db worker`/`worker-live` 业务分支、写操作零重试、竞态与阶段归属断言。
 4. **文档与版本同步**：更新 `docs/deployment.md`、`docs/discussion-worker.md`、`README.md`、`CHANGELOG.md`、`package.json`、`package-lock.json`，执行 `npm test`、`npm run check:sensitive` 与 `npm run check:pre-merge` 全部通过后提交评审。
 
 ## 8. 留待代码阶段验证的实现决策（Deferred to Code）
 
 以下内部细节与架构及对外契约无关，交由代码阶段实现与单测直接敲定：
 
-- `deploy/release-guard.sh` 中重试辅助函数与错误分类辅助函数的具体命名、临时 stdout/stderr 捕获实现，以及测试 harness 中加速退避等待的方式（优先在测试中 stub `sleep` 或使用不暴露到 `deploy.env` 的内部覆盖变量）。
+- `deploy/release-guard.sh` 中重试辅助函数与错误分类辅助函数的具体命名、临时 stdout/stderr 捕获实现，以及测试 harness 中加速退避等待与模拟单调时钟/预算推进的内部注入机制（优先在测试中 stub `sleep` 或使用不暴露到 `deploy.env` 的内部覆盖变量）。
 - 瞬时/永久 SSH stderr 正则匹配的精确大小写、空白与行边界写法（须满足 §4.2 白名单/黑名单及未知 stderr Fail-Closed 断言）。
 - 非核心错误与重试警告的具体中文文案（须保证 SSH 传输失败、永久 SSH 失败、维护归属变化、镜像/容器健康不符、`/healthz` 失败、执行器服务/心跳不满足互相可区分）。
 - `discuss/worker.py` 中 `threading.Event` 属性名、冷启动首次就绪唤醒标记变量写法，以及 `discuss/test_worker.py` 内的线程同步与收尾方式。
