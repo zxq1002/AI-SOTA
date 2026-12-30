@@ -777,13 +777,19 @@ test('智谱登记漂移时仅拒绝引用该路由的手工刷新', () => {
   routes.find(r => r.id === 'route-zhipu-compat').endpoint = 'https://gateway.invalid';
   process.env.CLAUDE_ROUTES_JSON = JSON.stringify({ routes });
   try {
-    for (const mode of ['native', 'binding', 'seat', 'route-deepseek-compat', 'route-opencode-compat']) {
+    for (const mode of ['native', 'binding', 'inline', 'seat', 'route-deepseek-compat', 'route-opencode-compat']) {
       const db = openDb(':memory:');
       try {
         const active = structuredClone(cfg);
         if (mode === 'binding') Object.assign(active.bindings[active.host.bindingRef],
           { routeId: 'route-zhipu-compat', modelId: 'glm-5.4' });
-        if (mode === 'seat') active.council.seats[0].routeId = 'route-zhipu-compat';
+        if (mode === 'inline') active.host = { runnerType: 'claude', routeId: 'route-zhipu-compat', modelId: 'glm-5.4' };
+        if (mode === 'seat') {
+          const seat = active.council.seats[0];
+          seat.routeId = 'route-zhipu-compat';
+          // 使用登记的模型，防止未映射模型校验掩盖席位端点漂移。
+          active.bindings[seat.bindingRef].modelId = 'glm-5.4';
+        }
         if (mode.startsWith('route-')) {
           for (const b of Object.values(active.bindings)) {
             if (b.runnerType === 'claude') Object.assign(b, { routeId: mode,
@@ -794,7 +800,7 @@ test('智谱登记漂移时仅拒绝引用该路由的手工刷新', () => {
         const service = createWorkerPreflight({ db, discussionModels: { active: () => active },
           topics: { getMaintenanceGate: () => ({ mode: 'normal', maintenanceGeneration: 1 }) } });
         const request = () => service.requestRefresh({ worker: onlineWorker(db) });
-        if (mode === 'binding' || mode === 'seat') assert.throws(request, /讨论配置不可用/);
+        if (['binding', 'inline', 'seat'].includes(mode)) assert.throws(request, /讨论配置不可用/);
         else assert.equal(request().request.status, 'pending');
       } finally { db.close(); }
     }
