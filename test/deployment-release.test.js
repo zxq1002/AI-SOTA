@@ -144,6 +144,36 @@ test('执行器验收拒绝旧心跳、未就绪、非锁定提交和版本不�
   assert.equal(verify(status), first.sha);
 });
 
+test('解除维护后 worker-live 按真实回执与心跳矩阵拒绝过期、未就绪、错版本及锁定提交不符', (t) => {
+  const { db } = fixture(t);
+  const generation = deploymentRelease(db.raw, 'acquire', first);
+  assert.equal(deploymentRelease(db.raw, 'release', { ...first, generation }), first.sha);
+  const pinned = 'b'.repeat(40);
+  const now = Date.now();
+  const status = { at: new Date(now).toISOString(), state: 'idle', version: '1.26.0',
+    discussion: { commit: pinned, pinned, verified: true } };
+  const verify = (value) => {
+    db.setMeta('worker_status', JSON.stringify(value));
+    return deploymentRelease(db.raw, 'worker-live', { ...first, workerVersion: '1.26.0', pinned });
+  };
+  for (const [name, change] of [
+    ['expired', { at: new Date(now - 180000).toISOString() }],
+    ['future', { at: new Date(now + 60000).toISOString() }],
+    ['starting', { state: 'starting' }],
+    ['blocked', { state: 'blocked' }],
+    ['version', { version: '1.25.0' }],
+    ['commit', { discussion: { ...status.discussion, commit: first.sha } }],
+    ['pinned', { discussion: { ...status.discussion, pinned: first.sha } }],
+    ['verified', { discussion: { ...status.discussion, verified: false } }],
+  ]) {
+    assert.throws(() => verify({ ...status, ...change }), /心跳/, name);
+  }
+  assert.equal(verify(status), first.sha);
+  for (const state of ['running', 'waiting', 'checking']) {
+    assert.equal(verify({ ...status, state }), first.sha, `worker-live 允许 ${state}`);
+  }
+});
+
 test('两个独立进程并发领取和上锁，SQLite 只接受一方', async (t) => {
   const { db, dir } = fixture(t, { queued: true });
   const date = Date.now() + 350;
@@ -908,6 +938,79 @@ finish_owned_release
   assert.doesNotMatch(sustained.stderr, /SSH 传输瞬时失败/);
 });
 
+test('verify_owned_release_health 维护归属检查业务失败立即中止且不执行后续调用或解除维护', (t) => {
+  const result = runGuard(t, `
+RELEASE_SHA=${shellQuote(SHA)}
+RELEASE_OWNER=gha-1-1
+release_generation=2
+DISCUSS_ENABLED=true
+DISCUSS_PINNED=${shellQuote(PINNED)}
+release_worker_after=1234567890123
+DOCKER=docker
+sleep() { :; }
+release_http_health() { return 0; }
+rsh() {
+  case "$*" in
+    *"inspect --type container"*"ai-report-site"*) printf '%s\\n%s\\nhealthy\\n' ${shellQuote(IMAGE_ID)} ${shellQuote(SHA)}; return 0 ;;
+    *" 'check' "*)
+      echo 1 >> "$DIR/check"
+      printf '发布维护检查失败：维护归属或代次已变化，保留当前维护状态\\n' >&2
+      return 1 ;;
+    *"is-active"*) echo 1 >> "$DIR/systemctl"; return 0 ;;
+    *" 'worker' "*) echo 1 >> "$DIR/worker"; return 0 ;;
+    *" 'release' "*) echo 1 >> "$DIR/release"; printf '%s\\n' "$RELEASE_SHA"; return 0 ;;
+  esac
+  return 0
+}
+verify_owned_release_health
+finish_owned_release
+`);
+  assert.notEqual(result.status, 0);
+  assert.equal(lineCount(join(result.dir, 'check')), 1, '业务失败不触发 SSH 重试');
+  assert.ok(!existsSync(join(result.dir, 'systemctl')), '维护归属失败即停止，不检查执行器服务');
+  assert.ok(!existsSync(join(result.dir, 'worker')), '维护归属失败即停止，不检查执行器心跳');
+  assert.ok(!existsSync(join(result.dir, 'release')), '不得解除维护');
+  assert.match(result.stderr, /执行器验收期间维护归属已变化/);
+  assert.doesNotMatch(result.stderr, /SSH 传输瞬时失败/);
+});
+
+test('verify_owned_release_health 执行器心跳验收对非 1 远端异常退出码立即分类失败且不重试', (t) => {
+  for (const code of [2, 126, 127, 137]) {
+    const result = runGuard(t, `
+RELEASE_SHA=${shellQuote(SHA)}
+RELEASE_OWNER=gha-1-1
+release_generation=2
+DISCUSS_ENABLED=true
+DISCUSS_PINNED=${shellQuote(PINNED)}
+release_worker_after=1234567890123
+DOCKER=docker
+sleep() { printf 'sleep:%s\\n' "$*" >> "$DIR/sleeps"; }
+release_http_health() { return 0; }
+rsh() {
+  case "$*" in
+    *"inspect --type container"*"ai-report-site"*) printf '%s\\n%s\\nhealthy\\n' ${shellQuote(IMAGE_ID)} ${shellQuote(SHA)}; return 0 ;;
+    *" 'check' "*) return 0 ;;
+    *"is-active"*) return 0 ;;
+    *" 'worker' "*)
+      echo 1 >> "$DIR/worker"
+      printf '远端 docker exec 无法执行或进程被终止\\n' >&2
+      return ${code} ;;
+    *" 'release' "*) echo 1 >> "$DIR/release"; printf '%s\\n' "$RELEASE_SHA"; return 0 ;;
+  esac
+  return 0
+}
+verify_owned_release_health
+finish_owned_release
+`);
+    assert.notEqual(result.status, 0, String(code));
+    assert.equal(lineCount(join(result.dir, 'worker')), 1, `退出码 ${code} 只调用一次且不重试`);
+    assert.ok(!existsSync(join(result.dir, 'sleeps')), `退出码 ${code} 不进入 18 轮等待`);
+    assert.ok(!existsSync(join(result.dir, 'release')), `退出码 ${code} 不得解除维护`);
+    assert.match(result.stderr, new RegExp(`执行器心跳验收远端执行异常（退出码 ${code}），保持维护`));
+    assert.doesNotMatch(result.stderr, /SSH 传输瞬时失败|执行器心跳未通过验收/);
+  }
+});
+
 const deploySource = readFileSync('deploy/deploy.sh', 'utf8');
 function detectRemoteFunction() {
   const start = deploySource.indexOf('detect_remote() {');
@@ -1160,6 +1263,69 @@ verify_accepted_release
   assert.equal(result.status, 1, result.stderr);
   assert.match(result.stderr, /verify-release 整体时间预算耗尽：独立站点健康检查尚未开始/);
   assert.ok(!existsSync(join(result.dir, 'http')), '预算耗尽后不得再发起 /healthz 检查');
+});
+
+test('verify_accepted_release 整体时间预算：最后一步在轮询间隔越过截止时间后成功退出仍按预算耗尽失败', async (t) => {
+  for (const discuss of [true, false]) {
+    const trigger = discuss ? 'worker-live' : 'accepted';
+    const result = await runGuardAsync(t, `
+RELEASE_SHA=${shellQuote(SHA)}
+RELEASE_OWNER=gha-1-1
+DISCUSS_ENABLED=${discuss}
+DISCUSS_PINNED=${shellQuote(PINNED)}
+DOCKER=docker
+TRIGGER=${shellQuote(trigger)}
+CLOCK="$DIR/clock"
+printf '1000000\\n' > "$CLOCK"
+release_now_ms() { cat "$CLOCK"; }
+sleep() {
+  if [ "$1" = "0.05" ] && [ -f "$DIR/final-active" ] && [ ! -f "$DIR/final-release" ]; then
+    printf '1005001\\n' > "$CLOCK"
+    : > "$DIR/final-release"
+    command sleep 0.1
+    return 0
+  fi
+  command sleep "$@"
+}
+detect_remote() { SUDO=""; DOCKER="docker"; }
+release_http_health() { return 0; }
+rsh() {
+  case "$*" in
+    *"inspect --type container"*"ai-report-site"*)
+      printf '%s\\n%s\\nhealthy\\n' ${shellQuote(IMAGE_ID)} ${shellQuote(SHA)}; return 0 ;;
+    *" '$TRIGGER' "*)
+      cat >/dev/null
+      : > "$DIR/final-active"
+      i=0
+      while [ ! -f "$DIR/final-release" ] && [ "$i" -lt 500 ]; do
+        command sleep 0.01
+        i=$((i + 1))
+      done
+      return 0 ;;
+    *"node --input-type=module -"*)
+      cat >/dev/null
+      case "$*" in
+        *" 'accepted' "*) printf '%s\\n' "$RELEASE_SHA"; return 0 ;;
+        *" 'worker-live' "*) return 0 ;;
+      esac
+      return 0 ;;
+    *"is-active"*) return 0 ;;
+  esac
+  return 0
+}
+verify_accepted_release
+`, {
+      env: {
+        RELEASE_ACCEPT_BUDGET_MS: '5000',
+        RELEASE_ACCEPT_TERM_GRACE_MS: '100',
+      },
+      timeout: 8000,
+    });
+    assert.equal(result.status, 1, `${trigger}: ${result.stderr}`);
+    const expectedStep = discuss ? '执行器实时心跳核验' : '本次验收记录核验';
+    assert.match(result.stderr, new RegExp(`verify-release 整体时间预算耗尽：(${expectedStep}执行中超出截止时间并已终止|验收完成前超出截止时间)`));
+    assert.doesNotMatch(result.stderr, /无法确认|不符合验收要求/);
+  }
 });
 
 test('verify_accepted_release 整体时间预算：/healthz 在剩余预算处提前中止而非等待 10 秒', async (t) => {

@@ -97,47 +97,76 @@ release_ssh_failure_kind() {
   printf 'unknown\n'
 }
 
+# 向调用所在进程组发送 SIGTERM，短暂宽限后 SIGKILL 兜底，避免孤儿 ssh/子进程滞留。
+release_kill_process_group() {
+  local pid="$1" descendants="${2:-}" grace_ms grace_deadline child
+  kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+  for child in $descendants; do kill -TERM "$child" 2>/dev/null || true; done
+  grace_ms="${RELEASE_ACCEPT_TERM_GRACE_MS:-2000}"
+  grace_deadline=$(( $(release_now_ms) + grace_ms ))
+  while { kill -0 "$pid" 2>/dev/null || kill -0 -- "-$pid" 2>/dev/null; } \
+      && [ "$(release_now_ms)" -lt "$grace_deadline" ]; do
+    sleep 0.05
+  done
+  kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+  for child in $descendants; do kill -KILL "$child" 2>/dev/null || true; done
+}
+
 # 受整体截止时间保护地运行一个完整调用，stdout/stderr 分别写入给定文件。
-# 超时后向独立进程组发送 SIGTERM，短暂宽限后 SIGKILL 兜底，返回 124。
+# 统一以入口记录的绝对截止时间为准；跨越截止时间（含恰在两次轮询之间成功退出）返回 124。
 # 不注册 trap EXIT；临时文件由调用方显式清理。
 release_run_with_deadline() {
   local timeout_ms="$1" out="$2" err="$3"
   shift 3
   : > "$out" 2>/dev/null || true
   : > "$err" 2>/dev/null || true
-  local rc=0
-  if [ -z "$timeout_ms" ]; then
+  local rc=0 start_ms now_ms target="" timeout_target
+  if [ -z "$timeout_ms" ] && [ -z "${RELEASE_ACCEPT_DEADLINE_MS:-}" ]; then
     "$@" >"$out" 2>"$err" || rc=$?
     return "$rc"
   fi
-  if ! [[ "$timeout_ms" =~ ^[0-9]+$ ]] || [ "$timeout_ms" -le 0 ]; then
+  start_ms=$(release_now_ms)
+  if [ -n "${RELEASE_ACCEPT_DEADLINE_MS:-}" ]; then
+    target="$RELEASE_ACCEPT_DEADLINE_MS"
+    if [ -n "$timeout_ms" ]; then
+      if ! [[ "$timeout_ms" =~ ^[0-9]+$ ]] || [ "$timeout_ms" -le 0 ]; then
+        return 124
+      fi
+      timeout_target=$((start_ms + timeout_ms))
+      if [ "$timeout_target" -lt "$target" ]; then target="$timeout_target"; fi
+    fi
+  else
+    if ! [[ "$timeout_ms" =~ ^[0-9]+$ ]] || [ "$timeout_ms" -le 0 ]; then
+      return 124
+    fi
+    target=$((start_ms + timeout_ms))
+  fi
+  if [ "$start_ms" -ge "$target" ]; then
     return 124
   fi
-  local pid target grace_ms grace_deadline had_monitor=0 descendants child
+  local pid grace_ms had_monitor=0 descendants
   case $- in *m*) had_monitor=1 ;; esac
   set -m
   ( set +m; "$@" ) >"$out" 2>"$err" </dev/null &
   pid=$!
   if [ "$had_monitor" = 0 ]; then set +m; else set -m; fi
-  target=$(( $(release_now_ms) + timeout_ms ))
   while kill -0 "$pid" 2>/dev/null; do
-    if [ "$(release_now_ms)" -ge "$target" ]; then
+    now_ms=$(release_now_ms)
+    if [ "$now_ms" -ge "$target" ]; then
       descendants=$(release_descendant_pids "$pid") || descendants=""
-      kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
-      for child in $descendants; do kill -TERM "$child" 2>/dev/null || true; done
-      grace_ms="${RELEASE_ACCEPT_TERM_GRACE_MS:-2000}"
-      grace_deadline=$(( $(release_now_ms) + grace_ms ))
-      while kill -0 "$pid" 2>/dev/null && [ "$(release_now_ms)" -lt "$grace_deadline" ]; do
-        sleep 0.05
-      done
-      kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
-      for child in $descendants; do kill -KILL "$child" 2>/dev/null || true; done
+      release_kill_process_group "$pid" "$descendants"
       wait "$pid" 2>/dev/null || true
       return 124
     fi
     sleep 0.05
   done
   wait "$pid" || rc=$?
+  # 子调用可能在两次轮询之间越过截止时间后成功退出，接纳结果前必须再次核对绝对截止时间。
+  if [ "$(release_now_ms)" -ge "$target" ]; then
+    descendants=$(release_descendant_pids "$pid") || descendants=""
+    release_kill_process_group "$pid" "$descendants"
+    return 124
+  fi
   return "$rc"
 }
 
@@ -166,12 +195,20 @@ release_readonly_retry() {
     rc=0
     release_run_with_deadline "$timeout_ms" "$out" "$err" "$@" || rc=$?
     if [ "$rc" -eq 0 ]; then
+      if [ -n "${RELEASE_ACCEPT_DEADLINE_MS:-}" ] && [ "$(release_remaining_ms)" -le 0 ]; then
+        rm -f "$out" "$err"
+        return 124
+      fi
       cat "$out"
       if [ -s "$err" ]; then cat "$err" >&2; fi
       rm -f "$out" "$err"
       return 0
     fi
     if [ "$rc" -eq 124 ]; then
+      rm -f "$out" "$err"
+      return 124
+    fi
+    if [ -n "${RELEASE_ACCEPT_DEADLINE_MS:-}" ] && [ "$(release_remaining_ms)" -le 0 ]; then
       rm -f "$out" "$err"
       return 124
     fi
@@ -353,7 +390,7 @@ verify_owned_release_health() {
     local version
     version=$(sed -n 's/^VERSION = "\([0-9.]*\)"$/\1/p' "$ROOT/discuss/worker.py")
     [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "无法确定执行器版本，保持维护"
-    local check_rc systemd_rc worker_rc worker_err last_worker_summary=""
+    local check_rc systemd_rc worker_rc worker_err worker_err_summary last_worker_summary=""
     for i in $(seq 1 18); do
       check_rc=0
       release_readonly_retry "执行器验收期间维护归属检查" release_db check >/dev/null || check_rc=$?
@@ -376,6 +413,12 @@ verify_owned_release_health() {
           rm -f "$worker_err"
           die "执行器心跳验收 SSH 传输失败，保持维护"
         elif [ "$worker_rc" -ne 0 ]; then
+          if [ "$worker_rc" -ne 1 ]; then
+            worker_err_summary=$(release_stderr_summary "$worker_err")
+            cat "$worker_err" >&2
+            rm -f "$worker_err"
+            die "执行器心跳验收远端执行异常（退出码 $worker_rc），保持维护${worker_err_summary:+（原因：$worker_err_summary）}"
+          fi
           if grep -Eq '维护归属或代次已变化|现有维护状态无法确认|仍有正在讨论的议题' "$worker_err"; then
             cat "$worker_err" >&2
             rm -f "$worker_err"
@@ -519,6 +562,9 @@ verify_accepted_release() {
       255) die "站点验收 SSH 传输失败：执行器实时心跳核验无法完成" ;;
       *) die "讨论执行器实时心跳、版本或锁定提交不符合验收要求" ;;
     esac
+  fi
+  if [ "$(release_remaining_ms)" -le 0 ]; then
+    die "verify-release 整体时间预算耗尽：验收完成前超出截止时间"
   fi
   RELEASE_ACCEPT_DEADLINE_MS=""
 }
