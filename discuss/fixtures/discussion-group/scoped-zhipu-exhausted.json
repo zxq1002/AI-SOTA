@@ -1,0 +1,47 @@
+{
+  "commit": "8f8ce3531fdc26f89f8173c573e77023c127f4aa",
+  "providers": [
+    "claude"
+  ],
+  "exit_code": 2,
+  "stdout": "讨论组额度检查\n阈值：已用 ≥80% 提示风险，≥95% 不建议开始\n\nClaude：⛔ 不可用\n  - 数据来源：智谱官方用量 API（实时，不消耗额度）\n  - 智谱额度耗尽\n  - 5 小时窗口：已用 100%（剩余 0%） ⛔ 未提供重置时间\n  - 周窗口：已用 18%（剩余 82%） ✅ 未提供重置时间\n席位配置：✅ 可用\n  - 席位计划：按固定清单的五席生成\nCodex：本次未检查（本阶段不使用）\nAntigravity：本次未检查（本阶段不使用）\nOpenCode：本次未检查（本阶段不使用）\n插件配置：✅ 可用\n  - 项目专用配置与全局配置一致（有意改动项除外）\n\n结论：不建议开始\n",
+  "result": {
+    "quota_level": 2,
+    "providers": [
+      "claude"
+    ],
+    "config_level": 0,
+    "seat_level": 0,
+    "overall": 2,
+    "seat_scope": "default",
+    "claude_models": [],
+    "agy_model": "gemini-3.8-flash-high",
+    "agy_models": [
+      "gemini-3.8-flash-high"
+    ],
+    "opencode_specs": [],
+    "details": {
+      "Claude": {
+        "level": 2,
+        "lines": [
+          "数据来源：智谱官方用量 API（实时，不消耗额度）",
+          "智谱额度耗尽",
+          "5 小时窗口：已用 100%（剩余 0%） ⛔ 未提供重置时间",
+          "周窗口：已用 18%（剩余 82%） ✅ 未提供重置时间"
+        ]
+      },
+      "席位配置": {
+        "level": 0,
+        "lines": [
+          "席位计划：按固定清单的五席生成"
+        ]
+      },
+      "插件配置": {
+        "level": 0,
+        "lines": [
+          "项目专用配置与全局配置一致（有意改动项除外）"
+        ]
+      }
+    }
+  }
+}

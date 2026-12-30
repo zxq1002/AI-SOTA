@@ -364,7 +364,7 @@ test('关于页按锁定规约展示固定五席、强度与有效复审门槛�
   const lock = readFileSync(new URL('../discuss/discussion-group.lock', import.meta.url), 'utf8');
   const [, year, month, day] = lock.match(/^DISCUSSION_VERIFIED_AT=(\d{4})-(\d{2})-(\d{2})$/m);
   assert.ok(page.includes(`${year} 年 ${Number(month)} 月 ${Number(day)} 日`));
-  assert.match(page, /依据 AI-Discussion-Group 项目规范 v2.1 与固定五席清单/);
+  assert.match(page, /依据 AI-Discussion-Group 项目规范 v2.2 与固定五席清单/);
   const [, commit] = lock.match(/^DISCUSSION_COMMIT=([0-9a-f]{40})$/m);
   assert.ok(page.includes(`锁定提交 ${commit.slice(0, 7)}`));
   // 规范 v1.8：顾问席或第二主持单席缺席按非强席位缺席规则采纳，强席位缺席仍不能作为通过依据

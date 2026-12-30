@@ -80,6 +80,7 @@ print(json.dumps({"depth": depth[0], "execution": {"mode": "multi-provider"}, "c
 
 FAKE_CLI = r'''#!/usr/bin/env python3
 import json, os, sys
+assert "ZHIPU_BALANCE_FILE" not in os.environ and not any(k.startswith("ROUTE_SECRET_") for k in os.environ)
 name = os.path.basename(sys.argv[0])
 if os.environ.get("FAKE_CALL_LOG"):
     open(os.environ["FAKE_CALL_LOG"], "a").write(name + " " + " ".join(sys.argv[1:]) + "\n")
@@ -130,7 +131,18 @@ SCENARIOS = {
 
 
 # 按阶段确定检查范围（--providers）：场景 → (替身参数, 插件配置变化, 请求的提供方, 执行器应采取的处理)
+ZHIPU_SCENARIOS = {
+    "scoped-zhipu": ("ok", 32.5, ("claude",), "proceed"),
+    "scoped-zhipu-warning": ("warning", 80, ("claude",), "risk"),
+    "scoped-zhipu-exhausted": ("exhausted", 100, ("claude",), "quota"),
+    "scoped-zhipu-limited": ("rate_limited", None, ("claude",), "quota"),
+    "scoped-zhipu-auth": ("auth", None, ("claude",), "env"),
+    "scoped-zhipu-unknown": ("unknown", None, ("claude",), "risk"),
+    "scoped-zhipu-mixed": ("quota_blocked", 95, ("claude", "codex"), "quota"),
+}
 SCOPED_SCENARIOS = {
+    **{key: ({"QUOTA_STAGE_ONLY_COMPAT_CLAUDE": "1"}, None, providers, outcome)
+       for key, (_, _, providers, outcome) in ZHIPU_SCENARIOS.items()},
     # 方案 4.2：Codex 已用 96%，执笔阶段只查 Claude，判可以开始
     "scoped-claude-only": ({"FAKE_CODEX": "96"}, None, ("claude",), "proceed"),
     # 定稿阶段查 Claude 与 Codex：Codex 超阈值仍等待额度
@@ -145,6 +157,7 @@ INVALID_PROVIDER_ARGS = (["--providers", ""], ["--providers", "claude,claude"], 
 # 调用约定 v1.1 的读取命令为 awk 'NR>=<起> && NR<=<止> {printf "%6d\t%s\n", NR, $0} NR><止> {exit}' <文件>，文件是最后一个参数
 FAKE_REVIEW_CODEX = r'''#!/usr/bin/env python3
 import json, os, shlex, subprocess, sys, time
+assert "ZHIPU_BALANCE_FILE" not in os.environ and not any(k.startswith("ROUTE_SECRET_") for k in os.environ)
 args = sys.argv[1:]
 json.dump({"argv": args, "cwd": os.getcwd(), "stdin": sys.stdin.read()}, open(os.environ["COMPAT_REVIEW_LOG"], "w"))
 mode = os.environ.get("COMPAT_REVIEW_MODE", "read")
@@ -326,6 +339,14 @@ class Sandbox:
         result = self.base / f"{scenario}.json"
         result.unlink(missing_ok=True)
         extra = {"FAKE_CALL_LOG": str(call_log)} if call_log else {}
+        if scenario in ZHIPU_SCENARIOS:
+            status, used, _, _ = ZHIPU_SCENARIOS[scenario]
+            balance = self.base / f"{scenario}-balance.json"
+            balance.write_text(json.dumps({"provider": "zhipu", "status": status, "windows": [] if used is None else [
+                {"id": "rolling_5h", "used_percent": used, "remaining_percent": 100 - used},
+                {"id": "weekly", "used_percent": 18, "remaining_percent": 82},
+            ]}), encoding="utf-8")
+            extra["ZHIPU_BALANCE_FILE"] = str(balance)
         r = subprocess.run(["/bin/bash", str(self.root / "scripts/quota-preflight.sh"), "--no-probe", *(args or [])],
                            env={**self.env, **env_extra, **extra, "QUOTA_RESULT_FILE": str(result)},
                            capture_output=True, text=True, timeout=180)
@@ -402,7 +423,7 @@ class Sandbox:
         log = self.base / f"{scenario}-codex.json"
         topic = {"id": 1, "publicId": "compat", "title": "兼容测试", "body": "说明"}
         env = {"PATH": f"{self.base / 'review-bin'}{os.pathsep}{os.environ['PATH']}", "COMPAT_REVIEW_MODE": mode,
-               "COMPAT_REVIEW_LOG": str(log)}
+               "COMPAT_REVIEW_LOG": str(log), "ZHIPU_BALANCE_FILE": "private", "ROUTE_SECRET_TEST": "synthetic"}
         if reply:
             env["COMPAT_REVIEW_REPLY"] = reply
         with patch.object(worker, "HOME", home), patch.object(worker, "STATE_DIR", state), patch.object(worker, "AGENT_USER", ""), \
@@ -1137,6 +1158,7 @@ class LiveDiscussionGroup(unittest.TestCase):
             cli.write_text(
                 '#!/usr/bin/env python3\n'
                 'import json, os, sys\n'
+                'assert "ZHIPU_BALANCE_FILE" not in os.environ and not any(k.startswith("ROUTE_SECRET_") for k in os.environ)\n'
                 'if "--version" in sys.argv: print("opencode v2.0.31", file=sys.stderr); sys.exit(0)\n'
                 'assert "--standalone" in sys.argv and "--model" in sys.argv\n'
                 'assert sys.argv[sys.argv.index("--model") + 1] == "zhipuai-coding-plan/glm-5.4", sys.argv\n'
@@ -1147,7 +1169,7 @@ class LiveDiscussionGroup(unittest.TestCase):
             if shutil.which("jq"):
                 (bin_dir / "jq").symlink_to(shutil.which("jq"))
             env = {**self.box.env, "PATH": search_path, "HOME": str(wd), "CLAUDE_CONFIG_DIR": str(wd)}
-            with patch.dict(os.environ, env, clear=True), \
+            with patch.dict(os.environ, dict(env, ZHIPU_BALANCE_FILE="private", ROUTE_SECRET_TEST="synthetic"), clear=True), \
                  patch.object(worker, "HOME", self.box.root), patch.object(worker, "AGENT_USER", ""):
                 w.run_interpretation_preflight(wd, binding)
             raw = json.loads((wd / "sota" / "interp-preflight.json").read_text(encoding="utf-8"))
@@ -1396,6 +1418,81 @@ class LiveDiscussionGroup(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "席位计划未通过锁定校验"):
                 w.run_interpretation_preflight(Path(tmp), binding)
 
+    def test_zhipu_live_preflight_three_paths(self):
+        """合成 HTTP → 真实 worker → 锁定脚本，不能靠模拟脚本文案通过指纹校验。"""
+        requests = []
+
+        class Usage(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                requests.append((self.path, self.headers.get("Authorization")))
+                body = json.dumps({"success": True, "code": 200, "data": {"limits": [
+                    {"type": "CREDIT_LIMIT", "unit": 3, "number": 5, "percentage": 32.5},
+                    {"type": "CREDIT_LIMIT", "unit": 6, "number": 1, "percentage": 18},
+                ]}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.box.prepare("seeded-global")
+        route = {"id": "route-zhipu-compat", "version": "1", "originVendor": "zhipu",
+                 "credentialRef": "cred-zhipu-compat", "modelFamily": "glm", "originAssurance": "approved-route",
+                 "endpoint": "https://open.bigmodel.cn/api/anthropic",
+                 "models": {"glm-test": {"upstreamModel": "glm-test", "originVendor": "zhipu", "modelFamily": "glm"}}}
+        binding = {"runnerType": "claude", "modelId": "glm-test", "effort": None, "routeId": route["id"],
+                   "routeRevision": "1", "originVendor": "zhipu", "modelFamily": "glm", "route": route,
+                   "originAssurance": "approved-route", "canonicalOriginKey": "zhipu:glm"}
+        server = http.server.HTTPServer(("127.0.0.1", 0), Usage)
+        self.addCleanup(server.server_close)
+        with tempfile.TemporaryDirectory(dir=self.box.base) as tmp:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(server.shutdown)
+            wd = Path(tmp)
+            w = worker.Worker()
+            w.model_config = {"protocol": 2, "configId": "zh", "routes": [route], "bindings": {"host": binding},
+                              "host": {"bindingRef": "host"}, "council": {"seats": []}}
+            manual = {"providers": ["claude"], "cancelled": lambda: False, "deadline": time.monotonic() + 120}
+            url = f"http://127.0.0.1:{server.server_port}/quota"
+            with patch.dict(os.environ, self.box.env, clear=True), patch.object(worker, "HOME", self.box.root), \
+                 patch.object(worker, "AGENT_USER", ""), patch.object(worker, "PREFLIGHT_SCOPED", True), \
+                 patch.object(worker, "quota_child_env", return_value=self.box.env), \
+                 patch.object(worker, "load_registered_routes", return_value=[route]), \
+                 patch.object(worker, "load_route_secret", return_value="synthetic-363"), \
+                 patch.object(worker, "ZHIPU_USAGE_URL", url), patch.object(w, "report"), \
+                 patch.object(w, "sleep_until", side_effect=worker.Cancelled):
+                result = w.run_preflight(wd, "draft", manual=manual)
+                self.assertEqual(result["parsed"]["providers"]["Claude"]["level"], 0, result)
+                w.run_interpretation_preflight(wd, binding)
+                self.assertEqual(w.preflight["providers"]["Claude"]["level"], 0)
+                self.assertFalse(list(wd.rglob("*zhipu-balance*.json")))
+                w.run_preflight(wd, "draft")
+                active = Path(w.active_zhipu_balance_file)
+                self.assertTrue(active.is_file())
+                self.assertNotIn("synthetic-363", active.read_text())
+                self.assertEqual(w.preflight["providers"]["Claude"]["level"], 0)
+                w.clear_zhipu_balance()
+                self.assertFalse(active.exists())
+                self.assertEqual(requests, [("/quota", "Bearer synthetic-363")] * 3)
+
+                run = worker.run_agent
+                def altered_verdict(*args, **kwargs):
+                    response = run(*args, **kwargs)
+                    verdict = wd / "sota/preflight.json"
+                    raw = verdict.read_text()
+                    self.assertIn("32.5%", raw)
+                    verdict.write_text(raw.replace("32.5%", "12.5%"))
+                    return response
+
+                with patch.object(worker, "run_agent", side_effect=altered_verdict):
+                    with self.assertRaisesRegex(RuntimeError, "退出码 3"):
+                        w.run_preflight(wd, "draft", manual=manual)
+                self.assertFalse(list(wd.rglob("*zhipu-balance*.json")))
+
     def test_interpretation_compat_uses_only_frozen_account(self):
         runner = {"runnerType": "claude", "modelId": "deepseek-v4-pro", "routeRevision": "1",
                   "originVendor": "deepseek", "modelFamily": "deepseek", "originAssurance": "approved-route",
@@ -1477,6 +1574,17 @@ class LiveDiscussionGroup(unittest.TestCase):
                 self.assertEqual(outcome, expected, stdout[-800:])
                 self.assertEqual(json.loads(raw)["providers"], list(providers))
                 logged = calls.read_text() if calls.exists() else ""
+                if name in ZHIPU_SCENARIOS:
+                    self.assertNotIn("claude ", logged)
+                    status, used, _, _ = ZHIPU_SCENARIOS[name]
+                    if status != "unknown":
+                        self.assertIn("数据来源：智谱官方用量 API（实时，不消耗额度）", stdout)
+                    if used is not None:
+                        self.assertIn("周窗口：已用 18%（剩余 82%）", stdout)
+                    else:
+                        self.assertNotIn("窗口：已用", stdout)
+                    self.assertEqual(json.loads(raw)["details"]["Claude"]["lines"],
+                                     json.loads((FIXTURES / f"{name}.json").read_text())["result"]["details"]["Claude"]["lines"])
                 if "codex" not in providers:
                     self.assertNotIn("codex app-server", logged, "范围外的 Codex 不应查询额度")
                 self.assertNotIn("agy ", logged, "范围外的 Antigravity 不应查询额度")

@@ -620,17 +620,15 @@ class SnapshotTests(unittest.TestCase):
             res_missing = cap.probe('claude', 'deepseek-r1', 'high', '/', route_id='route-nonexistent')
             self.assertEqual(res_missing, {'status': 'failed', 'method': 'probe', 'reason': 'unauthenticated'})
 
-        # 2. 通过 ROUTE_SECRET_<REF> 与默认路由文件加载模型映射与凭据
-        with patch.dict('os.environ', {'ROUTE_SECRET_CRED_DEEPSEEK_COMPAT': 'sk-deepseek-test'}, clear=False), \
-             patch.object(cap, 'command', return_value=(0, '{"type":"result","is_error":false,"result":"MODEL_OK"}')) as cmd_mock:
-            res_ok = cap.probe('claude', 'deepseek-r1', 'high', '/', route_id='route-deepseek-compat')
-            self.assertEqual(res_ok['status'], 'passed')
-            called_args = cmd_mock.call_args.args[0]
-            called_env = cmd_mock.call_args.kwargs.get('env') or {}
-            # deepseek-r1 在 route-deepseek-compat 中映射为 deepseek-v4-pro
-            self.assertIn('deepseek-v4-pro', called_args)
-            self.assertEqual(called_env.get('ANTHROPIC_BASE_URL'), 'https://api.deepseek.com/anthropic')
-            self.assertEqual(called_env.get('ANTHROPIC_API_KEY'), 'sk-deepseek-test')
+        # 模型进程即使能看到凭据，也不得绕过调度器的回环代理。
+        for proxy in (None, {"baseUrl": "http://127.0.0.1:1234", "tokens": {}},
+                      {"baseUrl": "https://other.invalid", "tokens": {"route-zhipu-compat": "synthetic"}}):
+            with patch.dict(os.environ, {"ROUTE_SECRET_CRED_ZHIPU_COMPAT": "synthetic"}), \
+                    patch.object(cap, "command") as command, patch.object(cap, "load_route_secret") as read:
+                result = cap.probe("claude", "glm-test", "high", "/", route_id="route-zhipu-compat", probe_proxy=proxy)
+                self.assertEqual(result["status"], "failed")
+                read.assert_not_called()
+                command.assert_not_called()
 
         # 3. 不同 UID 下无长期密钥读取权限时，无代理凭据则 fail-closed；通过 _probeProxy 短效代理令牌探测则成功且不污染全局环境
         with tempfile.TemporaryDirectory() as tmp:
@@ -699,7 +697,8 @@ class SnapshotTests(unittest.TestCase):
                 'baseUrl': 'http://127.0.0.1:43210',
                 'tokens': {'route-custom-gw': 'short-lived-proxy-token-xyz'},
             })
-            with patch.dict('os.environ', {'CLAUDE_ROUTES_SECRETS_FILE': str(secret_file)}, clear=False), \
+            with patch.dict('os.environ', {'CLAUDE_ROUTES_SECRETS_FILE': str(secret_file),
+                                           'ANTHROPIC_AUTH_TOKEN': 'sentinel', 'CLAUDE_ROUTES_JSON': 'sentinel'}), \
                  patch('os.geteuid', return_value=99999), \
                  patch.object(cap, 'command', return_value=(0, '{"type":"result","is_error":false,"result":"MODEL_OK"}')) as cmd_proxy:
                 res_with_proxy = {r['id']: r for r in cap.validate(v2_cfg_with_proxy, info, '/')}
@@ -710,6 +709,8 @@ class SnapshotTests(unittest.TestCase):
                 self.assertEqual(res_with_proxy['verifier']['method'], 'probe')
                 called_args = cmd_proxy.call_args.args[0]
                 called_env = cmd_proxy.call_args.kwargs.get('env') or {}
+                self.assertNotIn('ANTHROPIC_AUTH_TOKEN', called_env)
+                self.assertNotIn('CLAUDE_ROUTES_JSON', called_env)
                 self.assertEqual(called_env.get('ANTHROPIC_BASE_URL'), 'http://127.0.0.1:43210')
                 self.assertEqual(called_env.get('ANTHROPIC_API_KEY'), 'short-lived-proxy-token-xyz')
                 # 经回环代理探测时保持绑定请求模型名（由代理侧负责改写为 upstreamModel 并注入长期密钥）
@@ -719,13 +720,14 @@ class SnapshotTests(unittest.TestCase):
         # 通配符模型探测：未显式在 models 中声明的模型通过 '*' 透传
         with patch.dict('os.environ', {'ROUTE_SECRET_CRED_DEEPSEEK_COMPAT': 'sk-deepseek-test'}, clear=False), \
              patch.object(cap, 'command', return_value=(0, '{"type":"result","is_error":false,"result":"MODEL_OK"}')) as cmd_mock:
-            res_ok = cap.probe('claude', 'deepseek-v5-preview', 'high', '/', route_id='route-deepseek-compat')
+            res_ok = cap.probe('claude', 'deepseek-v5-preview', 'high', '/', route_id='route-deepseek-compat',
+                               probe_proxy={'baseUrl': 'http://127.0.0.1:1234', 'tokens': {'route-deepseek-compat': 'temporary'}})
             self.assertEqual(res_ok['status'], 'passed')
             called_args = cmd_mock.call_args.args[0]
             self.assertIn('deepseek-v5-preview', called_args)
 
     def test_claude_routes_json_env_probe_and_fail_closed(self):
-        # 1. 有效的 CLAUDE_ROUTES_JSON 能够加载并在 probe 中生效
+        # 1. 即使登记中含凭据，仍须经回环令牌探测。
         env_routes = {
             'routes': [{
                 'id': 'route-env-test',
@@ -739,13 +741,9 @@ class SnapshotTests(unittest.TestCase):
         with patch.dict('os.environ', {'CLAUDE_ROUTES_JSON': json.dumps(env_routes)}, clear=False), \
              patch.object(cap, 'command', return_value=(0, '{"type":"result","is_error":false,"result":"MODEL_OK"}')) as cmd_mock:
             res_ok = cap.probe('claude', 'custom-model', 'high', '/', route_id='route-env-test')
-            self.assertEqual(res_ok['status'], 'passed')
-            called_args = cmd_mock.call_args.args[0]
-            called_env = cmd_mock.call_args.kwargs.get('env') or {}
-            self.assertIn('custom-model', called_args)
-            self.assertEqual(called_env.get('ANTHROPIC_BASE_URL'), 'https://api.env-test.com/anthropic')
+            self.assertEqual(res_ok['status'], 'failed')
+            cmd_mock.assert_not_called()
 
-        # 2. 格式错误的 CLAUDE_ROUTES_JSON 必须 fail-closed（向 stderr 输出警告，返回 unauthenticated，严禁回退默认文件）
         with patch.dict('os.environ', {'CLAUDE_ROUTES_JSON': 'invalid-json'}, clear=False):
             res_err = cap.probe('claude', 'deepseek-flash', 'high', '/', route_id='route-deepseek-compat')
             self.assertEqual(res_err, {'status': 'failed', 'method': 'probe', 'reason': 'unauthenticated'})

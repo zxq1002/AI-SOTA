@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { isDeepStrictEqual } from 'node:util';
@@ -15,6 +16,7 @@ import {
   checkQuorumDiversity,
   checkModelConfig,
   inferOrigin,
+  resolveInterpretationRunners,
   defaultsV2,
   validateCompatibleRoutes,
   verifyCandidate,
@@ -1926,4 +1928,94 @@ test('部署默认宿主模型留空时后台保留空值语义，不把议题�
     assert.doesNotMatch(preflightSettings.body, /执行器部署默认宿主模型：deepseek-v4\.1-flash/);
     assert.match(preflightSettings.body, /当前无运行中的讨论议题，空闲时不显示上次会话/);
   } finally { await app.close(); db.close(); }
+});
+
+test('智谱官方路由的端点在站点和调度器上判定一致，漂移只影响该路由', () => {
+  const registered = loadRegisteredRoutes();
+  const official = registered.find(r => r.id === 'route-zhipu-compat');
+  assert.ok(official);
+  assert.equal(official.credentialRef, 'cred-zhipu-compat');
+  assert.equal(official.originAssurance, 'approved-route');
+  assert.ok(Object.keys(official.models).length > 0);
+  assert.ok(!Object.hasOwn(official.models, '*'));
+  const accepted = ['https://open.bigmodel.cn/api/anthropic', 'HTTPS://OPEN.BIGMODEL.CN:443/api/anthropic/'];
+  const rejected = [
+    'http://open.bigmodel.cn/api/anthropic', 'https://open.bigmodel.cn:444/api/anthropic',
+    'https://other.invalid/api/anthropic', 'https://open.bigmodel.cn/API/anthropic',
+    'https://user@open.bigmodel.cn/api/anthropic', 'https://open.bigmodel.cn/api/anthropic?type=2',
+    'https://open.bigmodel.cn/api/anthropic#fragment', 'https://open.bigmodel.cn/x/../api/anthropic',
+    'https://open.bigmodel.cn/api/anthropic?', 'https://open.bigmodel.cn/api/anthropic#',
+  ];
+  const routes = [...accepted, ...rejected].map(endpoint => ({ ...official, endpoint }));
+  const expected = routes.map(r => accepted.includes(r.endpoint));
+  const site = routes.map(route => {
+    const [other, checked] = validateCompatibleRoutes([registered.find(r => r.id === 'native'), route]);
+    assert.equal(other.endpointDrifted, undefined);
+    return !checked.endpointDrifted;
+  });
+  assert.deepEqual(site, expected);
+  const check = spawnSync('python3', ['-B', '-c',
+    'import sys,json; from discuss.worker import is_official_zhipu_route; print(json.dumps([is_official_zhipu_route(r) for r in json.load(sys.stdin)]))'],
+    { input: JSON.stringify(routes), encoding: 'utf8' });
+  assert.equal(check.status, 0, check.stderr);
+  assert.deepEqual(JSON.parse(check.stdout), expected);
+});
+
+test('智谱兼容路由只接纳显式模型并沿用来源、核验席与独立终审约束', () => {
+  const config = defaultsV2();
+  for (const b of Object.values(config.bindings)) {
+    if (b.runnerType === 'claude') Object.assign(b, { routeId: 'route-zhipu-compat', modelId: 'glm-5.4' });
+  }
+  const checked = checkModelConfig(config);
+  const verifier = checked.bindings['binding-verifier'];
+  assert.equal(verifier.canonicalOriginKey, 'zhipu:glm');
+  assert.equal(verifier.votingPolicy, 'ordinary_required');
+  assert.equal(checked.bindings[checked.finalReview.bindingRef].canonicalOriginKey, 'openai:gpt');
+  config.bindings['binding-verifier'].modelId = 'glm-unknown';
+  assert.throws(() => checkModelConfig(config), /未包含模型|未覆盖模型/);
+});
+
+test('智谱端点漂移禁止保存及解读，设置页禁用并告警，其他路由仍可保存或重置', () => {
+  const old = process.env.CLAUDE_ROUTES_JSON;
+  const routes = loadRegisteredRoutes();
+  const frozen = defaultsV2();
+  const active = defaultsV2();
+  const id = 'route-zhipu-compat';
+  for (const b of Object.values(active.bindings)) {
+    if (b.runnerType === 'claude') Object.assign(b, { routeId: id, modelId: 'glm-5.4' });
+  }
+  const checked = checkModelConfig(active);
+  routes.find(r => r.id === id).endpoint = 'https://gateway.invalid';
+  process.env.CLAUDE_ROUTES_JSON = JSON.stringify({ routes });
+  try {
+    assert.doesNotThrow(() => checkModelConfig(frozen));
+    assert.equal(inferOrigin('claude', 'glm-5.4', null, id).assurance, 'unknown');
+    const options = resolveInterpretationRunners({
+      discussionModels: { info: () => ({ active: checked }) }, worker: { agents: { claude: '2.1' } },
+    });
+    const claude = options.find(o => o.runnerType === 'claude');
+    assert.equal(claude.enabled, false);
+    assert.match(claude.reason, /智谱官方路由端点已漂移/);
+    for (const [routeId, model] of [[id, 'glm-5.4'], ['native', 'claude-sonnet-5-5'],
+      ['route-deepseek-compat', 'deepseek-v4-pro'], ['route-opencode-compat', 'glm-5.3'], [null, null]]) {
+      const { db, models, online } = fixture();
+      try {
+        online(2);
+        const form = { protocol: 2, routeId, host_model: model, 'primary-chair_model': model, verifier_model: model };
+        if (routeId === id) {
+          assert.throws(() => models.save(form, 'admin'), /智谱官方路由端点已漂移/);
+          const info = models.info();
+          assert.equal(info.registeredRoutes.find(r => r.id === id).endpointDrifted, true);
+          const html = String(discussionModelsBlock({ ...info, active: checked }, 'csrf'));
+          assert.match(html, /value="route-zhipu-compat"\s+disabled/);
+          assert.match(html, /智谱官方路由端点已漂移，该路由已停用/);
+        } else {
+          assert.doesNotThrow(() => models.save(form, 'admin', { reset: !routeId }));
+        }
+      } finally { db.close(); }
+    }
+  } finally {
+    if (old === undefined) delete process.env.CLAUDE_ROUTES_JSON;
+    else process.env.CLAUDE_ROUTES_JSON = old;
+  }
 });

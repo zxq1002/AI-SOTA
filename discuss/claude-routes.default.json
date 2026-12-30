@@ -283,6 +283,38 @@
           "modelFamily": "opencode"
         }
       }
+    },
+    {
+      "id": "route-zhipu-compat",
+      "version": "1",
+      "name": "智谱 GLM Coding Plan（官方 Anthropic 兼容）",
+      "endpoint": "https://open.bigmodel.cn/api/anthropic",
+      "credentialRef": "cred-zhipu-compat",
+      "originVendor": "zhipu",
+      "modelFamily": "glm",
+      "originAssurance": "approved-route",
+      "models": {
+        "glm-5.4": {
+          "upstreamModel": "glm-5.4",
+          "originVendor": "zhipu",
+          "modelFamily": "glm"
+        },
+        "glm-5.3": {
+          "upstreamModel": "glm-5.3",
+          "originVendor": "zhipu",
+          "modelFamily": "glm"
+        },
+        "glm-5.3-flash": {
+          "upstreamModel": "glm-5.3-flash",
+          "originVendor": "zhipu",
+          "modelFamily": "glm"
+        },
+        "glm-5.2": {
+          "upstreamModel": "glm-5.2",
+          "originVendor": "zhipu",
+          "modelFamily": "glm"
+        }
+      }
     }
   ]
 }

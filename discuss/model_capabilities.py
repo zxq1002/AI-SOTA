@@ -874,28 +874,13 @@ def probe(provider, model, effort, cwd, upstream_provider=None, route_id=None, p
             proxy_base = eff_proxy.get("baseUrl") if isinstance(eff_proxy, dict) else None
             proxy_tokens = (eff_proxy.get("routeTokens") or eff_proxy.get("tokens")) if isinstance(eff_proxy, dict) else None
             proxy_token = proxy_tokens.get(route_id) if isinstance(proxy_tokens, dict) else None
-            if proxy_base and proxy_token:
-                probe_env = os.environ.copy()
-                probe_env["ANTHROPIC_BASE_URL"] = str(proxy_base).strip()
-                probe_env["ANTHROPIC_API_KEY"] = str(proxy_token).strip()
-            else:
-                route = load_route_credentials(route_id, extra_routes=extra_routes)
-                if not route or not route.get("endpoint"):
-                    return {'status': 'failed', 'method': 'probe', 'reason': 'unauthenticated'}
-                api_key = route.get("secret") or route.get("apiKey") or load_route_secret(route.get("credentialRef", ""), route.get("id", ""))
-                if not api_key:
-                    return {'status': 'failed', 'method': 'probe', 'reason': 'unauthenticated'}
-                probe_env = os.environ.copy()
-                probe_env["ANTHROPIC_BASE_URL"] = route["endpoint"]
-                probe_env["ANTHROPIC_API_KEY"] = api_key
-                probe_env["ANTHROPIC_AUTH_TOKEN"] = api_key
-                models_map = route.get("models") or {}
-                if model in models_map and isinstance(models_map[model], dict):
-                    target_model = models_map[model].get("upstreamModel") or model
-                elif "*" in models_map and isinstance(models_map["*"], dict):
-                    target_model = models_map["*"].get("upstreamModel") or model
-                    if target_model == "*":
-                        target_model = model
+            if (not isinstance(proxy_base, str) or not re.fullmatch(r"http://127[.]0[.]0[.]1:[0-9]{1,5}", proxy_base)
+                    or not isinstance(proxy_token, str) or not proxy_token.strip()):
+                return {'status': 'failed', 'method': 'probe', 'reason': 'unauthenticated'}
+            probe_env = {k: v for k, v in os.environ.items()
+                         if not k.startswith("ROUTE_SECRET_") and k not in ("ANTHROPIC_AUTH_TOKEN", "ZHIPU_BALANCE_FILE", "CLAUDE_ROUTES_JSON")}
+            probe_env["ANTHROPIC_BASE_URL"] = str(proxy_base).strip()
+            probe_env["ANTHROPIC_API_KEY"] = str(proxy_token).strip()
         args = ['claude', '--safe-mode', '--print', prompt, '--model', target_model]
         if effort:
             args.extend(['--effort', effort])

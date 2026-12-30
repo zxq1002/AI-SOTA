@@ -42,6 +42,205 @@ class LoopbackProxyTests(unittest.TestCase):
         self.tmp.cleanup()
         self.env_patcher.stop()
 
+    def test_zhipu_proxy_and_usage_boundary(self):
+        paths = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                paths.append(self.path)
+                self.send_response(429)
+                self.send_header("X-Private", "sentinel")
+                self.end_headers()
+                self.wfile.write(json.dumps({"error": {"code": business_code, "message": "sentinel"}}).encode())
+
+            def do_GET(self):
+                paths.append(self.path)
+                if self.path == "/slow":
+                    time.sleep(0.5)
+                    return
+                self.send_response(302 if self.path == "/redirect" else 200)
+                self.send_header("Location", "/forbidden")
+                self.end_headers()
+                if self.path == "/redirect":
+                    return
+                self.wfile.write(b'{"code":401,"success":false}' if self.path == "/auth" else b" " * 1048577)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{server.server_port}"
+        route = {"id": worker.ZHIPU_ROUTE, "originVendor": "zhipu", "modelFamily": "glm",
+                 "endpoint": base, "originAssurance": "approved-route", "credentialRef": "cred-zhipu-compat",
+                 "models": {"glm-test": {"upstreamModel": "glm-test"}}}
+        with patch.object(worker, "OFFICIAL_ZHIPU_ENDPOINT", base), patch.object(worker, "load_route_secret", return_value="synthetic"):
+            token = self.proxy.issue_token("topic", 1, "lease", "r1", 1, 1, "verifier", "glm-test", route, call_id="req")
+            business_code = 1308
+            req = urllib.request.Request(self.proxy.base_url + "/v1/messages", data=b'{"model":"glm-test"}',
+                                         headers={"x-api-key": token, "Content-Type": "application/json"})
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                self.opener.open(req, timeout=5)
+            with cm.exception as exc:
+                self.assertEqual(exc.code, 429)
+                body = exc.read().decode()
+                self.assertIn("1308", body)
+                self.assertNotIn("sentinel", body + str(exc.headers))
+            business_code = 1309
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                self.opener.open(req, timeout=5)
+            with cm.exception as exc:
+                self.assertNotRegex(exc.read().decode(), "1309|sentinel")
+            with patch.object(urllib.request, "build_opener") as opener:
+                opener.return_value.open.side_effect = OSError("sentinel")
+                with self.assertRaises(urllib.error.HTTPError) as cm:
+                    self.opener.open(req, timeout=5)
+                with cm.exception as exc:
+                    self.assertEqual(json.load(exc)["error"]["message"], "Zhipu upstream unavailable")
+        for path, status in (("/auth", "auth"), ("/redirect", "unknown"), ("/large", "unknown")):
+            with patch.object(worker, "ZHIPU_USAGE_URL", base + path):
+                self.assertEqual(worker.fetch_zhipu_balance("synthetic")["status"], status)
+        self.assertEqual(paths, ["/v1/messages", "/v1/messages", "/auth", "/redirect", "/large"])
+        with patch.object(worker, "ZHIPU_USAGE_URL", base + "/slow"):
+            started = time.monotonic()
+            self.assertEqual(worker.fetch_zhipu_balance("synthetic", timeout=0.1)["status"], "unknown")
+            self.assertLess(time.monotonic() - started, 0.45)
+            with patch.object(worker, "OFFICIAL_ZHIPU_ENDPOINT", base), patch.object(worker, "load_route_secret", return_value="synthetic"):
+                with self.assertRaises(worker.Cancelled):
+                    worker.zhipu_snapshot(route, cancelled=lambda: True)
+        with patch.object(worker, "load_route_secret") as secret:
+            with self.assertRaises(worker.RouteConfigurationError):
+                worker.zhipu_snapshot(route)
+            secret.assert_not_called()
+
+    def test_zhipu_windows_and_account_boundaries(self):
+        def sample(value, reset=1900000000000):
+            return worker.parse_zhipu_balance({"code": 200, "success": True, "data": {"limits": [
+                {"type": "TIME_LIMIT", "unit": 3, "number": 5, "percentage": 100},
+                {"type": "CREDIT_LIMIT", "unit": 3, "number": 5, "percentage": value,
+                 "nextResetTime": reset, "secret": "sentinel"}]}})
+        for value, status in [(0, "ok"), (79.99, "ok"), (80, "warning"), (95, "quota_blocked"), (100, "exhausted"),
+                              (True, "unknown"), ("80", "unknown"), (float("nan"), "unknown"), (-1, "unknown"), (101, "exhausted")]:
+            payload = sample(value)
+            self.assertEqual(payload["status"], status)
+            self.assertNotIn("sentinel", str(payload))
+        missing_success = {"code": 200, "data": {"limits": [
+            {"type": "CREDIT_LIMIT", "unit": 6, "number": 1, "percentage": 10}]}}
+        self.assertEqual(worker.parse_zhipu_balance(missing_success)["status"], "unknown")
+        for code in worker.ZHIPU_LIMIT_CODES:
+            self.assertEqual(worker.parse_zhipu_balance({"code": code})["status"], "rate_limited")
+        self.assertEqual(worker.parse_zhipu_balance({"code": 1001})["status"], "auth")
+        self.assertEqual(worker.parse_zhipu_balance(None, 429)["status"], "rate_limited")
+        self.assertEqual(worker.parse_zhipu_balance(None, 403)["status"], "auth")
+        self.assertEqual(worker.fetch_zhipu_balance(None)["status"], "auth")
+        pre = json.dumps(sample(30))
+        for post, status, net in [(sample(32.5), "ok", 2.5), (sample(10), "reset", None),
+                                  (sample(34, 1900100000000), "reset", None), (sample(33, None), "incomparable", None),
+                                  (sample(None), "missing", None)]:
+            result = worker.account_change(pre, json.dumps(post), False, is_compat=True)
+            self.assertEqual(result["status"], status)
+            self.assertEqual(result["windows"]["rolling_5h"]["net"], net)
+        for concurrent in (True, None):
+            result = worker.account_change(pre, json.dumps(sample(34)), concurrent, is_compat=True)
+            self.assertIsNone(result["windows"]["rolling_5h"]["net"])
+        payload = sample(95)
+        detail = {"level": 2, "lines": ["数据来源：智谱官方用量 API（实时，不消耗额度）",
+                                        "智谱额度达到阻断阈值", *worker.zhipu_lines(payload)]}
+        self.assertTrue(worker.verify_zhipu_preflight(detail, payload))
+        self.assertEqual(detail["_blocking_reset"], 1900000000)
+        self.assertFalse(worker.verify_zhipu_preflight(detail, sample(96)))
+
+    def test_zhipu_probe_evidence_and_route_authority(self):
+        route = next(r for r in json.loads((Path(__file__).parent / "claude-routes.default.json").read_text())["routes"]
+                     if r["id"] == worker.ZHIPU_ROUTE)
+        model = next(iter(route["models"]))
+        config = {"protocol": 2, "routes": [route], "host": {"bindingRef": "host"},
+                  "bindings": {"host": {"runnerType": "claude", "routeId": route["id"], "modelId": model}}}
+        w = worker.Worker()
+        w.model_config = config
+        w.proxy = self.proxy
+        drift = dict(route, endpoint="https://other.invalid")
+        self.assertFalse(worker.is_official_zhipu_route(dict(route, originVendor="other")))
+        with self.assertRaises(worker.RouteConfigurationError):
+            worker.check_zhipu_route(dict(route, models={"*": {}}))
+        self.assertEqual(worker.claude_route_runtime(route, model), (model, {}))
+        with patch.object(worker, "load_registered_routes", return_value=[drift]), \
+             patch.object(worker, "isolation_blocked", return_value=None), patch.object(worker, "AGENT_USER", "test"), \
+             patch.object(worker, "run_agent", return_value=SimpleNamespace(returncode=0, stdout="")), \
+             patch.object(worker, "load_route_secret") as secret:
+            with self.assertRaisesRegex(worker.RouteConfigurationError, "漂移"):
+                w.get_route_by_id(route["id"])
+            self.assertIn("漂移", w.check_ready())
+            secret.assert_not_called()
+
+        def probe(*args, input_text, **kwargs):
+            cfg = json.loads(input_text)["config"]
+            self.assertNotIn("sentinel", input_text)
+            token = cfg["_probeProxy"]["routeTokens"][route["id"]]
+            self.proxy.tokens[token]["evidence"] = evidence
+            return SimpleNamespace(returncode=0, stdout='{"results":[{"status":"passed"}]}')
+
+        valid = dict(status=200, modelVerified=True, requestModel=model)
+        job = dict(id="candidate", token="lease", config=config)
+        with patch.object(w, "proxy", None), patch.object(worker, "run_agent") as launch, \
+             patch.object(worker, "api", side_effect=[{"job": job}, {}]) as api:
+            w.process_model_job()
+            self.assertTrue(api.call_args.args[2]["failed"])
+            launch.assert_not_called()
+        for routes, evidence, failed in [([], [valid], True), ([drift], [valid], True),
+                                         ([route], [], True), ([route], [dict(valid, modelVerified=False)], True),
+                                         ([route], [dict(valid, requestModel="unexpected")], True),
+                                         ([dict(route, secret="sentinel", apiKey="sentinel")], [valid], False)]:
+            with self.subTest(routes=len(routes), evidence=evidence), \
+                 patch.object(worker, "load_registered_routes", return_value=routes), \
+                 patch.object(worker, "load_route_secret", return_value="synthetic"), \
+                 patch.object(worker, "run_agent", side_effect=probe) as launch, \
+                 patch.object(worker, "api", side_effect=[{"job": job}, {}]) as api:
+                w.process_model_job()
+                self.assertEqual(api.call_args.args[2].get("failed", False), failed)
+                if not routes or routes == [drift]:
+                    launch.assert_not_called()
+
+    def test_zhipu_child_and_credentials(self):
+        ref = "cred-zhipu-compat"
+        credentials = self.state_dir / "secrets.json"
+        credentials.write_text(json.dumps({ref: "from-file"}))
+        credentials.chmod(0o600)
+        with patch.dict(os.environ, dict(CREDENTIALS_DIRECTORY=str(self.state_dir),
+                        CLAUDE_ROUTES_SECRETS_FILE=str(credentials), ROUTE_SECRET_CRED_ZHIPU_COMPAT="from-env",
+                        ZHIPU_BALANCE_FILE="private")):
+            (self.state_dir / ref).write_text("from-systemd")
+            self.assertEqual(worker.load_route_secret(ref), "from-systemd")
+            (self.state_dir / ref).unlink()
+            self.assertEqual(worker.load_route_secret(ref), "from-file")
+            credentials.unlink()
+            self.assertEqual(worker.load_route_secret(ref), "from-env")
+            for env in (worker.child_env(), worker.quota_child_env()):
+                subprocess.run([sys.executable, "-c", 'import os; assert "ZHIPU_BALANCE_FILE" not in os.environ; '
+                                'assert not any(k.startswith("ROUTE_SECRET_") for k in os.environ)'], env=env, check=True)
+
+    def test_zhipu_stage_archive(self):
+        w = worker.Worker.__new__(worker.Worker)
+        w.topic, w.model_config, w.council_dispatch, w.preflight_out = {}, None, None, None
+        w.cancel = threading.Event()
+        w.report = Mock()
+        w.is_compatible_route = lambda: True
+        wd = self.state_dir
+        (wd / "sota").mkdir(exist_ok=True)
+        def snapshot(used):
+            return json.dumps({"provider": "zhipu", "status": "ok", "secret": "sentinel",
+                               "windows": [{"id": "weekly", "used_percent": used, "next_reset_at": 1900000000}]})
+        with patch.object(worker, "USAGE_SNAPSHOTS", False):
+            w.record_stage_usage(wd, "r1", "r1-a1", worker.now_iso(), snapshot(10), snapshot(12.5), {}, 0)
+        raw = (wd / "sota/usage/r1-a1/host.json").read_text()
+        self.assertNotIn("sentinel", raw)
+        usage = json.loads(raw)["claude_usage"]
+        self.assertEqual(usage["provider"], "zhipu")
+        self.assertEqual(usage["windows"]["weekly"]["net"], 2.5)
+        self.assertIn("智谱", str(w.report.call_args_list))
+
     def test_proxy_dynamic_port_and_auth_check(self):
         self.assertGreater(self.proxy.port, 0)
         self.assertTrue(self.proxy.base_url.startswith("http://127.0.0.1:"))
@@ -565,7 +764,15 @@ class CouncilDispatchResponseTests(unittest.TestCase):
         control.project_env = {}
         self.control = control
 
-        def cli(cmd, *, input_text, **_):
+        real_run = worker.run_agent
+
+        def cli(cmd, *, input_text, **kwargs):
+            with patch.dict(os.environ, ZHIPU_BALANCE_FILE="private", ROUTE_SECRET_TEST="synthetic"), \
+                 patch.object(worker, "agent_command", side_effect=lambda *args: [
+                     sys.executable, "-c", 'import os; assert "ZHIPU_BALANCE_FILE" not in os.environ; '
+                     'assert not any(k.startswith("ROUTE_SECRET_") for k in os.environ)']):
+                child = real_run(cmd, input_text=input_text, **kwargs)
+                self.assertEqual(child.returncode, 0, child.stderr)
             job = json.loads(input_text)
             self.assertEqual(job["prompt"], "核验\n\nSeat responsibility:\n核验")
             self.assertNotIn("apiKey", job)

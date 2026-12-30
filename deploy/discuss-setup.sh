@@ -390,6 +390,7 @@ try:
     # 随包曾发布的官方默认端点：仅当现有端点仍是这些已知值时才自动升级，
     # 自定义网关端点保留并告警，避免覆盖运维反代。
     official_endpoints = {
+        "route-zhipu-compat": {"https://open.bigmodel.cn/api/anthropic"},
         "route-opencode-compat": {
             "https://opencode.ai/inference/anthropic",
             "https://opencode.ai/inference/go",

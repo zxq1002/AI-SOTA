@@ -762,3 +762,50 @@ test('resolveInterpretationRunners 保持既有契约并附带无密钥绑定身
   assert.ok(claude.binding.bindingSummary.includes('claude'));
   assert.equal(JSON.stringify(claude.binding).toLowerCase().includes('apikey'), false);
 });
+
+test('预检快照受限时保留智谱来源、阻断原因与两个窗口', () => {
+  const lines = ['数据来源：智谱官方用量 API（实时，不消耗额度）', '智谱额度达到阻断阈值',
+    '5 小时窗口：已用 95%（剩余 5%） ⛔ 未提供重置时间', '周窗口：已用 20%（剩余 80%） ✅ 未提供重置时间'];
+  const packed = compactWorkerPreflight({ providers: { Claude: { level: 2, lines } } }, { maxBytes: 320 });
+  assert.match(packed.providers.Claude.lines[0], /智谱官方用量 API.*阻断.*95%.*20%/);
+});
+
+test('智谱登记漂移时仅拒绝引用该路由的手工刷新', () => {
+  const old = process.env.CLAUDE_ROUTES_JSON;
+  const cfg = defaultsV2();
+  const routes = structuredClone(cfg.routes);
+  routes.find(r => r.id === 'route-zhipu-compat').endpoint = 'https://gateway.invalid';
+  process.env.CLAUDE_ROUTES_JSON = JSON.stringify({ routes });
+  try {
+    for (const mode of ['native', 'binding', 'inline', 'seat', 'route-deepseek-compat', 'route-opencode-compat']) {
+      const db = openDb(':memory:');
+      try {
+        const active = structuredClone(cfg);
+        if (mode === 'binding') Object.assign(active.bindings[active.host.bindingRef],
+          { routeId: 'route-zhipu-compat', modelId: 'glm-5.4' });
+        if (mode === 'inline') active.host = { runnerType: 'claude', routeId: 'route-zhipu-compat', modelId: 'glm-5.4' };
+        if (mode === 'seat') {
+          const seat = active.council.seats[0];
+          seat.routeId = 'route-zhipu-compat';
+          // 使用登记的模型，防止未映射模型校验掩盖席位端点漂移。
+          active.bindings[seat.bindingRef].modelId = 'glm-5.4';
+        }
+        if (mode.startsWith('route-')) {
+          for (const b of Object.values(active.bindings)) {
+            if (b.runnerType === 'claude') Object.assign(b, { routeId: mode,
+              modelId: mode === 'route-deepseek-compat' ? 'deepseek-v4-pro' : 'glm-5.3' });
+          }
+        }
+        // 直接传冻结配置，避免数据库读取时的旧配置隔离将其替换为默认配置。
+        const service = createWorkerPreflight({ db, discussionModels: { active: () => active },
+          topics: { getMaintenanceGate: () => ({ mode: 'normal', maintenanceGeneration: 1 }) } });
+        const request = () => service.requestRefresh({ worker: onlineWorker(db) });
+        if (['binding', 'inline', 'seat'].includes(mode)) assert.throws(request, /讨论配置不可用/);
+        else assert.equal(request().request.status, 'pending');
+      } finally { db.close(); }
+    }
+  } finally {
+    if (old === undefined) delete process.env.CLAUDE_ROUTES_JSON;
+    else process.env.CLAUDE_ROUTES_JSON = old;
+  }
+});
