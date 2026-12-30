@@ -140,6 +140,41 @@ class CapabilityTests(unittest.TestCase):
 
 
 class SnapshotTests(unittest.TestCase):
+    def test_compatible_r1_prompt_distinguishes_archive_from_copy(self):
+        cfg = {'protocol': 2, 'rows': [{'id': 'advisor', 'provider': 'claude', 'routeId': 'compat'}]}
+        prompt = worker.build_prompt(worker.HOME / 'debates/example', 'r1', {'modelConfig': cfg})
+        self.assertIn('runs/<阶段>-<序号>', prompt)
+        self.assertIn('不得填写 council-r1 或 review-rN', prompt)
+        self.assertRegex(prompt, r'本阶段特有字段：.*"archive_dir".*最新一次正式运行.*runs/r1-<序号>.*不得填写 council-r1')
+        self.assertIn('复制到 debates/example/council-r1/', prompt)
+        self.assertNotIn('归档到 debates/example/council-r1/', prompt)
+
+    def test_r1_model_archive_requires_latest_run(self):
+        w = worker.Worker.__new__(worker.Worker)
+        w.model_config = config()
+        expected = worker.configured_seats(w.model_config, json.loads(worker.MODEL_DEFAULTS.read_text()))
+        plan = expected['seats'] + [dict(expected['seats'][0], seat='chair-synthesis')]
+        with tempfile.TemporaryDirectory() as tmp:
+            wd = Path(tmp).resolve()
+            for name in ('runs/r1-1', 'runs/r1-2'):
+                archive = wd / name
+                (archive / 'config').mkdir(parents=True)
+                (archive / 'plan').mkdir()
+                (archive / 'config/council-seats.json').write_text(json.dumps(expected))
+                (archive / 'plan/seats.json').write_text(json.dumps(plan))
+            for name, reason in [('council-r1', '不是本阶段的正式运行归档'),
+                                 ('runs/r1-1', '最新一次正式运行是 runs/r1-2')]:
+                with self.subTest(name=name):
+                    with self.assertRaisesRegex(RuntimeError, reason) as exc:
+                        w.verify_model_archive(wd, 'r1', {'archive_dir': name})
+                    self.assertIn(name, str(exc.exception))
+            for result in ({}, {'archive_dir': 'runs/r1-2'}):
+                w.verify_model_archive(wd, 'r1', result)
+            (wd / 'runs/r1-2/plan/seats.json').write_text('[]')
+            for result in ({}, {'archive_dir': 'runs/r1-2'}):
+                with self.assertRaisesRegex(RuntimeError, '冻结快照不一致'):
+                    w.verify_model_archive(wd, 'r1', result)
+
     def test_archive_config_and_plan_must_match_frozen_snapshot(self):
         cfg = config(); expected = worker.configured_seats(cfg, json.loads(worker.MODEL_DEFAULTS.read_text()))
         with tempfile.TemporaryDirectory() as tmp:
