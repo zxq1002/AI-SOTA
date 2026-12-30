@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v1.93.0 |
+| 版本 | v1.94.0 |
 | 更新日期 | 2026-12-30 |
 | 运行环境 | Node.js 26（容器内）、SQLite（Node 内置 `node:sqlite`）、Caddy 2；讨论执行器为宿主机上的 Python 3（仅标准库）+ systemd 服务 |
 | 部署目标 | ARM64（aarch64）Linux，Docker Compose |
@@ -51,6 +51,7 @@
 | AI 使用偏好 | `robots.txt` 按 [Content Signals Policy](https://contentsignals.org/) 声明 `search=yes, ai-input=yes, ai-train=no`：允许搜索索引与 AI 实时读取、引用，不允许用于训练或微调模型；政策正文以注释置于文件开头。信号只表达偏好与权利保留，不构成技术限制；取值在 `src/lib/robots.js` 的 `CONTENT_SIGNAL` 中修改 |
 | 缓存主动刷新 | 报告与科技资讯的新发、更新、上线、恢复/删除历史版本、上下架、删除、改 slug/可见性、分组/主报告调整、脱敏复查生效及资讯采用/恢复/更正归属日等变更落库后，按变更前后公开 URL 并集异步清理 Cloudflare 边缘缓存（Purge by URL，不做全站 purge，失败/超时/未配置不阻断主流程，记入审计与日志）；后台「设置 → Cloudflare 缓存刷新」提供默认开启的全局开关，报告与资讯详情页提供带 CSRF、同源校验与短冷却限流的手工刷新按钮（允许对刚下架/改私密/已删除资讯兜底清理）。凭据 `CLOUDFLARE_ZONE_ID`/`CLOUDFLARE_API_TOKEN` 仅在服务器环境变量配置，不展示/不可后台编辑。见[部署与运维](docs/deployment.md#公开内容页缓存与-cloudflare-规则)与[后台使用](docs/usage.md) |
 | 内容页访问次数 | 仅在已上架且公开的报告内容页 `/r/:slug`（含 `/s/:code` 跳转后的规范路径）与科技资讯内容页 `/briefings/:slug` 异步展示「今日访问」「近 30 天访问」：页面输出默认隐藏但预留固定槽位的静态占位（报告页位于文档日期摘要后，与信息卡/摘要/操作栏内联，信息卡列宽受可用空间约束且长版本号/日期时间/篇幅等字段可在卡内折行，桌面第三列按不换行操作栏预留宽度；资讯页位于「AI 生成 / 上架方式 / 版本」同一 `.briefing-meta` 行内），`site.js` 请求同源只读接口 `GET /r/:slug/views`、`GET /briefings/:slug/views`（`Cache-Control: no-store`，不受 `/api/` 来源白名单影响），由服务端复用现有 `CLOUDFLARE_ZONE_ID`/`CLOUDFLARE_API_TOKEN` 经 Cloudflare GraphQL `httpRequestsAdaptiveGroups` 单次查询（北京时间自然日口径，复用凭据需补充只读 `Zone → Analytics → Read`，与 `cloudflare_purge_enabled` 缓存刷新开关完全独立）。服务端 5 秒短超时、按路径与本地日期隔离的 5 分钟成功缓存 / 60 秒失败负缓存、并发请求合并与 500 条 FIFO 容量上限；失败、超时、未配置或权限不足时静默隐藏且不出现异常文案，成功空结果按 0 展示，填充前后不产生布局位移，不影响内容页 `public, max-age=300, must-revalidate` 与弱 ETag/304。目录页、筛选/搜索、历史版本、`/raw.md`、后台预览、草稿/未上架与私密报告均不展示也不查询；后台「设置 → Cloudflare 缓存刷新 → 访问统计」提供独立全局开关（`meta.cloudflare_views_enabled`，默认开启），关闭后旧缓存 HTML 也立即隐藏。不新增第三方脚本、CSP、数据库表、迁移或依赖。见[部署与运维](docs/deployment.md#内容页访问统计与-cloudflare-graphql) |
+| 外部评审 | 管理员可按版本发起 [Google Deep Review](docs/usage.md#deep-review)，按需将外审原文附入再次审议。默认关闭，详见[部署说明](docs/deployment.md#deep-review)。 |
 | 议题申请与讨论 | 读者在 `/topics` 提交议题（说明不超过 1000 字符）并留下邮箱，提交时选择报告类型（务虚研讨／技术调研（默认）／实施方案，决定审稿与写作口径；被拒重提保留原选择，管理员审批可修正，报告再审议按报告关联预选）；邮件链接或验证码校验后进入审批；管理员通过后排队，由服务器上的讨论执行器按讨论组项目规约逐个讨论（同一时间只讨论一个）；提交人凭固定链接与访问码查看进度与结果；讨论完成后管理员上架，报告才公开；已完成议题的状态随关联报告同步显示为“已上架”“已下架”或“已完成，待上架”，关联报告优先级高于废弃标记；管理员手工丢弃关联待审稿后显示“已废弃”（仍按“前台显示”开关公开展示），可在后台点“重新送审”从终稿重建待审稿并恢复“已完成，待上架”；已下架报告可由后台重新上架。第四轮有限自动续修（二期站点侧）默认关闭，`DISCUSS_AUTO_R4_TOPICS` 按议题公开标识灰度；仅经协议协商、完整证据复核且满足强席内容类 REVISE 与双来源赞成门槛时，原租约释放并在队尾重排，每议题终身最多两次；终审退回、策略切换、取消/历史来源不明与旧执行器不进入自动路径，人工入口与原有中断通知保留。管理员审批常规讨论议题及后台再次提交报告审议时均可选择不启用或附带人工预研底稿（128 KiB 规范化 UTF-8 上限、私有单独保存、后台脱敏预览与安全转义展开），创建后再审议默认 `none` 且不继承旧任务材料；执行器仅在领取时获取正文并在会话期以只读 `input/pre-research.md` 参考且执行不可信边界；拒绝重提清除旧材料与执行断点。见[议题申请与讨论执行器](docs/discussion-worker.md) |
 
 ## 2. 架构总览
@@ -188,14 +189,14 @@ vi deploy/deploy.env                              # 填写 DEPLOY_HOST、DOMAIN 
 
 ## 6. 版本说明
 
-项目版本当前为 v1.93.0（2026-12-30）：`package.json` 的 `version`（后台“设置”页与 `/api/v1/ping` 显示的版本）、本 README 与 [CHANGELOG.md](CHANGELOG.md) 的最新条目保持一致，由 `test/version.test.js` 与 `scripts/check-pre-merge.mjs` 校验。`docs/` 下文档头部记录其最近一次内容修改时的**项目版本基线**：未修改文档保留原值，不要求跟随每次站点版本升级；文档内容修改时，将该文档头部的项目版本更新为当前 `package.json` 版本。文档自身的「文档版本/手册版本」可独立维护，由合并前自检校验项目版本头格式与变更文档的项目版本。
+项目版本当前为 v1.94.0（2026-12-30）：`package.json` 的 `version`（后台“设置”页与 `/api/v1/ping` 显示的版本）、本 README 与 [CHANGELOG.md](CHANGELOG.md) 的最新条目保持一致，由 `test/version.test.js` 与 `scripts/check-pre-merge.mjs` 校验。`docs/` 下文档头部记录其最近一次内容修改时的**项目版本基线**：未修改文档保留原值，不要求跟随每次站点版本升级；文档内容修改时，将该文档头部的项目版本更新为当前 `package.json` 版本。文档自身的「文档版本/手册版本」可独立维护，由合并前自检校验项目版本头格式与变更文档的项目版本。
 
 版本号严格遵循 `x.y.z` 三位版本规范：
 - `x`（Major）：重大架构变动（底层协议重构或破坏性升级）；
 - `y`（Minor）：功能性升级（向下兼容的功能新增）；
 - `z`（Patch）：缺陷修复或文档/界面等微小改动。
 
-讨论执行器 `discuss/worker.py` 拥有独立的 `VERSION`（当前为 `1.24.0`），同样严格遵循 `x.y.z` 规则，随心跳上报并显示在后台“议题”页；在涉及执行器代码改动时需同步更新并在 [CHANGELOG.md](CHANGELOG.md) 最新条目中明确声明。每次 PR 合并前必须执行全量自检（`npm run check:pre-merge`），核验本仓讨论组锁定与契约样本一致（外部讨论组有新提交时仅提示、不阻断）、三位版本合规及代码文档协同。
+讨论执行器 `discuss/worker.py` 拥有独立的 `VERSION`（当前为 `1.25.0`），同样严格遵循 `x.y.z` 规则，随心跳上报并显示在后台“议题”页；在涉及执行器代码改动时需同步更新并在 [CHANGELOG.md](CHANGELOG.md) 最新条目中明确声明。每次 PR 合并前必须执行全量自检（`npm run check:pre-merge`），核验本仓讨论组锁定与契约样本一致（外部讨论组有新提交时仅提示、不阻断）、三位版本合规及代码文档协同。
 
 后台模型与终审配置：见 [讨论组模型设置](docs/discussion-model-settings.md)。
 

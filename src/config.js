@@ -1,5 +1,7 @@
-// 运行配置：全部来自环境变量，部署时由 .env 注入
+// 运行配置由环境变量注入，Deep Review 可读取本机或只读挂载的用户 ADC。
 import { randomBytes } from 'node:crypto';
+import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 const env = process.env;
@@ -56,7 +58,43 @@ if (!autoR4Parsed.valid) {
   console.warn('DISCUSS_AUTO_R4_TOPICS 配置无效，第四轮自动续修已整组关闭（不输出配置值）');
 }
 
+// 仅接受 gcloud 用户 ADC。忽略文件内的 token_uri 等可变端点，令牌只发往固定 Google 地址。
+function readUserAdc(file) {
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > 65536) return null;
+    const adc = JSON.parse(readFileSync(fd, 'utf8'));
+    return adc?.type === 'authorized_user' ? adc : null;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function deepReviewConfig(e) {
+  if (!bool(e.DEEP_REVIEW_ENABLED)) return null;
+  const file = e.DEEP_REVIEW_CREDENTIALS_FILE?.trim() || e.GOOGLE_APPLICATION_CREDENTIALS?.trim();
+  let project = e.DEEP_REVIEW_PROJECT?.trim();
+  let { DEEP_REVIEW_CLIENT_ID: clientId, DEEP_REVIEW_CLIENT_SECRET: clientSecret,
+    DEEP_REVIEW_REFRESH_TOKEN: refreshToken } = e;
+  // 显式文件优先。只要指定了旧认证字段，就不自动切换到本机其他身份。
+  if (file || [clientId, clientSecret, refreshToken].every(v => !v)) {
+    let adc;
+    try {
+      adc = readUserAdc(file || join(e.CLOUDSDK_CONFIG || join(homedir(), '.config', 'gcloud'), 'application_default_credentials.json'));
+    } catch {
+      return null;
+    }
+    if (!adc) return null;
+    project ||= adc.quota_project_id;
+    ({ client_id: clientId, client_secret: clientSecret, refresh_token: refreshToken } = adc);
+  }
+  if (![project, clientId, clientSecret, refreshToken].every(v => typeof v === 'string' && v.trim())) return null;
+  return { project, clientId, clientSecret, refreshToken, geminiApiKey: e.DEEP_REVIEW_GEMINI_API_KEY?.trim() || '' };
+}
+
 export const config = {
+  deepReview: deepReviewConfig(env),
   port: Number(env.PORT || 3000),
   host: env.HOST || '0.0.0.0',
   dataDir,

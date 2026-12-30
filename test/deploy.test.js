@@ -236,7 +236,7 @@ test('deploy.sh 中的 get_db_schema_version 能正确从真实数据库读取 s
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
   const db = openDb(dbFile);
-  assert.equal(db.getMeta('schema_version'), '32');
+  assert.equal(db.getMeta('schema_version'), '33');
   db.close();
 
   const src = readFileSync('deploy/deploy.sh', 'utf8');
@@ -247,7 +247,7 @@ test('deploy.sh 中的 get_db_schema_version 能正确从真实数据库读取 s
 
   const r = spawnSync(process.execPath, ['-e', nodeScript], { encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(r.stdout.trim(), '32');
+  assert.equal(r.stdout.trim(), '33');
 });
 
 test('cmd_rollback 在版本无法确认时主动停止回滚', () => {
@@ -729,30 +729,5 @@ echo "CONTINUE_DEPLOY"
     assert.equal(unverified.status, 1);
     assert.match(unverified.stderr, /缺少与发布记录一致的干净构建提交/);
     assert.doesNotMatch(unverified.stdout, /CONTINUE_DEPLOY/);
-  }
-});
-
-test('两套部署脚本补齐智谱官方路由并保留已有自定义端点和凭据引用', (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'zhipu-routes-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const defaults = resolve('discuss/claude-routes.default.json');
-  const target = join(dir, 'routes.json');
-  const id = 'route-zhipu-compat';
-  for (const script of ['deploy/deploy.sh', 'deploy/discuss-setup.sh']) {
-    const source = readFileSync(script, 'utf8').replaceAll('\\\\', '\\').replaceAll('\\"', '"');
-    const code = source.match(/import json, sys, os\ndefault_path, target_path[\s\S]*?路由自动合并跳过：.*?file=sys.stderr\)/)?.[0];
-    assert.ok(code, script);
-    for (const existing of [[], [{ id, endpoint: 'https://custom.invalid', credentialRef: 'custom' }]]) {
-      writeFileSync(target, JSON.stringify({ routes: existing }));
-      const result = spawnSync('python3', ['-c', code, defaults, target], { encoding: 'utf8' });
-      assert.equal(result.status, 0, result.stderr);
-      assert.equal(result.stderr, '');
-      const routes = JSON.parse(readFileSync(target, 'utf8')).routes.filter(r => r.id === id);
-      assert.equal(routes.length, 1);
-      assert.equal(routes[0].credentialRef, existing.length ? 'custom' : 'cred-zhipu-compat');
-      assert.equal(routes[0].endpoint, existing.length ? 'https://custom.invalid' : 'https://open.bigmodel.cn/api/anthropic');
-      assert.ok(Object.keys(routes[0].models).length);
-      if (existing.length) assert.match(result.stdout, /保留现有值.*route-zhipu-compat/);
-    }
   }
 });

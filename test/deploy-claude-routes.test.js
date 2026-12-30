@@ -44,7 +44,7 @@ for (const script of ['deploy.sh', 'discuss-setup.sh']) {
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const defaults = join(dir, 'default.json');
     const target = join(dir, 'target.json');
-    const route = { id: 'route-zhipu-compat', version: '1', endpoint: 'https://open.bigmodel.cn/api/anthropic',
+    const route = { id: 'route-zhipu-compat', credentialRef: 'cred-zhipu-compat', version: '1', endpoint: 'https://open.bigmodel.cn/api/anthropic',
       models: { 'glm-test': { originVendor: 'zhipu', modelFamily: 'glm' } } };
     const custom = { id: 'private-route', endpoint: 'https://custom.invalid', models: {} };
     writeFileSync(defaults, JSON.stringify({ routes: [route] }));
@@ -57,8 +57,8 @@ for (const script of ['deploy.sh', 'discuss-setup.sh']) {
     }
     assert.deepEqual(merge([custom]).routes, [custom, route]);
     const endpoint = 'https://gateway.invalid/anthropic';
-    const drift = merge([custom, { ...route, version: '0', endpoint, models: {} }]);
-    assert.deepEqual(drift.routes, [custom, { ...route, endpoint }]);
+    const drift = merge([custom, { ...route, version: '0', endpoint, credentialRef: 'custom', models: {} }]);
+    assert.deepEqual(drift.routes, [custom, { ...route, endpoint, credentialRef: 'custom' }]);
     assert.match(drift.log, /保留现有值.*route-zhipu-compat/);
     assert.deepEqual(merge(drift.routes).routes, drift.routes);
   });
