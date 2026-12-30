@@ -1,6 +1,12 @@
-// 迁移测试用：撤销 v32（议题人工预研模式列与私有材料表）。
+// 迁移测试用：撤销 v33（报告外审记录表）。
+export function undoV33(db) {
+  db.exec('DROP TABLE deep_reviews;');
+}
+
+// 迁移测试用：撤销 v32（议题人工预研模式列与私有材料表）及之后的迁移。
 export function undoV32(db) {
-  db.exec('DROP TABLE deep_reviews; DROP TABLE topic_pre_research; ALTER TABLE topics DROP COLUMN pre_research_mode;');
+  undoV33(db);
+  db.exec('DROP TABLE topic_pre_research; ALTER TABLE topics DROP COLUMN pre_research_mode;');
 }
 
 // 迁移测试用：撤销 v31（报告人工热点标记列）及之后的迁移。

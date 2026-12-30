@@ -1,6 +1,6 @@
 # 部署与运维
 
-> 版本 v1.92.0 · 更新日期 2026-12-30 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.93.0 · 更新日期 2026-12-30 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 > 文档修订日期：2026-12-30；上行为项目版本日期。
 
 在 ARM64 Linux 服务器上用 Docker Compose 部署站点，以及日常运维、证书、环境变量与 GitHub Actions 部署。讨论执行器的部署与启用见 [议题申请与讨论执行器](discussion-worker.md)。
@@ -410,7 +410,7 @@ services:
           create_host_path: false
 ```
 
-先备份数据库、升级执行器至 1.23.0，再发布站点并启用。SQLite v33 新增 deep_reviews 表，含报告外审原文，备份按私密数据保护。跨版本回退前先处理在途任务并按既有流程恢复升级前快照。停用前按需清理远端文档。Alpha 接口以 [REST 文档](https://developers.google.com/deep-review/reference/rest) 为准，使用合成报告验证额度、预估、提交、刷新、删除与再次审议，检查浏览器和日志无凭据。
+先备份数据库、升级执行器至 1.24.0（若尚未升级至 1.23.0，需一并获取报告再审议预研支持），再发布站点并启用。SQLite v33 新增 deep_reviews 表，含报告外审原文，备份按私密数据保护。跨版本回退前先处理在途任务并按既有流程恢复升级前快照。停用前按需清理远端文档。Alpha 接口以 [REST 文档](https://developers.google.com/deep-review/reference/rest) 为准，使用合成报告验证额度、预估、提交、刷新、删除与再次审议，检查浏览器和日志无凭据。
 
 ## 6. 通过 GitHub Actions 部署
 
@@ -459,7 +459,7 @@ services:
 
 ## 本文更新历史
 
-- 2026-12-30 · v1.92.0 新增 Deep Review 用户 ADC、免费模式与 v33 上线说明。
+- 2026-12-30 · v1.93.0 新增 Deep Review 用户 ADC、免费模式与 v33 上线说明（执行器 1.24.0，与 v1.92.0 预研支持兼容）。
 
 - 2026-12-29 · v1.91.0：补充 v32 数据库迁移（`topics.pre_research_mode` 与私有预研表 `topic_pre_research`）的升级前备份、跨版本回滚与站点/执行器整包回退说明（Issue #334 第二片）。
 - 2026-12-29 · v1.88.0：新增 `DISCUSS_AUTO_R4_TOPICS` 单议题灰度与重启生效说明、`topic_r4_attempts` 幂等附表的一致备份/关闭优先/混部排空回滚约束（Issue #325，执行器本片不变）。
