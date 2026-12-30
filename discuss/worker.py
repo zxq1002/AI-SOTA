@@ -79,7 +79,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.25.0"
+VERSION = "1.26.0"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -16781,6 +16781,7 @@ class Worker:
         self.agents = {}
         self.agents_at = 0
         self.cancel = threading.Event()
+        self._heartbeat_wake = threading.Event()
         self.manual_preflight_cancel = threading.Event()
         self.boot_id = secrets.token_hex(8)
         self.preflight_seq = 0
@@ -17940,8 +17941,13 @@ class Worker:
 
     def heartbeat_loop(self):
         while True:
+            self._heartbeat_wake.clear()
             self.heartbeat()
-            time.sleep(HEARTBEAT_SEC)
+            self._heartbeat_wake.wait(HEARTBEAT_SEC)
+
+    def wake_heartbeat(self):
+        """由主线程在就绪状态切换时唤醒唯一心跳线程，不并发直接发送心跳。"""
+        self._heartbeat_wake.set()
 
     def stop_current(self):
         self.cancel.set()
@@ -22797,6 +22803,7 @@ class Worker:
             if CLAUDE_MODEL else
             "未设置部署默认宿主模型（CLAUDE_HOST_MODEL 为空），v1 或未指定宿主模型时沿用 Claude Code 默认模型")
         self._manual_skip_once_next = False
+        startup_ready_woken = False
         while True:
             reason = self.restart_reason()
             if reason:
@@ -22808,6 +22815,7 @@ class Worker:
                 if self.message != blocked:
                     log(blocked)
                 self.set_state("blocked", blocked)
+                startup_ready_woken = False
                 time.sleep(60)
                 continue
             # 候选校验先于就绪检查：冷启动时即使没有官方 Claude 登录，也应允许兼容路由候选
@@ -22821,6 +22829,7 @@ class Worker:
                 if self.message != shared:
                     log(shared)
                 self.set_state("blocked", shared)
+                startup_ready_woken = False
                 time.sleep(60)
                 continue
             try:
@@ -22828,8 +22837,16 @@ class Worker:
             except Exception as exc:  # noqa: BLE001 — 探测失败不阻断领取，由站点按任务类型分流
                 log(f"探测执行器就绪状态失败：{exc}")
                 readiness = None
+            wake_needed = False
             if self.state in ("starting", "blocked"):
                 self.set_state("idle", "空闲，等待议题")
+                wake_needed = True
+            elif not startup_ready_woken:
+                # 冷启动时 process_model_job() 可能已先在 finally 把状态置为 idle，仍须唤醒一次。
+                wake_needed = True
+            if wake_needed:
+                self.wake_heartbeat()
+                startup_ready_woken = True
             # 手工领取默认让站点检查普通队列；只有收到 queuedTopicHint 并完成一次明确空领取后才置为 True。
             try:
                 r = api("POST", "/internal/worker/claim", claim_request_payload(readiness))

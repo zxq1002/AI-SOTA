@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { openDb } from '../src/db.js';
 import { buildApp } from '../src/app.js';
 import { createDiscussionModels } from '../src/services/discussion-models.js';
+import { deploymentRelease } from '../scripts/ci/deployment-release.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const pythonProbe = spawnSync('python3', ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' });
@@ -87,6 +88,36 @@ print(json.dumps([worker.is_history_title(t) for t in json.load(sys.stdin)]))
 test('执行器与讨论组项目的接口兼容（Python unittest）', { skip: !hasPython && '未安装 python3' }, () => {
   const r = spawnSync(pythonBin, ['-m', 'unittest', 'discuss/test_discussion_compat.py'], { cwd: ROOT, encoding: 'utf8', env: { ...process.env, WORKER_STATE_DIR: join(tmp, 'compat-state') } });
   assert.equal(r.status, 0, r.stderr);
+});
+
+test('端到端：默认 60 秒心跳周期下启动就绪后事件唤醒立即上报合格 idle 心跳并通过部署验收', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async (t) => {
+  const s = await setup('idle-ready-heartbeat', t);
+  s.app.topics.cancel(s.topicId, 'test');
+  const pinned = readFileSync(join(ROOT, 'discuss', 'discussion-group.lock'), 'utf8').match(/^DISCUSSION_COMMIT=([0-9a-f]{40})$/m)?.[1];
+  assert.ok(pinned, '锁定文件应声明讨论组提交');
+  const workerVersion = readFileSync(join(ROOT, 'discuss', 'worker.py'), 'utf8').match(/^VERSION = "(\d+\.\d+\.\d+)"$/m)?.[1];
+  assert.ok(workerVersion, '执行器源码应声明版本');
+  const versionFile = join(s.home, 'discussion-group.json');
+  writeFileSync(versionFile, JSON.stringify({
+    repo: 'zxq1002/AI-Discussion-Group', commit: pinned, pinned, verified: true, ref: 'lock',
+    deployed_at: '2026-12-30T00:00:00Z',
+  }));
+  const startedAt = Date.now();
+  // 不设置 WORKER_HEARTBEAT_SEC：验证默认 60 秒周期下就绪心跳在启动后数秒内上报。
+  const w = startWorker(s, { DISCUSSION_VERSION_FILE: versionFile });
+  const status = await waitFor(() => {
+    const h = JSON.parse(s.db.getMeta('worker_status') || '{}');
+    return h.state === 'idle' && h.version === workerVersion
+      && h.discussion?.commit === pinned && h.discussion?.pinned === pinned && h.discussion?.verified === true && h;
+  }, 15000);
+  assert.ok(status, `启动就绪后未及时上报 idle 心跳：\n${w.output()}`);
+  const heartbeatDelay = Date.parse(status.at) - startedAt;
+  assert.ok(heartbeatDelay >= 0 && heartbeatDelay < 15000, `就绪 idle 心跳应在数秒内上报，实际 ${heartbeatDelay}ms（默认周期 60 秒）`);
+  const owner = { owner: 'gha-2001-1', sha: 'a'.repeat(40) };
+  const generation = deploymentRelease(s.db.raw, 'acquire', owner);
+  assert.equal(deploymentRelease(s.db.raw, 'worker', {
+    ...owner, generation, since: startedAt, workerVersion, pinned,
+  }), owner.sha);
 });
 
 // 假 claude：按提示词中的阶段结果路径写出阶段结果；FAKE_FAIL_STAGE 指定的阶段不写结果（模拟失败）

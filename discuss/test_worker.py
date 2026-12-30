@@ -6642,6 +6642,225 @@ class HostRuntimeContract(unittest.TestCase):
         self.assertIsNone(w.activity)
         self.assertEqual(w.heartbeat_snapshot()["modelConfig"]["actualHostModel"], "")
 
+    def test_heartbeat_loop_event_wake_serializes_and_reports_idle_immediately(self):
+        class StopLoop(Exception):
+            pass
+
+        with patch.object(worker, "HEARTBEAT_SEC", 60), patch.object(worker, "CLAUDE_MODEL", "claude-opus-5-5"):
+            w = self.make_worker()
+            # 该测试只验证启动就绪心跳，不保留议题作用域。
+            w.topic = None
+            w.set_state("starting", "启动中")
+            active = versions_active = max_active = max_versions = 0
+            active_lock = threading.Lock()
+            real_heartbeat = w.heartbeat
+            real_snapshot = w.heartbeat_snapshot
+            first_snapshot = threading.Event()
+            release_first = threading.Event()
+            snapshot_count = {"n": 0}
+            recorded = []
+            second_recorded = threading.Event()
+
+            def guarded_heartbeat():
+                nonlocal active, max_active
+                with active_lock:
+                    active += 1
+                    max_active = max(max_active, active)
+                try:
+                    return real_heartbeat()
+                finally:
+                    with active_lock:
+                        active -= 1
+
+            def fake_versions():
+                nonlocal versions_active, max_versions
+                with active_lock:
+                    versions_active += 1
+                    max_versions = max(max_versions, versions_active)
+                time.sleep(0.02)
+                with active_lock:
+                    versions_active -= 1
+                return {"claude": "9.9.9", "codex": "8.8.8"}
+
+            def blocking_snapshot():
+                snap = real_snapshot()
+                with active_lock:
+                    snapshot_count["n"] += 1
+                    n = snapshot_count["n"]
+                if n == 1:
+                    first_snapshot.set()
+                    release_first.wait(2)
+                return snap
+
+            def fake_api(method, path, body=None, **kwargs):
+                if path == "/internal/worker/heartbeat":
+                    recorded.append((time.monotonic(), dict(body or {})))
+                    if len(recorded) >= 2:
+                        second_recorded.set()
+                        raise StopLoop()
+                    return {"ok": True}
+                if method == "GET":
+                    return {"topic": {}}
+                return {}
+
+            def fake_discussion():
+                return {"commit": "b" * 40, "pinned": "b" * 40, "verified": True,
+                        "ref": "lock", "deployed_at": "2026-12-30T00:00:00Z"}
+
+            w.heartbeat = guarded_heartbeat
+            w.agent_versions = fake_versions
+            w.discussion_version = fake_discussion
+            w.heartbeat_snapshot = blocking_snapshot
+            errors = []
+
+            def run_loop():
+                try:
+                    w.heartbeat_loop()
+                except StopLoop:
+                    return
+                except BaseException as exc:  # pragma: no cover - 断言失败时暴露线程异常
+                    errors.append(exc)
+
+            with patch.object(worker, "api", side_effect=fake_api):
+                thread = threading.Thread(target=run_loop, daemon=True)
+                thread.start()
+                self.assertTrue(first_snapshot.wait(2), "首轮心跳应进入快照")
+                self.assertEqual(w.state, "starting")
+                w.set_state("idle", "空闲，等待议题")
+                wake_at = time.monotonic()
+                w.wake_heartbeat()
+                release_first.set()
+                self.assertTrue(second_recorded.wait(2), "就绪唤醒后应在首轮途中紧接补发 idle 心跳")
+                thread.join(2)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(errors, [])
+            self.assertLess(recorded[1][0] - wake_at, 2, "唤醒后应立即补发，不等待默认 60 秒周期")
+            self.assertEqual(max_active, 1, "心跳发送者必须单线程串行")
+            self.assertEqual(max_versions, 1, "agent_versions 不得并发重入")
+            self.assertEqual([body["state"] for _, body in recorded], ["starting", "idle"])
+            idle_body = recorded[1][1]
+            self.assertEqual(idle_body["version"], worker.VERSION)
+            self.assertEqual(set(idle_body), {
+                "version", "host", "state", "message", "preflight", "preflightProtocol", "preflightSeq",
+                "agents", "activity", "discussion", "modelConfig"})
+            self.assertEqual(idle_body["message"], "空闲，等待议题")
+            self.assertEqual(idle_body["agents"], {"claude": "9.9.9", "codex": "8.8.8"})
+            self.assertEqual(idle_body["discussion"]["verified"], True)
+            self.assertEqual(idle_body["discussion"]["commit"], "b" * 40)
+
+    def test_heartbeat_loop_clears_before_heartbeat_and_waits_full_interval(self):
+        class StopLoop(Exception):
+            pass
+
+        w = self.make_worker()
+        order = []
+
+        class FakeEvent:
+            def set(self):
+                order.append("set")
+
+            def clear(self):
+                order.append("clear")
+
+            def wait(self, timeout):
+                order.append(("wait", timeout))
+                raise StopLoop()
+
+        def fake_heartbeat():
+            order.append("heartbeat")
+            self.assertEqual(w._heartbeat_wake.__class__, FakeEvent)
+
+        w._heartbeat_wake = FakeEvent()
+        w.heartbeat = fake_heartbeat
+        with patch.object(worker, "HEARTBEAT_SEC", 60):
+            with self.assertRaises(StopLoop):
+                w.heartbeat_loop()
+        self.assertEqual(order, ["clear", "heartbeat", ("wait", 60)])
+
+    def _run_main_iterations(self, isolation_sequence, on_process_model, stop_after_claims):
+        class StopMain(Exception):
+            pass
+
+        class DummyThread:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def start(self):
+                pass
+
+        class FakeWake:
+            def __init__(self):
+                self.sets = 0
+                self.clears = 0
+
+            def set(self):
+                self.sets += 1
+
+            def clear(self):
+                self.clears += 1
+
+            def wait(self, timeout):
+                return False
+
+        w = self.make_worker()
+        w.set_state("starting", "启动中")
+        w._heartbeat_wake = FakeWake()
+        isolation_calls = {"n": 0}
+        claim_calls = {"n": 0}
+        sleeps = []
+
+        def fake_isolation():
+            isolation_calls["n"] += 1
+            index = isolation_calls["n"] - 1
+            return isolation_sequence[index] if index < len(isolation_sequence) else None
+
+        def fake_claim(method, path, body=None, **kwargs):
+            if path == "/internal/worker/claim":
+                claim_calls["n"] += 1
+                if claim_calls["n"] >= stop_after_claims:
+                    raise StopMain()
+                return {}
+            return {}
+
+        def fake_sleep(seconds):
+            sleeps.append(seconds)
+
+        with patch.object(worker, "isolation_blocked", side_effect=fake_isolation), \
+                patch.object(worker, "POLL_SEC", 0), \
+                patch.object(worker.threading, "Thread", DummyThread), \
+                patch.object(worker.time, "sleep", side_effect=fake_sleep), \
+                patch.object(worker, "api", side_effect=fake_claim):
+            w.restart_reason = lambda: None
+            w.process_model_job = on_process_model(w)
+            w.check_shared_ready = lambda: None
+            w.probe_readiness = lambda: {"runners": {}}
+            w.poll_manual_preflight = lambda *args, **kwargs: None
+            with self.assertRaises(StopMain):
+                w.main()
+        return w, claim_calls["n"], sleeps
+
+    def test_main_wakes_once_on_startup_and_blocked_recovery_then_stays_quiet(self):
+        # iter1 启动就绪 -> 唤醒一次；iter2 环境阻塞 -> blocked；iter3 恢复 -> 再唤醒一次；iter4 稳态不唤醒。
+        w, claims, sleeps = self._run_main_iterations(
+            [None, "隔离未确认", None, None], lambda _w: (lambda: None), stop_after_claims=3)
+        self.assertEqual(w.state, "idle")
+        self.assertEqual(claims, 3)
+        self.assertEqual(w._heartbeat_wake.sets, 2, "仅启动就绪和 blocked 恢复各唤醒一次，稳态空闲不重复唤醒")
+        self.assertEqual(sleeps, [60])
+
+    def test_main_wakes_on_cold_start_when_model_job_already_set_idle(self):
+        def process_model_job(w):
+            def run():
+                # 模拟冷启动有待办模型校验任务：process_model_job 的 finally 提前把状态置为 idle。
+                w.set_state("idle", "空闲，等待议题")
+            return run
+
+        w, claims, sleeps = self._run_main_iterations([None, None, None], process_model_job, stop_after_claims=2)
+        self.assertEqual(w.state, "idle")
+        self.assertEqual(claims, 2)
+        self.assertEqual(w._heartbeat_wake.sets, 1, "首次就绪检查完成后即使状态已是 idle 也须唤醒一次")
+        self.assertEqual(sleeps, [])
+
 
 if __name__ == "__main__":
     unittest.main()
