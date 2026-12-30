@@ -1959,3 +1959,17 @@ test('智谱官方路由的端点在站点和调度器上判定一致，漂移�
   assert.equal(check.status, 0, check.stderr);
   assert.deepEqual(JSON.parse(check.stdout), expected);
 });
+
+test('智谱兼容路由只接纳显式模型并沿用来源、核验席与独立终审约束', () => {
+  const config = defaultsV2();
+  for (const b of Object.values(config.bindings)) {
+    if (b.runnerType === 'claude') Object.assign(b, { routeId: 'route-zhipu-compat', modelId: 'glm-5.4' });
+  }
+  const checked = checkModelConfig(config);
+  const verifier = checked.bindings['binding-verifier'];
+  assert.equal(verifier.canonicalOriginKey, 'zhipu:glm');
+  assert.equal(verifier.votingPolicy, 'ordinary_required');
+  assert.equal(checked.bindings[checked.finalReview.bindingRef].canonicalOriginKey, 'openai:gpt');
+  config.bindings['binding-verifier'].modelId = 'glm-unknown';
+  assert.throws(() => checkModelConfig(config), /未包含模型|未覆盖模型/);
+});

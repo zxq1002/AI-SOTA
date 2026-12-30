@@ -79,7 +79,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.23.0"
+VERSION = "1.24.0"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -343,8 +343,8 @@ def zhipu_error_response(exc):
     return json.dumps({"type": "error", "error": {"type": category, "message": message}}).encode()
 
 
-def zhipu_failure(status, reason):
-    return {"provider": "zhipu", "status": status, "error_kind": reason, "windows": []}
+def zhipu_failure(status, reason, http_code=None):
+    return {"provider": "zhipu", "status": status, "http_code": http_code, "error_kind": reason, "windows": []}
 
 
 def zhipu_window_status(used):
@@ -355,11 +355,11 @@ def parse_zhipu_balance(data, http_code=200):
     """原始用量响应只在调度器解析，返回值即快照字段白名单。"""
     code = data.get("code") if isinstance(data, dict) and http_code == 200 else None
     if http_code in (401, 403) or type(code) is int and code in (401, 403, 1001):
-        return zhipu_failure("auth", "authentication")
+        return zhipu_failure("auth", "authentication", http_code)
     if http_code in (402, 429) or type(code) is int and code in ZHIPU_LIMIT_CODES:
-        return zhipu_failure("rate_limited", "quota")
+        return zhipu_failure("rate_limited", "quota", http_code)
     if type(code) is not int or code != 200 or data.get("success") is not True:
-        return zhipu_failure("unknown", "invalid_response")
+        return zhipu_failure("unknown", "invalid_response", http_code)
     body = data.get("data")
     limits = body.get("limits") if isinstance(body, dict) else None
     windows = {}
@@ -371,18 +371,20 @@ def parse_zhipu_balance(data, http_code=200):
             continue
         key = {(3, 5): "rolling_5h", (6, 1): "weekly"}.get((unit, number))
         value = item.get("percentage")
-        if not key or type(value) not in (float, int) or not 0 <= value <= 100:
+        if not key or type(value) not in (float, int) or not 0 <= value < math.inf:
             continue
         reset = item.get("nextResetTime")
         reset = reset // 1000 if type(reset) is int and 10**12 <= reset < 10**13 else None
-        used = round(value, 2)
+        # 脚本只接受 0..100，超额仍按耗尽处理，不能回落为未知。
+        used = round(min(100, value), 2)
         if key not in windows or windows[key]["used_percent"] < used:
             windows[key] = dict(id=key, used_percent=used, remaining_percent=round(max(0, 100 - used), 2),
                                 next_reset_at=reset)
     if not windows:
-        return zhipu_failure("unknown", "missing_windows")
+        return zhipu_failure("unknown", "missing_windows", http_code)
     status = zhipu_window_status(max(w["used_percent"] for w in windows.values()))
-    return {"provider": "zhipu", "status": status, "windows": [windows[k] for k in ZHIPU_WINDOWS if k in windows]}
+    return {"provider": "zhipu", "status": status, "http_code": 200, "error_kind": None,
+            "windows": [windows[k] for k in ZHIPU_WINDOWS if k in windows]}
 
 
 def fetch_zhipu_balance(api_key, timeout=10, deadline=None, cancelled=None):
@@ -410,7 +412,7 @@ def zhipu_snapshot(route, deadline=None, cancelled=None):
     except (OSError, RouteConfigurationError):
         secret = None
     payload = fetch_zhipu_balance(secret, deadline=deadline, cancelled=cancelled)
-    if cancelled and cancelled():
+    if (cancelled and cancelled()) or (deadline is not None and time.monotonic() >= deadline):
         raise Cancelled()
     return payload
 
@@ -428,6 +430,25 @@ def zhipu_lines(payload):
     return lines
 
 
+def verify_zhipu_preflight(detail, payload):
+    """脚本判定与本轮内存中的权威快照逐项比对，不能只凭退出码放行。"""
+    status = payload["status"]
+    expected = {"ok": 0, "warning": 1, "unknown": 1}.get(status, 2)
+    lines = [f"数据来源：{ZHIPU_SOURCE}（实时，不消耗额度）"]
+    reason = {"auth": "智谱认证失败", "rate_limited": "智谱额度限流",
+              "quota_blocked": "智谱额度达到阻断阈值", "exhausted": "智谱额度耗尽"}.get(status)
+    if reason:
+        lines.append(reason)
+    if status == "unknown":
+        lines = ["智谱额度未知（快照缺失或无效）"]
+    if detail.get("level") != expected or detail.get("lines") != lines + zhipu_lines(payload):
+        return False
+    if expected == 2:
+        resets = [w["next_reset_at"] for w in payload["windows"] if w["used_percent"] >= 95]
+        detail["_blocking_reset"] = max(resets) if resets and all(resets) else None
+    return True
+
+
 def parse_zhipu_usage(raw):
     try:
         data = json.loads(raw) if raw else None
@@ -435,6 +456,8 @@ def parse_zhipu_usage(raw):
         return None
     if not isinstance(data, dict) or data.get("provider") != "zhipu":
         return None
+    if data.get("status") not in ("ok", "warning", "quota_blocked", "exhausted"):
+        return {}
     # 归档再按白名单投影，避免保留未经核对的快照字段。
     items = data.get("windows")
     valid = {}
@@ -448,7 +471,7 @@ def parse_zhipu_usage(raw):
     return valid
 
 
-def zhipu_change(before, after):
+def zhipu_change(before, after, concurrent=False):
     windows, notes = {}, []
     for key, label in ZHIPU_WINDOWS.items():
         a, b = (before or {}).get(key), (after or {}).get(key)
@@ -462,6 +485,8 @@ def zhipu_change(before, after):
             diff = round(b["used_percent"] - a["used_percent"], 2)
             if diff < 0 or (start and end and abs(start - end) > 60):
                 status, note = "reset", f'已重置，当前已用 {b["used_percent"]}%'
+            elif concurrent is not False:
+                status, note = "incomparable", "并发或未核验，无法计算净变化"
             elif not start or not end or before.keys() != after.keys():
                 status, note = "incomparable", "窗口变化不可比"
             else:
@@ -5771,8 +5796,8 @@ def preflight_resume_at(parsed, now=None):
 
 
 PREFLIGHT_CODE_RE = re.compile(
-    r"(?<!\d)(1113|1302|1305|1308|1309|1310|1311|1313|1316|1317|1318|1319|1320|1321)(?!\d)")
-PREFLIGHT_ENV_CODES = frozenset({1309, 1311})
+    r"(?<!\d)(1001|1113|1302|1305|1308|1309|1310|1311|1313|1316|1317|1318|1319|1320|1321)(?!\d)")
+PREFLIGHT_ENV_CODES = frozenset({1001, 1309, 1311})
 PREFLIGHT_TRANSIENT_CODES = frozenset({1305})
 PREFLIGHT_QUOTA_CODES = frozenset({1113, 1302, 1308, 1310, 1313, 1316, 1317, 1318, 1319, 1320, 1321})
 PREFLIGHT_ENVIRONMENT_MARKERS = (
@@ -5829,7 +5854,7 @@ def preflight_line_category(line, allow_codes=True):
 def preflight_failure_category(name, lines, category=None):
     """把预检失败明细归为 env（环境维护）、quota（额度等待）或 transient（稍后复查）。
     新路径的结构化分类优先；旧脚本与历史明细继续逐条分类并按 env > quota > transient 汇总。
-    GLM 业务码只在 OpenCode 诊断中生效。"""
+    GLM 业务码仅用于 OpenCode 或有智谱来源的 Claude 诊断。"""
     if category in ("env", "quota", "transient"):
         return category
     if name not in QUOTA_ITEMS:
@@ -14896,7 +14921,7 @@ def account_change(pre_raw, post_raw, concurrent, now=None, is_compat=False):
     if is_compat:
         zh_pre, zh_post = parse_zhipu_usage(pre_raw), parse_zhipu_usage(post_raw)
         if zh_pre is not None or zh_post is not None:
-            return zhipu_change(zh_pre, zh_post)
+            return zhipu_change(zh_pre, zh_post, concurrent)
         ds_pre = parse_deepseek_balance(pre_raw) if pre_raw else None
         ds_post = parse_deepseek_balance(post_raw) if post_raw else None
         if ds_pre or ds_post:
@@ -17066,8 +17091,11 @@ class Worker:
     def clear_zhipu_balance(self):
         if getattr(self, "active_zhipu_balance_file", None):
             path = Path(self.active_zhipu_balance_file)
-            safe_unlink(path.parent.parent, "sota", path.name)
             self.active_zhipu_balance_file = None
+            try:
+                safe_unlink(path.parent.parent, "sota", path.name)
+            except OSError:
+                log("智谱临时额度快照清理失败")
 
     def get_deepseek_balance(self, stage=None):
         """查询 DeepSeek 官方余额 API（若配置了 DeepSeek 路由且存在凭据）"""
@@ -17679,7 +17707,8 @@ class Worker:
                         check_zhipu_route(route_obj)
                         if rid == ZHIPU_ROUTE:
                             zhipu_models = allowed_models
-                        sec = route_obj.get("secret") or route_obj.get("apiKey") or load_route_secret(route_obj.get("credentialRef", ""), route_obj.get("id", ""))
+                        sec = load_route_secret(route_obj.get("credentialRef", ""), rid) if rid == ZHIPU_ROUTE else (
+                            route_obj.get("secret") or route_obj.get("apiKey") or load_route_secret(route_obj.get("credentialRef", ""), rid))
                         if not sec:
                             continue
                         tk = self.proxy.issue_token(
@@ -17698,7 +17727,8 @@ class Worker:
                         route_tokens[rid] = tk
                         issued_tokens.append(tk)
                     if models_by_route:
-                        config["routes"] = list(routes_by_id.values())
+                        config["routes"] = [{k: v for k, v in r.items() if k not in ("secret", "apiKey")}
+                                            for r in routes_by_id.values()]
                         config["_probeProxy"] = {
                             "baseUrl": self.proxy.base_url,
                             "routeTokens": route_tokens,
@@ -17945,6 +17975,8 @@ class Worker:
         for field, label in (("endpoint", "端点"), ("credentialRef", "凭据引用")):
             want = snap.get(field)
             got = route.get(field) or (f"cred-{route_id}" if field == "credentialRef" else "")
+            if field == "endpoint" and route_id == ZHIPU_ROUTE and is_official_zhipu_route(route) and is_official_zhipu_route(snap):
+                continue
             if want and str(want) != str(got):
                 raise RuntimeError(f"兼容路由 {route_id} 的{label}与冻结快照不一致，拒绝执行定向预检")
         model = runner.get("modelId")
@@ -18040,7 +18072,7 @@ class Worker:
             if status == "auth":
                 raise RuntimeError("智谱凭据缺失或认证失败")
             if status in ("quota_blocked", "exhausted", "rate_limited"):
-                return True, "智谱额度受阻：" + ("；".join(zhipu_lines(payload)) or "额度限流")
+                return True, "智谱官方用量 API · 智谱额度受阻：" + ("；".join(zhipu_lines(payload)) or "额度限流")
             if status not in ("ok", "warning") or not payload.get("windows"):
                 return unknown("智谱额度未知")
             return False, ""
@@ -18244,6 +18276,10 @@ class Worker:
                         self.preflight, exhausted_snapshot, checked_providers=[target_detail],
                         at=now_iso(), stage="interpret", code=1)
                     until = time.time() + RECHECK_SEC
+                    if balance_kind == "zhipu":
+                        resets = [w["next_reset_at"] for w in balance_payload["windows"] if w["used_percent"] >= 95]
+                        if resets and all(resets) and max(resets) > time.time():
+                            until = max(resets)
                     self.set_state("waiting", "等待额度（翻译解读）")
                     self.report("wait", f"{balance_reason}，额度恢复后自动继续。", stage="interpret",
                                 progress=self.progress(wd, current="interpret", waiting={"until": iso(until), "reason": balance_reason}))
@@ -18412,8 +18448,11 @@ class Worker:
                     if any(bad in joined for bad in ("额度未知", "未检查", "跳过", "/usage")):
                         raise RuntimeError("兼容 Claude 定向预检未覆盖冻结路由，拒绝放行")
                     # 正向核验：明细必须来自本轮冻结账户的无密钥快照，而不是被脚本合并的其他账户。
-                    if isinstance(balance_payload, dict) and balance_payload.get("status") in ("ok", "warning"):
-                        origin = {"deepseek": "DeepSeek 官方余额 API", "opencode": "OpenCode 官方 API", "zhipu": ZHIPU_SOURCE}[balance_kind]
+                    if balance_kind == "zhipu":
+                        if not verify_zhipu_preflight(detail, balance_payload):
+                            raise RuntimeError("智谱定向预检与冻结账户的用量或等级不一致，拒绝放行")
+                    elif isinstance(balance_payload, dict) and balance_payload.get("status") == "ok":
+                        origin = {"deepseek": "DeepSeek 官方余额 API", "opencode": "OpenCode 官方 API"}[balance_kind]
                         sources = [line for line in lines if line.lstrip().startswith(("数据来源：", "兼容路由（"))]
                         if sources != [f"数据来源：{origin}（实时，不消耗额度）"]:
                             raise RuntimeError("兼容 Claude 定向预检的余额来源与冻结账户不一致，拒绝放行")
@@ -19803,6 +19842,10 @@ class Worker:
                     failure = (verdict or {}).get("scope_error") or "按阶段检查额度时没有得到有效的判定文件（讨论组版本可能不支持 --providers）"
                     code, verdict = 3, None
                 parsed = parse_preflight(out, verdict)
+                if zh_route and code in (0, 1, 2):
+                    detail = parsed["providers"].get("Claude", {})
+                    if not verify_zhipu_preflight(detail, zh_payload) or code < detail["level"]:
+                        code, failure = 3, "智谱预检判定与本轮账户快照不符，拒绝放行"
                 checked = [PREFLIGHT_PROVIDERS[k] for k in (scope or [])] or list(parsed.get("providers", {}).keys())
                 if not manual:
                     # 原始输出只作审计文本；快照发布仍延后到原生结果收齐与隔离确认之后。
@@ -20460,7 +20503,7 @@ class Worker:
         return p.returncode, res, err_text
 
     def claude_usage(self):
-        """claude -p "/usage" 的原始输出（CLI 内置命令，不消耗额度）；若使用 DeepSeek/OpenCode 兼容路由则返回官方余额快照；关闭或失败时为 None"""
+        """claude -p "/usage" 的原始输出（CLI 内置命令，不消耗额度）；若使用 DeepSeek/OpenCode/智谱兼容路由则返回官方余额快照；关闭或失败时为 None"""
         if not USAGE_SNAPSHOTS:
             return None
         if self.is_compatible_route():

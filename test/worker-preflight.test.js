@@ -762,3 +762,10 @@ test('resolveInterpretationRunners 保持既有契约并附带无密钥绑定身
   assert.ok(claude.binding.bindingSummary.includes('claude'));
   assert.equal(JSON.stringify(claude.binding).toLowerCase().includes('apikey'), false);
 });
+
+test('预检快照受限时保留智谱来源、阻断原因与两个窗口', () => {
+  const lines = ['数据来源：智谱官方用量 API（实时，不消耗额度）', '智谱额度达到阻断阈值',
+    '5 小时窗口：已用 95%（剩余 5%） ⛔ 未提供重置时间', '周窗口：已用 20%（剩余 80%） ✅ 未提供重置时间'];
+  const packed = compactWorkerPreflight({ providers: { Claude: { level: 2, lines } } }, { maxBytes: 320 });
+  assert.match(packed.providers.Claude.lines[0], /智谱官方用量 API.*阻断.*95%.*20%/);
+});

@@ -1,6 +1,6 @@
 # 讨论组模型设置
 
-> 版本 v1.84.3 · 更新日期 2026-12-27 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.93.0 · 更新日期 2026-12-30 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 本功能按模型配置方案 v1.2 及七角色解耦方案（Protocol v2）实施。入口：后台「设置 → 讨论组模型」。支持阶段宿主（`host`）、五个 Council 席位（主主持、质疑、顾问、核验、第二主持）与独立 Codex 终审（`final-review`）独立配置执行器（`claude`、`codex`、`agy`、`opencode`）、模型 ID 与思考强度，并支持已登记的 Claude 兼容路由（默认路由定义见 `discuss/claude-routes.default.json`，服务器权威路由表 `/etc/ai-sota-routes.json` 权限 `0644`、长期密钥 `/etc/ai-sota-routes.secrets.json` 权限 `0600`）。persona、职责和通过门槛固定。
 
@@ -74,8 +74,15 @@ GCP 赠金仅提供 [结算控制台入口](https://console.cloud.google.com/bil
 
 资料：[Codex App Server](https://learn.chatgpt.com/docs/app-server)、[Claude CLI](https://code.claude.com/docs/en/cli-reference)、[Antigravity CLI](https://antigravity.google/docs/cli/reference/)、[Cloud BillingAccount](https://docs.cloud.google.com/billing/docs/reference/rest/v1/billingAccounts)、[赠金控制台说明](https://docs.cloud.google.com/billing/docs/how-to/resolve-issues#view_promotional_credits_applied_to_your_account)。
 
+## 智谱 GLM Coding Plan（Claude 兼容）
+
+选择 `route-zhipu-compat` 后，全部 Claude 角色须共用该路由。来源固定为 `zhipu:glm`，终审仍由原生 Codex 执行。保存校验需要回环代理返回与绑定相符的模型证据。仅允许 `https://open.bigmodel.cn/api/anthropic`，端点漂移时该项停用。
+
+随包候选为 glm-5.4、glm-5.3、glm-5.3-flash 与 glm-5.2。启用前逐项实机核验请求名和响应 model，移除不可用映射并确认是否需要 `[1m]`。当前不追加后缀，不继承 DeepSeek 压缩参数。
+
 ## 更新历史
 
+- 2026-12-30 · v1.93.0：补充智谱 GLM Coding Plan（Claude 兼容）（Issue #363）。
 - 2026-12-27（v1.84.3）：修复宿主模型动态配置与监控口径不一致（Issue #328，Relates to #328）：执行器 v1.18.1 统一阶段宿主解析，阶段告警与私有归档使用议题冻结/有效请求模型、精确路由映射与 `[1m]` 标记核对并保留原始会话报告，缺失报告标记无法核实；心跳按议题与单次尝试作用域原子上报，后台与设置页明确区分部署默认、当前议题宿主与本次会话报告，空闲及旧版执行器不展示历史会话，站点心跳接收端兼容新旧执行器并阻止串题。
 - 2026-12-22（v1.75.0）：关于页席位信息与后台生效模型配置联动（Issue #291，Relates to #291）：五个 Council 席位卡片按生效 Runner 显示提供方名称与配色（新增 `--opencode` 三主题变量），模型与思考强度继续使用目录显示名/默认友好名/模型 ID 回退，`effort === null` 省略推理强度行且不误判变更；投票策略按 `council.seats[].votingPolicy` 统一展示为 `不计票`/`强表决`/`普通票·可选`/`普通票·必需交付`，并同步受影响的核验席描述、运行机制、导语与页脚文案，分别表述强表决阻塞项须逐条闭环、普通核验席必须提交有效产物且缺席不能通过、普通异议须逐项修复或有据驳回并由终审核销（仅有普通异议且条件满足时可跳过第 4 轮）；`changed` 纳入 Runner/提供方变化并兼容缺少 `provider` 的旧调用方，顾问席描述仅随顾问席自身配置变化替换；新增独立执行角色区展示阶段宿主与独立终审（仅来自生效配置 `active` 的绑定），Protocol v1 或缺少 `bindings` 时安全回退；刻度盘保持静态。
 - 2026-12-13（v1.64.0）：OpenCode Go 原生席位在预检中显示 5 小时/周/月订阅余量与重置时间；按实际模型 ID 的 Provider 命名空间查询，同一 Provider 每轮只查一次。仅使用模型 UID 内 `opencode auth export` 的 active 存储凭据，不读取 `agent.env` 或兼容路由余额文件；智谱 Coding Plan 在真实 Key 实测门禁前继续短请求并显示「余量未知」。执行器 1.17.0。

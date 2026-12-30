@@ -594,7 +594,7 @@ const ZHIPU_ENDPOINT = 'https://open.bigmodel.cn/api/anthropic';
 
 // 先校验原始地址，避免 URL 构造器消除路径中的 ..、空查询串等差异。
 function zhipuDrifted(route) {
-  return route?.id === ZHIPU_ROUTE && (route.originVendor !== 'zhipu'
+  return route?.id === ZHIPU_ROUTE && (route.originVendor !== 'zhipu' || typeof route.endpoint !== 'string'
     || !/^https:\/\/open\.bigmodel\.cn(?::443)?$/i.test(route.endpoint?.split('/').slice(0, 3).join('/'))
     || !/^api\/anthropic\/*$/.test(route.endpoint?.split('/').slice(3).join('/')));
 }
@@ -633,19 +633,21 @@ export function validateCompatibleRoutes(routes, config = null) {
     if (!drift && !endpoint) {
       throw new UserError(`路由 ${id} 缺少端点 endpoint`);
     }
-    try {
-      const u = new URL(drift ? ZHIPU_ENDPOINT : endpoint);
-      const isHttp = u.protocol === 'http:';
-      const isHttps = u.protocol === 'https:';
-      if (!isHttp && !isHttps) {
-        throw new UserError(`路由 ${id} 端点协议必须为 https 或本地 http：${endpoint}`);
+    if (!drift) {
+      try {
+        const u = new URL(endpoint);
+        const isHttp = u.protocol === 'http:';
+        const isHttps = u.protocol === 'https:';
+        if (!isHttp && !isHttps) {
+          throw new UserError(`路由 ${id} 端点协议必须为 https 或本地 http：${endpoint}`);
+        }
+        if (isHttp && u.hostname !== '127.0.0.1' && u.hostname !== 'localhost' && u.hostname !== '[::1]') {
+          throw new UserError(`路由 ${id} 仅支持本地回环使用 http 端点，远程端点必须为 https：${endpoint}`);
+        }
+      } catch (e) {
+        if (e instanceof UserError) throw e;
+        throw new UserError(`路由 ${id} 端点 URL 格式无效：${endpoint}`);
       }
-      if (isHttp && u.hostname !== '127.0.0.1' && u.hostname !== 'localhost' && u.hostname !== '[::1]') {
-        throw new UserError(`路由 ${id} 仅支持本地回环使用 http 端点，远程端点必须为 https：${endpoint}`);
-      }
-    } catch (e) {
-      if (e instanceof UserError) throw e;
-      throw new UserError(`路由 ${id} 端点 URL 格式无效：${endpoint}`);
     }
 
     if (r.models !== undefined && (typeof r.models !== 'object' || r.models === null || Array.isArray(r.models))) {

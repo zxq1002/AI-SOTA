@@ -1,7 +1,7 @@
 # 部署与运维
 
-> 版本 v1.91.0 · 更新日期 2026-12-29 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
-> 文档修订日期：2026-12-29；上行为项目版本日期。
+> 版本 v1.93.0 · 更新日期 2026-12-30 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 文档修订日期：2026-12-30；上行为项目版本日期。
 
 在 ARM64 Linux 服务器上用 Docker Compose 部署站点，以及日常运维、证书、环境变量与 GitHub Actions 部署。讨论执行器的部署与启用见 [议题申请与讨论执行器](discussion-worker.md)。
 
@@ -418,8 +418,15 @@ curl -sI https://aisota.win/admin/login | grep -iE '^(http/|cache-control):'
 
 手动与自动部署共用按部署 SHA 检出的核验脚本。完整候选集中至少一个关联 Code PR 须包含在部署提交内；其余仅在可证明免部署时豁免。部署核验评论发出后重新收集和判定关联 PR，覆盖标签在关单前最后读取。需要部署的后续关联 PR 缺失时，Issue 保持打开并列出 PR 编号。
 
+## 智谱路由上线与回滚
+
+上线前先核对 [讨论组 PR #17](https://github.com/zxq1002/AI-Discussion-Group/pull/17) 已合入，按实际合入提交复核版本锁和契约样本。当前锁为候选提交，禁止据此部署。两个部署入口会补齐缺失路由及模型，保留自定义端点并告警。智谱路由只接受官方端点，漂移期间禁止选用。
+
+在执行器的 /etc/ai-sota-routes.secrets.json（0600）配置独立凭据引用 `cred-zhipu-compat`，不得写入公开路由表或原生 OpenCode 配置。用合成提示词核验 Claude CLI 的鉴权、响应模型、流式票源、两种额度窗口和原生混合席位。回滚先移除活动配置中的智谱绑定，排空已冻结任务，再成套回退站点、执行器和讨论组版本锁。
+
 ## 本文更新历史
 
+- 2026-12-30 · v1.93.0：补充智谱路由上线与回滚（Issue #363）。
 - 2026-12-29 · v1.91.0：补充 v32 数据库迁移（`topics.pre_research_mode` 与私有预研表 `topic_pre_research`）的升级前备份、跨版本回滚与站点/执行器整包回退说明（Issue #334 第二片）。
 - 2026-12-29 · v1.88.0：新增 `DISCUSS_AUTO_R4_TOPICS` 单议题灰度与重启生效说明、`topic_r4_attempts` 幂等附表的一致备份/关闭优先/混部排空回滚约束（Issue #325，执行器本片不变）。
 - 2026-12-25 · v1.83.0：新增报告与科技资讯公开内容页访问统计（Issue #316）部署说明：现有 Token 补充只读 `Zone → Analytics → Read`、Cloudflare GraphQL 查询口径与北京时间窗口、`meta.cloudflare_views_enabled` 独立开关（默认开启且与缓存刷新开关解耦）、统计接口 `no-store`/降级与部署后核验步骤；明确凭据仍只存服务器环境变量或部署 Secret。

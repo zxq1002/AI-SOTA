@@ -70,6 +70,18 @@ function normalizeProvider(name, entry, fallbackAt) {
   };
 }
 
+// 字节预算不足时，优先保留智谱账户来源、阻断原因和每个窗口的已用百分比。
+function compactQuotaLines(lines) {
+  if (!lines[0]?.startsWith('数据来源：智谱官方用量 API')) return lines;
+  const summary = ['智谱官方用量 API'];
+  for (const line of lines.slice(1)) {
+    if (line.startsWith('智谱')) summary.push(line.slice(2));
+    const match = /^(5 小时|周)窗口：已用 ([0-9.]+%)/.exec(line);
+    if (match) summary.push(match[1] + match[2]);
+  }
+  return [summary.join(' ')];
+}
+
 export function compactWorkerPreflight(preflight, { targetProviders = null, maxBytes = PREFLIGHT_BUDGET_BYTES } = {}) {
   if (!object(preflight) || !object(preflight.providers)) return preflight;
   void targetProviders;
@@ -91,7 +103,7 @@ export function compactWorkerPreflight(preflight, { targetProviders = null, maxB
   const trimAll = (keep, width) => {
     for (const name of Object.keys(out.providers)) {
       const p = out.providers[name];
-      p.lines = p.lines.slice(0, keep).map((line) => safeText(line, width));
+      p.lines = compactQuotaLines(p.lines).slice(0, keep).map((line) => safeText(line, width));
     }
   };
   trimAll(2, 160);
@@ -744,7 +756,7 @@ export function createWorkerPreflight({ db, topics, discussionModels, now = Date
       : Object.values(copy.providers).some((entry) => entry.level === 2) ? '不建议开始' : '有风险';
     const bytes = (value) => Buffer.byteLength(JSON.stringify(value), 'utf8');
     if (bytes(copy) <= RESULT_BUDGET_BYTES) return copy;
-    for (const entry of Object.values(copy.providers)) entry.lines = entry.lines.slice(0, 1).map((line) => safeText(line, 120));
+    for (const entry of Object.values(copy.providers)) entry.lines = compactQuotaLines(entry.lines).slice(0, 1).map((line) => safeText(line, 120));
     if (bytes(copy) <= RESULT_BUDGET_BYTES) return copy;
     for (const entry of Object.values(copy.providers)) entry.lines = entry.lines.slice(0, 1).map((line) => safeText(line, 60));
     if (bytes(copy) > RESULT_BUDGET_BYTES) {

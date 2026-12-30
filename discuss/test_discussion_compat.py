@@ -1559,8 +1559,13 @@ class LiveDiscussionGroup(unittest.TestCase):
                 logged = calls.read_text() if calls.exists() else ""
                 if name in ZHIPU_SCENARIOS:
                     self.assertNotIn("claude ", logged)
-                    self.assertIn("数据来源：智谱官方用量 API（实时，不消耗额度）", stdout)
-                    self.assertIn("周窗口：已用 18%（剩余 82%）", stdout)
+                    status, used, _, _ = ZHIPU_SCENARIOS[name]
+                    if status != "unknown":
+                        self.assertIn("数据来源：智谱官方用量 API（实时，不消耗额度）", stdout)
+                    if used is not None:
+                        self.assertIn("周窗口：已用 18%（剩余 82%）", stdout)
+                    else:
+                        self.assertNotIn("窗口：已用", stdout)
                     self.assertEqual(json.loads(raw)["details"]["Claude"]["lines"],
                                      json.loads((FIXTURES / f"{name}.json").read_text())["result"]["details"]["Claude"]["lines"])
                 if "codex" not in providers:
