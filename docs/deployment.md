@@ -1,6 +1,6 @@
 # 部署与运维
 
-> 版本 v1.94.0 · 更新日期 2026-12-30 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.94.1 · 更新日期 2026-12-30 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 > 文档修订日期：2026-12-30；上行为项目版本日期。
 
 在 ARM64 Linux 服务器上用 Docker Compose 部署站点，以及日常运维、证书、环境变量与 GitHub Actions 部署。讨论执行器的部署与启用见 [议题申请与讨论执行器](discussion-worker.md)。
@@ -90,6 +90,10 @@ Caddyfile 以单文件挂载，内容变化不会触发容器重建，因此每�
 维护建立后，依次验证数据库快照、组件归档、实际镜像 SHA、容器和外部健康；启用讨论组时，再核对服务、切换后的就绪心跳、执行器版本和锁定提交。**部署链路不调用 Codex 终审自检**；该自检属于执行器能力检查，按需在 Codex 额度可用时单独运行，失败不阻断站点发布。全部部署检查通过后按归属及代次解除本次维护。人工接管会推进代次并留下审计；旧运行停止切换或解锁，保留当前维护。现有数据库无须先安装新版站点即可执行第一次原子检查，线上容器须支持 `node:sqlite`。
 
 失败时检查 Actions 的阶段、归属、代次和对应备份，并保持关联 Issue 打开。备份存于 `data/backups/release-<归属>.db` 和 `release-backups/<归属>.tar.gz`，仅限运维账号访问；组件归档可能包含运行配置，勿上传到 Actions 或共享网盘。短期保留供回退，核对保留需求后由运维清理。切换前失败可核对原站点后由管理员解除残留维护；切换后失败先确认是否自动回滚，必要时恢复整包，人工核验后才解除维护或重开发布。取消、重跑或他人接管均不可自动解除前一次维护。配置 `TRI_AGENT_PUSHPLUS_TOKEN` 可接收失败状态，运行链接和阶段也会写入关联 Issue 评论。
+
+**发布验收的瞬时 SSH 断连、失败分类与运维前提**：受控发布与 `verify-release` 中的远端只读/幂等检查（首次与最终镜像/容器健康、`release_db check`/`accepted`/`worker`/`worker-live`、`systemctl is-active`）仅当 SSH 退出码为 `255` 且 stderr 命中瞬时传输错误白名单（`kex_exchange_identification`、`Connection reset by peer`、`Connection closed by`、`Connection timed out`、`Broken pipe`）时按上限重试：默认首次加 3 次重试、退避 2/4/6 秒，重试单位是完整只读调用（`release_db` 每次重新读取 stdin 脚本），不在重试间隔内额外插入 `release_db check`。本地 `/healthz` 检查不归类为 SSH 传输失败：部署阶段沿用既有 5 次启动探测，`verify-release` 受整体时间预算约束。`verify_running_image` 合并为一次只读远端命令（按 `detect_remote` 探测出的 `$DOCKER`，兼容 `sudo -n docker` 与 POSIX `sh`），镜像 ID 格式、目标 revision 与容器 `healthy` 仍在本地严格校验。永久 SSH 错误（`Permission denied`、`Host key verification failed`、`REMOTE HOST IDENTIFICATION HAS CHANGED`、`Authentication failed`、`Too many authentication failures`、`Unable to negotiate`、`Bad configuration option`）、未知 stderr 的 `255`、非 `255` 业务失败、镜像/健康/心跳/版本/锁定提交/维护归属或验收记录不符均零重试立即失败并保持维护；写操作（`release_db acquire/backup/release`、组件备份、`cp`/`mv`、`docker tag`/`load`、`compose up`、`releases` 追加等）、`detect_remote` 与 `finish_owned_release` 不自动重试，`accepted-baseline` 失败沿用告警置空降级。`verify-release` 设 70 秒整体截止（相对控制面 90 秒硬超时保留 20 秒余量）：覆盖 `detect_remote`、只读 SSH 首次/重试与 `/healthz` 的执行中终止（SIGTERM 后 2 秒宽限再 SIGKILL 清理子进程组）、步间剩余预算检查与重试前保留 10 秒连接预算，超时输出带步骤名的预算耗尽错误，不与 SSH 传输或业务失败混淆；`verify_owned_release_health` 不受该 70 秒跨步上限约束，仍按既有 18 轮、每轮 5 秒等待窗口核对执行器就绪心跳。最终独立镜像/健康核验失败复用 `health` 阶段（站点验收），执行器验收为 `worker` 阶段。
+
+**SSH 可用性前提与运维建议**：代码侧重试只降低服务器 `sshd` 瞬时 `MaxStartups` 限流或网络抖动导致的发布误伤，不能替代服务器安全加固。服务器须保持 `PasswordAuthentication no`，并通过 fail2ban、云安全组/防火墙限制 22 端口来源或按需调整 `sshd` 的 `MaxStartups`/`LoginGraceTime`，避免外部扫描连接占满 preauth 槽位而丢弃 GitHub Actions Runner 的新连接；部署前核对 `journalctl -u ssh` 不再出现 Runner 地址被 `past MaxStartups` 丢弃。发布后观察执行器启动到首次 `state=idle` 心跳的时延（事件唤醒后应在数秒内上报）以及 `releases`、`deployment_release_receipt` 已登记并解除维护。
 
 免部署关单是独立通道。`issue_numbers` 留空时，从上次成功验收且与切换前镜像一致的提交到本次验收提交识别新增代码 PR 及关联 Issue。显式填写编号时仅核验指定 Issue；勾选 `skip_issue_close` 时本次跳过关单。首次无可信基线、同一 SHA 或无法确认完整部署历史时，不自动关单，仍可在发布时手工指定。运行摘要列出范围、候选及核验结果。纯免部署变更沿用原合并后关单流程；关联 Issue「维护者预核验」段仍有未勾选项时保持打开并回写提示，由维护者完成核验后手动关单；带 `tri-agent:require-deploy` 的 Issue 须在实际部署通过且包含全部相关代码 PR 后关单。启用新流程前确认使用旧关单脚本的运行均已结束。[分类与启用顺序](tri-agent-dev-workflow.md#12-配置阶段自动接力)
 
@@ -465,6 +469,7 @@ services:
 
 ## 本文更新历史
 
+- 2026-12-30 · v1.94.1：补充发布验收只读 SSH 瞬时断连有界重试、`verify_running_image` 合并握手、失败分类与不重试范围、`verify-release` 70 秒整体截止及服务器 SSH 可用性/防爆破运维建议（Issue #369，执行器 1.26.0）。
 - 2026-12-30 · v1.94.0：补充智谱路由上线与回滚（Issue #363）。
 - 2026-12-30 · v1.93.0：新增 Deep Review 用户 ADC、免费模式与 v33 上线说明（执行器 1.24.0，与 v1.92.0 预研支持兼容）。
 - 2026-12-29 · v1.91.0：补充 v32 数据库迁移（`topics.pre_research_mode` 与私有预研表 `topic_pre_research`）的升级前备份、跨版本回滚与站点/执行器整包回退说明（Issue #334 第二片）。
