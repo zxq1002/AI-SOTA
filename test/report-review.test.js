@@ -603,6 +603,23 @@ function flashOf(res) {
   return c ? JSON.parse(Buffer.from(c.value, 'base64url').toString()) : null;
 }
 
+async function followFlash(s, res) {
+  const flash = res.cookies.find((c) => c.name === 'rs_flash');
+  return s.app.inject({
+    url: res.headers.location.split('#')[0],
+    cookies: { ...s.cookies, ...(flash ? { rs_flash: flash.value } : {}) },
+  });
+}
+
+function deepReviewPanelOf(body) {
+  return body.match(/<section class="panel" id="deep-review">[\s\S]*?<\/section>/)?.[0] || '';
+}
+
+function topFlashOf(body) {
+  const m = body.match(/<main class="admin-main"><div class="wrap">\s*(<div class="flash[^>]*>[\s\S]*?<\/div>)?/);
+  return m?.[1] || '';
+}
+
 function mockGoogle(responses) {
   const calls = [];
   const fetcher = async (url, init) => {
@@ -624,7 +641,15 @@ test('外审默认关闭，后台认证、CSRF、multipart 和体积限制先于
   const a = off.seed();
   const disabled = await off.post(`/admin/reports/${a.id}/deep-review/quota`);
   assert.equal(disabled.statusCode, 303);
+  assert.equal(disabled.headers.location, `/admin/reports/${a.id}#deep-review`);
   assert.match(flashOf(disabled).text, /未启用或凭据不完整/);
+  assert.equal(flashOf(disabled).scope, 'deep-review-quota');
+  assert.equal(flashOf(disabled).reportId, a.id);
+  const disabledPage = await followFlash(off, disabled);
+  assert.equal(disabledPage.statusCode, 200);
+  assert.doesNotMatch(disabledPage.body, /id="deep-review"/);
+  assert.doesNotMatch(disabledPage.body, /deep-review-quota-result/);
+  assert.match(topFlashOf(disabledPage.body), /未启用或凭据不完整/);
   assert.doesNotMatch((await off.app.inject({ url: `/admin/reports/${a.id}`, cookies: off.cookies })).body, /Deep Review/);
   const { calls, fetcher } = mockGoogle([]);
   const s = await setup(t, { deepReview }, fetcher);
@@ -742,11 +767,31 @@ test('外审上游失败不回显凭据，超时恢复复用提交 UUID，任务
   for (const code of [401, 403, 429, 500]) {
     const res = await s.post(base + 'quota');
     assert.equal(res.statusCode, 303);
-    assert.equal(flashOf(res).type, 'error');
-    assert.match(flashOf(res).text, /Deep Review 上游请求失败/);
-    assert.match(flashOf(res).text, new RegExp(`HTTP ${code}`));
-    assert.doesNotMatch(JSON.stringify(flashOf(res)), /private-access/);
+    assert.equal(res.headers.location, `/admin/reports/${r.id}#deep-review`);
+    const flash = flashOf(res);
+    assert.equal(flash.type, 'error');
+    assert.equal(flash.scope, 'deep-review-quota');
+    assert.equal(flash.reportId, r.id);
+    assert.match(flash.text, /Deep Review 上游请求失败/);
+    assert.match(flash.text, new RegExp(`HTTP ${code}`));
+    assert.doesNotMatch(JSON.stringify(flash), /private-access/);
+    const page = await followFlash(s, res);
+    assert.equal(page.statusCode, 200);
+    const panel = deepReviewPanelOf(page.body);
+    assert.match(panel, new RegExp(
+      `<div class="flash error deep-review-quota-result" role="alert">Deep Review 上游请求失败（HTTP ${code}）</div>`));
+    const quotaFormAt = panel.indexOf(`action="/admin/reports/${r.id}/deep-review/quota"`);
+    const quotaFormEnd = panel.indexOf('</form>', quotaFormAt);
+    const resultAt = panel.indexOf('deep-review-quota-result');
+    assert.ok(quotaFormAt >= 0 && quotaFormEnd > quotaFormAt && resultAt > quotaFormEnd, '错误结果紧随额度表单之后');
+    assert.equal(topFlashOf(page.body), '', '顶部全局区域不重复渲染额度错误');
+    assert.equal((page.body.match(/Deep Review 上游请求失败/g) || []).length, 1);
+    assert.doesNotMatch(page.body, /private-access|untrusted error text/);
+    assert.ok(page.cookies.some((c) => c.name === 'rs_flash' && c.value === ''), 'GET 消费并清除 Flash Cookie');
   }
+  const quotaAudits = s.db.all("SELECT detail FROM audit WHERE action = 'deepReview.quota'");
+  assert.equal(quotaAudits.length, 4);
+  assert.ok(quotaAudits.every((row) => JSON.parse(row.detail).outcome === 'error'));
   const timeout = await s.post(base + 'submit', params(r));
   assert.equal(timeout.statusCode, 303);
   assert.match(flashOf(timeout).text, /请求超时/);
@@ -835,12 +880,138 @@ test('ADC 走固定 OAuth 地址，额度区分奖励，免费模式不向外审
   const r = s.seed();
   const base = `/admin/reports/${r.id}/deep-review/`;
   const quota = await s.post(base + 'quota');
-  const flash = JSON.parse(Buffer.from(quota.cookies.find(c => c.name === 'rs_flash').value, 'base64url'));
+  assert.equal(quota.statusCode, 303);
+  assert.equal(quota.headers.location, `/admin/reports/${r.id}#deep-review`);
+  const flash = flashOf(quota);
+  assert.equal(flash.type, 'ok');
+  assert.equal(flash.scope, 'deep-review-quota');
+  assert.equal(flash.reportId, r.id);
   assert.match(flash.text, /滚动 7 天额度 1，已用 1，免费可用共 3 次（含奖励 3 次）/);
+  const quotaAudit = JSON.parse(s.db.get("SELECT detail FROM audit WHERE action = 'deepReview.quota' ORDER BY id DESC LIMIT 1").detail);
+  assert.equal(quotaAudit.outcome, 'ok');
+  assert.equal(quotaAudit.reportId, r.id);
+  const quotaPage = await followFlash(s, quota);
+  assert.equal(quotaPage.statusCode, 200);
+  const quotaText = '滚动 7 天额度 1，已用 1，免费可用共 3 次（含奖励 3 次）';
+  const panel = deepReviewPanelOf(quotaPage.body);
+  assert.match(panel, /<div class="flash ok deep-review-quota-result" role="status">滚动 7 天额度 1，已用 1，免费可用共 3 次（含奖励 3 次）<\/div>/);
+  const quotaFormAt = panel.indexOf(`action="/admin/reports/${r.id}/deep-review/quota"`);
+  const quotaFormEnd = panel.indexOf('</form>', quotaFormAt);
+  const resultAt = panel.indexOf('deep-review-quota-result');
+  assert.ok(quotaFormAt >= 0 && quotaFormEnd > quotaFormAt && resultAt > quotaFormEnd, '成功结果紧随额度按钮表单之后');
+  assert.equal(topFlashOf(quotaPage.body), '', 'adminLayout 顶部不重复渲染额度结果');
+  assert.equal((quotaPage.body.match(new RegExp(quotaText, 'g')) || []).length, 1, '同一额度文案仅出现一次');
+  assert.ok(quotaPage.cookies.some((c) => c.name === 'rs_flash' && c.value === ''), 'GET 消费并清除 Flash Cookie');
+  const quotaAgain = await s.app.inject({ url: `/admin/reports/${r.id}`, cookies: s.cookies });
+  assert.doesNotMatch(quotaAgain.body, /滚动 7 天额度/);
+  assert.doesNotMatch(quotaAgain.body, /deep-review-quota-result/);
   assert.equal((await s.post(base + 'submit', params(r))).statusCode, 303);
   assert.deepEqual(JSON.parse(calls.at(-1).body), { runConfig: { topology: 'HIGH' } });
   assert.doesNotMatch(JSON.stringify(calls), /ignore-global|private-refresh|private-client-secret/);
 });
+
+test('额度查询超时在 Deep Review 面板内以错误语义展示且不回显凭据', async t => {
+  const { fetcher } = mockGoogle([new DOMException('private-access', 'TimeoutError')]);
+  const s = await setup(t, { deepReview }, fetcher);
+  const r = s.seed();
+  const res = await s.post(`/admin/reports/${r.id}/deep-review/quota`);
+  assert.equal(res.statusCode, 303);
+  assert.equal(res.headers.location, `/admin/reports/${r.id}#deep-review`);
+  const flash = flashOf(res);
+  assert.equal(flash.type, 'error');
+  assert.equal(flash.scope, 'deep-review-quota');
+  assert.equal(flash.reportId, r.id);
+  assert.match(flash.text, /Deep Review 请求超时/);
+  assert.doesNotMatch(JSON.stringify(flash), /private-access/);
+  const page = await followFlash(s, res);
+  assert.equal(page.statusCode, 200);
+  const panel = deepReviewPanelOf(page.body);
+  assert.match(panel, /<div class="flash error deep-review-quota-result" role="alert">Deep Review 请求超时<\/div>/);
+  const formAt = panel.indexOf(`action="/admin/reports/${r.id}/deep-review/quota"`);
+  const formEnd = panel.indexOf('</form>', formAt);
+  assert.ok(formAt >= 0 && formEnd > formAt && panel.indexOf('deep-review-quota-result') > formEnd, '超时错误紧随额度表单之后');
+  assert.equal(topFlashOf(page.body), '', '顶部全局区域不重复渲染额度超时错误');
+  assert.equal((page.body.match(/Deep Review 请求超时/g) || []).length, 1);
+  assert.doesNotMatch(page.body, /private-access/);
+  const audit = JSON.parse(s.db.get("SELECT detail FROM audit WHERE action = 'deepReview.quota' ORDER BY id DESC LIMIT 1").detail);
+  assert.equal(audit.outcome, 'error');
+  assert.equal(audit.httpStatus, 504);
+});
+
+test('额度结果跨报告或跨页消费时回退顶部全局 Flash，不误入其他报告面板', async t => {
+  const { fetcher } = mockGoogle([
+    { maxReviewCountPerWeek: 2, usedReviewCount: 1, remainingReviewCount: 1 },
+    { maxReviewCountPerWeek: 4, usedReviewCount: 2, remainingReviewCount: 2 },
+  ]);
+  const s = await setup(t, { deepReview }, fetcher);
+  const target = s.seed('目标报告');
+  const other = s.seed('其他报告');
+  const first = await s.post(`/admin/reports/${target.id}/deep-review/quota`);
+  assert.equal(first.statusCode, 303);
+  const firstFlash = first.cookies.find((c) => c.name === 'rs_flash');
+  const otherPage = await s.app.inject({
+    url: `/admin/reports/${other.id}`,
+    cookies: { ...s.cookies, rs_flash: firstFlash.value },
+  });
+  assert.equal(otherPage.statusCode, 200);
+  const otherPanel = deepReviewPanelOf(otherPage.body);
+  assert.match(otherPanel, /查询滑动窗口额度/, '其他报告仍正常渲染 Deep Review 面板');
+  assert.doesNotMatch(otherPanel, /deep-review-quota-result/);
+  assert.doesNotMatch(otherPanel, /滚动 7 天额度 2/);
+  assert.match(topFlashOf(otherPage.body), /<div class="flash ok" role="status">滚动 7 天额度 2，已用 1，免费可用共 1 次<\/div>/);
+  assert.equal((otherPage.body.match(/滚动 7 天额度 2/g) || []).length, 1);
+  assert.ok(otherPage.cookies.some((c) => c.name === 'rs_flash' && c.value === ''));
+
+  const second = await s.post(`/admin/reports/${target.id}/deep-review/quota`);
+  assert.equal(second.statusCode, 303);
+  const secondFlash = second.cookies.find((c) => c.name === 'rs_flash');
+  const dashboard = await s.app.inject({ url: '/admin', cookies: { ...s.cookies, rs_flash: secondFlash.value } });
+  assert.equal(dashboard.statusCode, 200);
+  assert.match(topFlashOf(dashboard.body), /<div class="flash ok" role="status">滚动 7 天额度 4，已用 2，免费可用共 2 次<\/div>/);
+  assert.doesNotMatch(dashboard.body, /deep-review-quota-result/);
+  assert.equal((dashboard.body.match(/滚动 7 天额度 4/g) || []).length, 1);
+  assert.ok(dashboard.cookies.some((c) => c.name === 'rs_flash' && c.value === ''));
+});
+
+test('其他 Deep Review 动作、普通后台保存与旧版无作用域 Flash 仍在顶部全局展示', async t => {
+  const { fetcher } = mockGoogle([{ name: 'documents/reg' }, { pastReviewCount: 0 }]);
+  const s = await setup(t, { deepReview }, fetcher);
+  const r = s.seed('全局提示报告');
+  const estimate = await s.post(`/admin/reports/${r.id}/deep-review/estimate`, params(r));
+  assert.equal(estimate.statusCode, 303);
+  const estimateFlash = flashOf(estimate);
+  assert.equal(estimateFlash.type, 'ok');
+  assert.equal(estimateFlash.scope, undefined);
+  assert.equal(estimateFlash.reportId, undefined);
+  assert.equal(estimateFlash.text, '暂无历史参考样本');
+  const estimatePage = await followFlash(s, estimate);
+  assert.match(topFlashOf(estimatePage.body), /<div class="flash ok" role="status">暂无历史参考样本<\/div>/);
+  const estimatePanel = deepReviewPanelOf(estimatePage.body);
+  assert.match(estimatePanel, /查询滑动窗口额度/);
+  assert.doesNotMatch(estimatePanel, /deep-review-quota-result/);
+  assert.doesNotMatch(estimatePanel, /class="flash/, '其他动作提示不进入额度结果容器');
+
+  const save = await s.post(`/admin/reports/${r.id}`, {
+    title: r.title, summary: r.summary, category: r.category, tags: r.tags, visibility: r.visibility,
+  });
+  assert.equal(save.statusCode, 303);
+  const saveFlash = flashOf(save);
+  assert.equal(saveFlash.type, 'ok');
+  assert.equal(saveFlash.text, '已保存');
+  assert.equal(saveFlash.scope, undefined);
+  const savePage = await followFlash(s, save);
+  assert.match(topFlashOf(savePage.body), /<div class="flash ok" role="status">已保存<\/div>/);
+  assert.doesNotMatch(deepReviewPanelOf(savePage.body), /deep-review-quota-result|已保存/);
+  assert.equal((savePage.body.match(/>已保存</g) || []).length, 1);
+
+  const legacy = Buffer.from(JSON.stringify({ type: 'ok', text: '旧版全局提示' })).toString('base64url');
+  const legacyPage = await s.app.inject({ url: '/admin', cookies: { ...s.cookies, rs_flash: legacy } });
+  assert.equal(legacyPage.statusCode, 200);
+  assert.match(topFlashOf(legacyPage.body), /<div class="flash ok" role="status">旧版全局提示<\/div>/);
+  assert.equal((legacyPage.body.match(/旧版全局提示/g) || []).length, 1);
+  assert.ok(legacyPage.cookies.some((c) => c.name === 'rs_flash' && c.value === ''));
+});
+
 function hiddenFieldValue(body, name) {
   const m = body.match(new RegExp(`<input type="hidden" name="${name}" value="([^"]*)"`));
   if (!m) return null;

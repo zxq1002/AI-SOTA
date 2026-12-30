@@ -443,8 +443,9 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     reply.clearCookie(SESSION_COOKIE, { path: '/', secure: config.secureCookies, httpOnly: true, sameSite: 'lax' });
   }
 
-  function setFlash(reply, type, text) {
-    reply.setCookie(FLASH_COOKIE, Buffer.from(JSON.stringify({ type, text })).toString('base64url'), cookieOpts(60));
+  function setFlash(reply, type, text, target = null) {
+    const payload = target ? { type, text, scope: target.scope, reportId: target.reportId } : { type, text };
+    reply.setCookie(FLASH_COOKIE, Buffer.from(JSON.stringify(payload)).toString('base64url'), cookieOpts(60));
   }
 
   function takeFlash(req, reply) {
@@ -1066,15 +1067,18 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
 
     admin.post('/admin/reports/:id/deep-review/:action', { bodyLimit: 16384, preHandler: rejectMultipart }, async (req, reply) => {
       const back = `/admin/reports/${Number(req.params.id)}#deep-review`;
+      // 额度结果只绑定当前报告面板；面板未渲染或跨报告/跨页消费时由视图回退到顶部全局 Flash。
+      const quotaTarget = req.params.action === 'quota'
+        ? { scope: 'deep-review-quota', reportId: Number(req.params.id) } : null;
       try {
         const message = await deepReviews.run(req.params.id, req.params.action, req.body || {}, actor(req));
-        setFlash(reply, 'ok', message);
+        setFlash(reply, 'ok', message, quotaTarget);
         return reply.redirect(back, 303);
       } catch (error) {
         if (!(error instanceof UserError)) throw error;
         // 后台表单错误走 Flash 回跳到报告页，重新渲染带新 requestId 的外审表单，避免返回旧表单重提。
         // 登录、CSRF 与 multipart 校验在路由前直接返回 401/403/415。
-        setFlash(reply, 'error', error.message);
+        setFlash(reply, 'error', error.message, quotaTarget);
         return reply.redirect(back, 303);
       }
     });

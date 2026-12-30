@@ -605,7 +605,7 @@ function stagedPanel(report, versions, subscribers, csrf) {
   </section>`;
 }
 
-function deepReviewPanel(report, versions, rows, paidKey, csrf) {
+function deepReviewPanel(report, versions, rows, paidKey, csrf, quotaFlash = null) {
   if (!rows) return '';
   const base = `/admin/reports/${report.id}/deep-review`;
   const button = (row, action, label, confirm) => postForm(`${base}/${action}`, csrf,
@@ -614,7 +614,10 @@ function deepReviewPanel(report, versions, rows, paidKey, csrf) {
   return html`<section class="panel" id="deep-review">
     <h2>Google Deep Review</h2>
     <p class="desc">预估与提交均会向 Google 上传所选版本全文（含私密内容）。请确认已获授权。提交可能计费${paidKey ? '，使用已配置的 Gemini 计费项目' : ''}，预估金额仅供参考。</p>
-    ${postForm(base + '/quota', csrf, html`<button class="btn sm">查询滑动窗口额度</button>`)}
+    <div class="deep-review-quota">
+      ${postForm(base + '/quota', csrf, html`<button class="btn sm">查询滑动窗口额度</button>`)}
+      ${quotaFlash ? html`<div class="flash ${quotaFlash.type || ''} deep-review-quota-result" role="${quotaFlash.type === 'error' ? 'alert' : 'status'}">${quotaFlash.text}</div>` : ''}
+    </div>
     <form method="post" action="${base}/estimate">${csrfField(csrf)}
       <input type="hidden" name="requestId" value="${randomUUID()}">
       <label>报告版本 <select name="version">${versions.map(v => html`<option value="${v.id}"${v.id === (report.staged_version_id || report.current_version_id) ? raw(' selected') : ''}>r${v.seq} ${v.label} ${v.staged ? '暂存' : v.id === report.current_version_id ? '当前' : '归档'}</option>`)}</select></label>
@@ -635,10 +638,14 @@ function deepReviewPanel(report, versions, rows, paidKey, csrf) {
   </section>`;
 }
 
-export function reportAdminPage({ report, review, versions, deepReviews, paidKey, groups = [], group = null, subscribers = null, csrf, draftCount = 0, cloudflare = null, ...rest }) {
+export function reportAdminPage({ report, review, versions, deepReviews, paidKey, groups = [], group = null, subscribers = null, csrf, draftCount = 0, cloudflare = null, flash = null, ...rest }) {
   const base = `/r/${encodeURIComponent(report.slug)}`;
   const cf = cloudflare || { enabled: true, configured: false };
   const cfLabel = cf.enabled === false ? '刷新 Cloudflare 缓存（已关闭）' : cf.configured ? '刷新 Cloudflare 缓存' : '刷新 Cloudflare 缓存（未配置）';
+  // 仅当作用域匹配当前报告且 Deep Review 面板实际渲染时在面板内消费，其余情况保留为顶部全局 Flash。
+  const quotaFlash = flash && flash.scope === 'deep-review-quota' && flash.reportId === report.id && deepReviews
+    ? flash : null;
+  const layoutFlash = quotaFlash ? null : flash;
   const body = html`
   ${reportTabs('list', draftCount)}
   <div class="page-head">
@@ -658,7 +665,7 @@ export function reportAdminPage({ report, review, versions, deepReviews, paidKey
 
   ${reviewBanner(review)}
   ${stagedPanel(report, versions, subscribers, csrf)}
-  ${deepReviewPanel(report, versions, deepReviews, paidKey, csrf)}
+  ${deepReviewPanel(report, versions, deepReviews, paidKey, csrf, quotaFlash)}
 
   <section class="panel">
     <h2>版本</h2>
@@ -744,7 +751,7 @@ export function reportAdminPage({ report, review, versions, deepReviews, paidKey
     <p class="desc">删除报告及其全部 ${report.version_count} 个版本，无法恢复。只想暂时不让读者看到的话，请用“下架”。</p>
     ${postForm(`/admin/reports/${report.id}/delete`, csrf, confirmBtn('删除报告', '再次点击确认删除', 'btn danger'))}
   </section>`;
-  return adminLayout({ title: report.title, body, nav: 'reports', csrf, draftCount, ...rest });
+  return adminLayout({ title: report.title, body, nav: 'reports', csrf, draftCount, ...rest, flash: layoutFlash });
 }
 
 // ---------- 前台隐藏版本与更新历史 ----------

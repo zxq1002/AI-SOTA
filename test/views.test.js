@@ -1635,6 +1635,65 @@ test('后台报告导航收敛为 7 个一级入口，报告二级菜单覆盖�
   assert.match(detailTabs, /href="\/admin\/upload"\s*>上传报告<\/a>/);
 });
 
+test('Deep Review 额度结果在区块内按钮后展示，隐藏或跨报告时回退顶部全局 Flash，窄屏折行不溢出', async () => {
+  const { reportAdminPage } = await import('../src/views/admin.js');
+  const report = {
+    id: 42, title: '外审测试报告', slug: 'deep-review-view', short_code: '', visibility: 'public',
+    pinned: false, status: 'published', staged_seq: null, category: 'ai-infra',
+    cur_label: 'v1.0', cur_seq: 1, version_count: 1, updated_at: '2026-11-15T12:00:00Z',
+    created_at: '2026-11-01T00:00:00Z', published_at: '2026-11-01T00:00:00Z',
+    current_version_id: 10,
+  };
+  const versions = [{
+    id: 10, report_id: 42, seq: 1, label: 'v1.0', doc_date: '2026-11-01',
+    created_at: '2026-11-01T00:00:00Z', created_by: 'admin', words: 2000, redactions: 0,
+    note: '', source_name: 'test.md', public_visible: 1, staged: 0,
+  }];
+  const renderPage = (flash, deepReviews = []) => String(reportAdminPage({
+    report, review: null, versions, deepReviews, paidKey: false, csrf: 'c', flash,
+  }));
+  const panelOf = (body) => body.match(/<section class="panel" id="deep-review">[\s\S]*?<\/section>/)?.[0] || '';
+  const topOf = (body) => body.match(/<main class="admin-main"><div class="wrap">\s*(<div class="flash[^>]*>[\s\S]*?<\/div>)?/)?.[1] || '';
+  const quotaText = '滚动 7 天额度 1，已用 1，免费可用共 3 次（含奖励 3 次）';
+
+  const ok = renderPage({ type: 'ok', text: quotaText, scope: 'deep-review-quota', reportId: 42 });
+  const panel = panelOf(ok);
+  assert.match(panel, /<div class="deep-review-quota">/);
+  assert.match(panel, /<div class="flash ok deep-review-quota-result" role="status">滚动 7 天额度 1，已用 1，免费可用共 3 次（含奖励 3 次）<\/div>/);
+  const formAt = panel.indexOf('/admin/reports/42/deep-review/quota');
+  const formEnd = panel.indexOf('</form>', formAt);
+  assert.ok(formAt >= 0 && formEnd > formAt && panel.indexOf('deep-review-quota-result') > formEnd, '结果节点紧随额度表单按钮之后');
+  assert.equal(topOf(ok), '', '面板消费后顶部全局不再渲染同一条结果');
+  assert.equal((ok.match(/滚动 7 天额度 1/g) || []).length, 1);
+
+  const err = renderPage({ type: 'error', text: 'Deep Review 上游请求失败（HTTP 401）', scope: 'deep-review-quota', reportId: 42 });
+  assert.match(panelOf(err), /<div class="flash error deep-review-quota-result" role="alert">Deep Review 上游请求失败（HTTP 401）<\/div>/);
+  assert.equal(topOf(err), '');
+
+  const mismatch = renderPage({ type: 'ok', text: quotaText, scope: 'deep-review-quota', reportId: 43 });
+  assert.match(topOf(mismatch), new RegExp(`<div class="flash ok" role="status">${quotaText}</div>`));
+  assert.doesNotMatch(panelOf(mismatch), /deep-review-quota-result|滚动 7 天额度/);
+
+  const hidden = renderPage({ type: 'ok', text: quotaText, scope: 'deep-review-quota', reportId: 42 }, null);
+  assert.equal(panelOf(hidden), '');
+  assert.match(topOf(hidden), new RegExp(`<div class="flash ok" role="status">${quotaText}</div>`));
+  assert.doesNotMatch(hidden, /deep-review-quota-result/);
+
+  const legacy = renderPage({ type: 'warn', text: '旧版提示' });
+  assert.match(topOf(legacy), /<div class="flash warn" role="status">旧版提示<\/div>/);
+
+  const css = readFileSync(new URL('../public/css/admin.css', import.meta.url), 'utf8');
+  const rowRule = css.match(/\.deep-review-quota \{[^}]*\}/)?.[0] || '';
+  assert.match(rowRule, /display: flex;/);
+  assert.match(rowRule, /flex-wrap: wrap;/);
+  assert.doesNotMatch(rowRule, /position:\s*absolute/);
+  const resultRule = css.match(/\.deep-review-quota \.flash \{[^}]*\}/)?.[0] || '';
+  assert.match(resultRule, /min-width: 0;/);
+  assert.match(resultRule, /max-width: 100%;/);
+  assert.match(resultRule, /overflow-wrap: anywhere;/);
+  assert.doesNotMatch(resultRule, /position:\s*absolute/);
+});
+
 test('报告子页面统一展示报告二级菜单并正确高亮，全量脱敏复查文案与按钮分支持续一致', async () => {
   const { groupsPage, groupEditPage, categoriesPage, rescanPage, historyPage, diffPage, rulesPage } = await import('../src/views/admin.js');
   const { reportReviewPage } = await import('../src/views/admin-topics.js');
