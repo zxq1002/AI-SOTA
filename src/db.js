@@ -523,6 +523,27 @@ export const MIGRATIONS = [
     updated_at TEXT NOT NULL
   );
   `,
+  // v33：后台按需外审，凭据与访问令牌均不入库。
+  `
+  CREATE TABLE deep_reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    report_id INTEGER NOT NULL REFERENCES reports(id) ON DELETE CASCADE,
+    version_id INTEGER NOT NULL REFERENCES versions(id) ON DELETE CASCADE,
+    request_id TEXT NOT NULL UNIQUE,
+    document_name TEXT NOT NULL,
+    document_deleted_at TEXT,
+    operation_name TEXT,
+    review_name TEXT,
+    run_config TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('estimated','submitting','pending','running','succeeded','failed')),
+    estimate TEXT,
+    raw_text TEXT,
+    error TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+  CREATE INDEX idx_deep_reviews_version ON deep_reviews(report_id, version_id, id);
+  `,
 ];
 
 const SOURCE_BACKFILL_META = 'interpretation_source_backfill';

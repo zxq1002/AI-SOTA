@@ -624,10 +624,14 @@ export function createTopicRoutes(d) {
       const preResearchMode = rawMode === undefined || rawMode === 'none' ? 'none' : 'manual';
       const rawContent = body.preResearchContent;
       const contentEchoable = typeof rawContent === 'string' && Buffer.byteLength(rawContent, 'utf8') <= PRE_RESEARCH_ECHO_MAX_BYTES;
+      const rawDeepReview = typeof body.deepReviewId === 'string' ? body.deepReviewId.slice(0, 32) : '';
+      const deepReviewId = /^[1-9]\d{0,15}$/.test(rawDeepReview) && Number.isSafeInteger(Number(rawDeepReview))
+        ? rawDeepReview : '';
       return {
         body: bodyText, reportType: reportTypeValue, reportBodyMaxWords: reportLengthValue,
         preResearchMode, preResearchContent: contentEchoable ? rawContent : '',
         preResearchContentOmitted: rawContent !== undefined && !contentEchoable,
+        deepReviewId,
       };
     };
 
@@ -637,7 +641,8 @@ export function createTopicRoutes(d) {
       const state = readVersionState(store.db, report.id);
       const head = headOf(state);
       const version = head ? store.getVersionById(head) : null;
-      return sendHtml(reply, atv.reportReviewPage({ report, review: topics.latestReviews([report.id]).get(report.id),
+      return sendHtml(reply, atv.reportReviewPage({ report,
+        externalReviews: d.deepReviews.choices(report.id, version?.id ?? null), review: topics.latestReviews([report.id]).get(report.id),
         originalBodyWords: countReportBodyWords(version?.content), reportType: topics.inheritedReportType(report.id), worker: workerStatus(),
         maintenanceMode: topics.getMaintenanceGate().mode,
         targetVersion: version ? { id: version.id, seq: version.seq, label: version.label, staged: Boolean(version.staged) } : null,
@@ -650,7 +655,9 @@ export function createTopicRoutes(d) {
       if (mErr) throw new UserError(mErr, 503);
       if (!config.workerToken) throw new UserError('讨论执行器尚未配置，请启用后再提交审议', 409);
       const b = req.body && typeof req.body === 'object' ? req.body : {};
+      if (hasField(b, 'deepReviewId') && b.deepReviewId !== '' && !d.deepReviews.enabled) throw new UserError('Deep Review 未启用', 409);
       const args = { reportId: req.params.id, versionId: b.version, body: b.body, reportBodyMaxWords: b.reportBodyMaxWords, reportType: b.reportType };
+      if (hasField(b, 'deepReviewId')) args.deepReviewId = b.deepReviewId;
       if (hasField(b, 'versionState')) args.versionState = b.versionState;
       if (hasField(b, 'preResearchMode')) args.preResearchMode = b.preResearchMode;
       if (hasField(b, 'preResearchContent')) args.preResearchContent = b.preResearchContent;
@@ -676,6 +683,7 @@ export function createTopicRoutes(d) {
         const reportedVersionId = targetVersion?.id ?? (typeof b.version === 'string' ? b.version : '');
         return sendHtml(reply, atv.reportReviewPage({
           report, review: topics.latestReviews([report.id]).get(report.id),
+          externalReviews: d.deepReviews.choices(report.id, targetVersion?.id ?? null),
           originalBodyWords: countReportBodyWords(targetVersion?.content),
           reportType: topics.inheritedReportType(report.id), worker: workerStatus(),
           maintenanceMode: topics.getMaintenanceGate().mode,
@@ -1245,7 +1253,9 @@ export function createTopicRoutes(d) {
       w.get('/internal/worker/topics/:id', async (req) => {
         const t = topics.get(req.params.id);
         if (!t) throw new UserError('议题不存在', 404);
-        return { topic: brief(t) };
+        const topic = brief(t);
+        if (topic?.review) delete topic.review.externalReview;
+        return { topic };
       });
 
       // 与页面和完成接口共用计数器；只读检查，不改变状态或放行终审。

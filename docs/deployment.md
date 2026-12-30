@@ -1,7 +1,7 @@
 # 部署与运维
 
-> 版本 v1.91.0 · 更新日期 2026-12-29 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
-> 文档修订日期：2026-12-29；上行为项目版本日期。
+> 版本 v1.93.0 · 更新日期 2026-12-30 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 文档修订日期：2026-12-30；上行为项目版本日期。
 
 在 ARM64 Linux 服务器上用 Docker Compose 部署站点，以及日常运维、证书、环境变量与 GitHub Actions 部署。讨论执行器的部署与启用见 [议题申请与讨论执行器](discussion-worker.md)。
 
@@ -373,6 +373,45 @@ curl -sI https://aisota.win/admin/login | grep -iE '^(http/|cache-control):'
 | `DISCUSS_WORKER_TOKEN` | 空 | 讨论执行器调用内部接口 `/internal/worker/*` 的令牌；`DISCUSS_ENABLED=true` 时由部署脚本在服务器上生成，不经过本机。未设置时内部接口不存在 |
 | `DISCUSS_AUTO_R4_TOPICS` | 空（关闭） | 第四轮有限自动续修按议题 `publicId` 灰度白名单，逗号分隔完整标识；去两端空白后精确匹配，不支持通配/前缀/客户端覆盖。任意非法条目整组关闭且日志告警不含配置值；修改后重启站点生效。只对正常模式、库内原值 `discussion` + `research` 的议题开放；关闭只阻止新扣次，已承诺续做由兼容版本收尾；每议题终身最多两次，不因人工重排或恢复补充预算 |
 
+### Deep Review
+
+默认关闭。按 [Google 认证说明](https://developers.google.com/deep-review/docs/authentication)在目标项目启用 `deepreview.googleapis.com`，授权账号须具备该项目配额使用权限。本站支持 [gcloud 用户 ADC](https://docs.cloud.google.com/docs/authentication/set-up-adc-local-dev-environment)（`authorized_user`），不支持服务账号或外部身份配置文件。令牌刷新使用固定的 Google OAuth 地址。
+
+本机使用以下命令授权并启动。已有 ADC 时先确认账号，重新登录会覆盖原文件。
+
+```sh
+gcloud auth application-default login --scopes=https://www.googleapis.com/auth/cloud-platform
+DEEP_REVIEW_ENABLED=true DEEP_REVIEW_PROJECT=your-project-id npm run dev
+```
+
+如已有本地环境文件，也可用 `node --env-file=.env.deep-review --watch src/server.js`。仅查询额度不会上传报告或发起评审。免费模式下留空 `DEEP_REVIEW_GEMINI_API_KEY`，通用 `GEMINI_API_KEY` 不参与 Deep Review。
+
+| 变量 | 说明 |
+|---|---|
+| `DEEP_REVIEW_ENABLED` | 显式设置 true 开启 |
+| `DEEP_REVIEW_PROJECT` | Google Cloud 项目 ID，用作 x-goog-user-project。省略时取 ADC 中的 quota_project_id |
+| `DEEP_REVIEW_CREDENTIALS_FILE` | 可选，指定站点进程可读的 ADC JSON 路径，优先于 GOOGLE_APPLICATION_CREDENTIALS |
+| `DEEP_REVIEW_CLIENT_ID`、`DEEP_REVIEW_CLIENT_SECRET`、`DEEP_REVIEW_REFRESH_TOKEN` | 兼容旧配置，无显式文件时可使用同一 OAuth 客户端和授权用户的三个字段 |
+| `DEEP_REVIEW_GEMINI_API_KEY` | 可选，仅创建评审时提供。配置后绕过免费额度，由密钥项目承担推理费 |
+
+未指定文件且三个旧认证字段均为空时，读取 `$CLOUDSDK_CONFIG/application_default_credentials.json`，默认目录为 `~/.config/gcloud`。启动时读取一次，项目缺失、文件不可读、类型错误或凭据不完整均关闭功能，不自动切换到其他身份。更新后重启站点。
+
+容器部署时在目标机部署目录权限 0600 的 `.env` 设置开关、项目 ID 及 `DEEP_REVIEW_CREDENTIALS_FILE=/run/secrets/google-credentials.json`。部署脚本不会从本机 deploy.env 转发这些变量。仅向站点挂载单个只读文件，限制为容器 node 用户可读，勿将凭据放入仓库、数据目录、站点配置 JSON 或 Worker 环境。例如在目标机的 `docker-compose.override.yml` 添加以下挂载后重建站点容器。
+
+```yaml
+services:
+  app:
+    volumes:
+      - type: bind
+        source: /etc/ai-sota/google-credentials.json
+        target: /run/secrets/google-credentials.json
+        read_only: true
+        bind:
+          create_host_path: false
+```
+
+先备份数据库、升级执行器至 1.24.0（若尚未升级至 1.23.0，需一并获取报告再审议预研支持），再发布站点并启用。SQLite v33 新增 deep_reviews 表，含报告外审原文，备份按私密数据保护。跨版本回退前先处理在途任务并按既有流程恢复升级前快照。停用前按需清理远端文档。Alpha 接口以 [REST 文档](https://developers.google.com/deep-review/reference/rest) 为准，使用合成报告验证额度、预估、提交、刷新、删除与再次审议，检查浏览器和日志无凭据。
+
 ## 6. 通过 GitHub Actions 部署
 
 除了在本机执行 `./deploy/deploy.sh`，也可以在 GitHub 上手动触发工作流 `.github/workflows/deploy.yml` 完成同样的部署：Actions 页选择 **deploy** → **Run workflow**，或在本机执行 `gh workflow run deploy`。本机直接执行 `./deploy/deploy.sh` 不经过 GitHub Actions 的 `precheck` 人工核验检查点，需维护者自行核对实际业务变更范围和关联 Issue 的「维护者预核验」复选框状态。
@@ -420,6 +459,7 @@ curl -sI https://aisota.win/admin/login | grep -iE '^(http/|cache-control):'
 
 ## 本文更新历史
 
+- 2026-12-30 · v1.93.0：新增 Deep Review 用户 ADC、免费模式与 v33 上线说明（执行器 1.24.0，与 v1.92.0 预研支持兼容）。
 - 2026-12-29 · v1.91.0：补充 v32 数据库迁移（`topics.pre_research_mode` 与私有预研表 `topic_pre_research`）的升级前备份、跨版本回滚与站点/执行器整包回退说明（Issue #334 第二片）。
 - 2026-12-29 · v1.88.0：新增 `DISCUSS_AUTO_R4_TOPICS` 单议题灰度与重启生效说明、`topic_r4_attempts` 幂等附表的一致备份/关闭优先/混部排空回滚约束（Issue #325，执行器本片不变）。
 - 2026-12-25 · v1.83.0：新增报告与科技资讯公开内容页访问统计（Issue #316）部署说明：现有 Token 补充只读 `Zone → Analytics → Read`、Cloudflare GraphQL 查询口径与北京时间窗口、`meta.cloudflare_views_enabled` 独立开关（默认开启且与缓存刷新开关解耦）、统计接口 `no-store`/降级与部署后核验步骤；明确凭据仍只存服务器环境变量或部署 Secret。

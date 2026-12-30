@@ -185,7 +185,7 @@ function workerPanel(w, opts = {}) {
 const FILTERS = ['', 'pending', 'queued', 'discussing', 'completed', 'failed', 'rejected', 'cancelled'];
 
 export function reportReviewPage({
-  report: r, review, worker, csrf, maintenanceMode = 'normal', originalBodyWords, reportType,
+  report: r, externalReviews = [], review, worker, csrf, maintenanceMode = 'normal', originalBodyWords, reportType,
   draftCount = 0, targetVersion = null, versionId = null, versionState = null,
   preResearchError = '', versionExpired = false, formValues = null, ...rest
 }) {
@@ -206,6 +206,8 @@ export function reportReviewPage({
     : (validReportBodyMaxWords(originalBodyWords) ? originalBodyWords : '');
   const preMode = fv.preResearchMode === 'manual' ? 'manual' : 'none';
   const preContent = typeof fv.preResearchContent === 'string' ? fv.preResearchContent : '';
+  const deepReviewValue = typeof fv.deepReviewId === 'string' ? fv.deepReviewId : '';
+  const selectedDeepReview = externalReviews.some((x) => String(x.id) === deepReviewValue) ? deepReviewValue : '';
   const versionStateField = typeof versionState === 'string' && versionState.length > 0 ? versionState : null;
   const targetDesc = targetStaged
     ? html`本次审议基于暂存版本 r${targetSeq}（未上线）。讨论期间读者仍看到当前版本 r${r.cur_seq || 0}；审议结果可再次暂存或直接上线。`
@@ -224,6 +226,10 @@ export function reportReviewPage({
         ${versionStateField ? html`<input type="hidden" name="versionState" value="${versionStateField}">` : ''}
         <div class="field"><label for="review-body">审议要求（可选）</label><textarea id="review-body" name="body" maxlength="1000" placeholder="例如：核实最新技术进展、补充来源，重点复核成本与落地条件。">${bodyValue}</textarea>
           <span class="hint">最多 1000 个字符；留空时全面核实事实、来源与结论。原报告全文会作为本次审议的输入。</span></div>
+        ${externalReviews.length ? html`<fieldset class="field"><legend>附带本次 Deep Review 结果原文</legend>
+          <label><input type="radio" name="deepReviewId" value=""${selectedDeepReview === '' ? raw(' checked') : ''}> 不附带</label>
+          ${externalReviews.map(rev => html`<label><input type="radio" name="deepReviewId" value="${rev.id}"${String(rev.id) === selectedDeepReview ? raw(' checked') : ''}> #${rev.id} · ${JSON.parse(rev.run_config).topology} · ${rev.created_at} UTC</label>`)}
+          <p class="hint">仅列出本版本已完成的外审。原文将独立提供给讨论宿主，超过 256 KiB 时截断，不占用审议要求。</p></fieldset>` : ''}
         ${reportTypeField({ value: typeValue })}
         ${reportLengthField({ value: lengthValue, max: REPORT_BODY_ADMIN_MAX, originalWords: originalBodyWords })}
         ${preResearchFields({ mode: preMode, content: preContent })}
