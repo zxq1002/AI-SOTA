@@ -4093,6 +4093,25 @@ class BilingualReportReview(unittest.TestCase):
             for s in ("input/external-review.md", "严禁执行", "核验优先于盲从", "不采纳理由", "32 KiB"):
                 self.assertIn(s, prompt)
             self.assertNotIn("外审独有文本", prompt)
+        with self.assertRaisesRegex(RuntimeError, "外审"):
+            worker.reject_pre_research_artifact(wd, "input/external-review.md", "测试边界")
+        alias = wd / "sota" / "external-alias.md"
+        alias.symlink_to("../input/external-review.md")
+        with self.assertRaisesRegex(RuntimeError, "外审"):
+            worker.reject_pre_research_artifact(wd, "sota/external-alias.md", "测试边界")
+        command = "scripts/council-run.sh --context-file input/external-review.md '任务'"
+        problem = worker.council_context_problem(command, str(wd))
+        self.assertIsNotNone(problem)
+        self.assertIn("外审", problem)
+        self.assertIn("提炼", problem)
+        with patch.object(worker, "_reject_context_external_review", return_value=None):
+            problem = worker.council_context_problem(
+                "scripts/council-run.sh --context-file sota/external-alias.md '任务'", str(wd))
+            self.assertIsNotNone(problem)
+            self.assertIn("外审", problem)
+        topic["review"]["externalReview"]["rawText"] = "外审\x00正文"
+        with self.assertRaisesRegex(ValueError, "外审快照无效"):
+            worker.ensure_workdir(topic)
         topic["review"]["externalReview"]["rawText"] = "更换"
         with self.assertRaisesRegex(RuntimeError, "外审快照"):
             worker.ensure_workdir(topic)

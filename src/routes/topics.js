@@ -655,7 +655,7 @@ export function createTopicRoutes(d) {
       if (mErr) throw new UserError(mErr, 503);
       if (!config.workerToken) throw new UserError('讨论执行器尚未配置，请启用后再提交审议', 409);
       const b = req.body && typeof req.body === 'object' ? req.body : {};
-      if (hasField(b, 'deepReviewId') && !d.deepReviews.enabled) throw new UserError('Deep Review 未启用', 409);
+      if (hasField(b, 'deepReviewId') && b.deepReviewId !== '' && !d.deepReviews.enabled) throw new UserError('Deep Review 未启用', 409);
       const args = { reportId: req.params.id, versionId: b.version, body: b.body, reportBodyMaxWords: b.reportBodyMaxWords, reportType: b.reportType };
       if (hasField(b, 'deepReviewId')) args.deepReviewId = b.deepReviewId;
       if (hasField(b, 'versionState')) args.versionState = b.versionState;

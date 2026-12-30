@@ -459,8 +459,7 @@ services:
 
 ## 本文更新历史
 
-- 2026-12-30 · v1.93.0 新增 Deep Review 用户 ADC、免费模式与 v33 上线说明（执行器 1.24.0，与 v1.92.0 预研支持兼容）。
-
+- 2026-12-30 · v1.93.0：新增 Deep Review 用户 ADC、免费模式与 v33 上线说明（执行器 1.24.0，与 v1.92.0 预研支持兼容）。
 - 2026-12-29 · v1.91.0：补充 v32 数据库迁移（`topics.pre_research_mode` 与私有预研表 `topic_pre_research`）的升级前备份、跨版本回滚与站点/执行器整包回退说明（Issue #334 第二片）。
 - 2026-12-29 · v1.88.0：新增 `DISCUSS_AUTO_R4_TOPICS` 单议题灰度与重启生效说明、`topic_r4_attempts` 幂等附表的一致备份/关闭优先/混部排空回滚约束（Issue #325，执行器本片不变）。
 - 2026-12-25 · v1.83.0：新增报告与科技资讯公开内容页访问统计（Issue #316）部署说明：现有 Token 补充只读 `Zone → Analytics → Read`、Cloudflare GraphQL 查询口径与北京时间窗口、`meta.cloudflare_views_enabled` 独立开关（默认开启且与缓存刷新开关解耦）、统计接口 `no-store`/降级与部署后核验步骤；明确凭据仍只存服务器环境变量或部署 Secret。

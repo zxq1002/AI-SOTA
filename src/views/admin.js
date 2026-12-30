@@ -629,7 +629,8 @@ function deepReviewPanel(report, versions, rows, paidKey, csrf) {
       ${row.status === 'submitting' ? button(row, 'recover', '用原请求恢复', '可能计费，确认恢复？') : ''}
       ${row.raw_text ? html`<details class="fold"><summary>查看外审原文</summary><pre class="pre-research-raw">${row.raw_text}</pre></details>` : ''}
       ${row.document_deleted_at ? '远端已清理' : ['estimated', 'succeeded', 'failed'].includes(row.status) ? button(row, 'clean', '清理远端文档', '确认清理？') : ''}
-      ${row.status === 'estimated' ? button(row, 'discard', '删除预估并清理', '确认删除？') : ''}
+      ${row.status === 'estimated' || (row.status === 'failed' && !row.operation_name)
+        ? button(row, 'discard', row.status === 'estimated' ? '删除预估并清理' : '删除失败记录并清理', '确认删除？') : ''}
     </div>`)}
   </section>`;
 }
@@ -1013,6 +1014,10 @@ const AUDIT_LABEL = {
   'login.ok': '登录', 'login.fail.2fa': '验证码错误', 'logout': '退出登录', '2fa.enable': '启用两步验证', '2fa.disable': '停用两步验证', 'session.revoke': '退出会话', 'unlock.locked': '私密报告暂停解锁', 'login.fail': '登录失败', 'logout.all': '退出所有设备', 'password.change': '修改密码', 'password.change.fail': '修改密码失败', 'backup.create': '手动备份',
   'settings.cloudflare': '修改 Cloudflare 缓存刷新开关', 'settings.cloudflare.views': '修改 Cloudflare 访问统计开关',
   'cloudflare.purge.auto': '自动刷新 Cloudflare 缓存', 'cloudflare.purge.manual': '手工刷新 Cloudflare 缓存',
+  'deepReview.quota': '查询 Deep Review 额度', 'deepReview.estimate': '预估 Deep Review 费用',
+  'deepReview.submit': '提交 Deep Review 外审', 'deepReview.refresh': '刷新 Deep Review 进度',
+  'deepReview.recover': '恢复 Deep Review 外审', 'deepReview.clean': '清理 Deep Review 远端文档',
+  'deepReview.discard': '删除 Deep Review 预估或失败记录',
 };
 
 const AUDIT_DETAIL_INLINE_MAX = 300;

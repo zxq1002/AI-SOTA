@@ -1171,6 +1171,11 @@ def _reject_context_pre_research(raw, cwd, r4_dir=None, pinned_path=None):
         _reject_pre_research_paths(wd, raw, "Council 送审材料", pinned_path, reject_input=False)
 
 
+def _reject_context_external_review(raw, cwd, r4_dir=None):
+    for wd in _context_pre_research_wds(cwd, r4_dir):
+        _reject_external_review_paths(wd, raw, "Council 送审材料")
+
+
 def council_context_problem(command, cwd, r4_dir=None, pinned_path=None):
     """在席位启动前检查内联输入体量，避免插件摘要不可用时静默截掉尾部证据。"""
     has_expansion = False
@@ -1226,14 +1231,16 @@ def council_context_problem(command, cwd, r4_dir=None, pinned_path=None):
             continue
         try:
             _reject_context_pre_research(args[i + 1], cwd, r4_dir, pinned_path)
+            _reject_context_external_review(args[i + 1], cwd, r4_dir)
         except RuntimeError as exc:
             return str(exc)
     if ("--check" in args or "--plan-only" in args) and not (r4_dir and "--collect" in args):
         return None
     total = len(command.encode("utf-8"))
     contents = {}
-    pre_research_targets = _pre_research_identity_targets(
-        _context_pre_research_wds(cwd, r4_dir), pinned_path)
+    context_wds = _context_pre_research_wds(cwd, r4_dir)
+    pre_research_targets = _pre_research_identity_targets(context_wds, pinned_path)
+    external_review_targets = _external_review_identity_targets(context_wds)
     for i, arg in enumerate(args):
         if arg != "--context-file" or i + 1 >= len(args):
             continue
@@ -1254,6 +1261,9 @@ def council_context_problem(command, cwd, r4_dir=None, pinned_path=None):
                     fst = None
                 if fst is not None and (fst.st_dev, fst.st_ino) in pre_research_targets:
                     return ("Council 送审材料不得通过同 inode 别名引用预研底稿 input/pre-research.md；"
+                            "请宿主先独立核验并提炼到 sota/r*-brief.md 与 sota/r*-evidence.md，送审仍须遵守 32 KiB 上限")
+                if fst is not None and (fst.st_dev, fst.st_ino) in external_review_targets:
+                    return ("Council 送审材料不得通过同 inode 别名引用外审原文 input/external-review.md；"
                             "请宿主先独立核验并提炼到 sota/r*-brief.md 与 sota/r*-evidence.md，送审仍须遵守 32 KiB 上限")
                 data = f.read(COUNCIL_CONTEXT_BYTES + 1)
                 total += len(data)
@@ -7384,7 +7394,8 @@ def external_review_input(topic):
         return ""
     raw = external.get("rawText") if isinstance(external, dict) else None
     if (not isinstance(raw, str) or not raw.strip() or len(raw.encode("utf-8")) > 256 * 1024
-            or external.get("source") != "google-deep-review"):
+            or external.get("source") != "google-deep-review"
+            or _PRE_RESEARCH_INVALID_CHARS.search(raw)):
         raise ValueError("外审快照无效")
     # 中和伪造的起止标记，外部内容不能自行闭合数据区。
     text = re.sub(r"<(?=\s*/?\s*untrusted-external-review\b)", "&lt;", raw, flags=re.I)
@@ -8299,10 +8310,55 @@ def _reject_pre_research_paths(wd, raw, label, pinned_path=None, *, reject_input
                 raise RuntimeError(alias_message)
 
 
+def _external_review_identity_targets(wds):
+    targets = set()
+    for wd in wds:
+        if wd is None:
+            continue
+        path = os.path.join(_pre_research_absolute_base(wd), "input", "external-review.md")
+        for candidate in (path, os.path.realpath(path)):
+            try:
+                st = os.stat(candidate)
+            except OSError:
+                continue
+            targets.add((st.st_dev, st.st_ino))
+    return targets
+
+
+def _reject_external_review_paths(wd, raw, label):
+    wd_abs = os.path.abspath(str(wd)) if wd is not None else None
+    wd_input_abs = os.path.normpath(os.path.join(wd_abs, "input")) if wd_abs else None
+    external_abs = os.path.normpath(os.path.join(wd_input_abs, "external-review.md")) if wd_input_abs else None
+    external_real = os.path.realpath(external_abs) if external_abs else None
+    forbidden_exact = {p for p in (external_abs, external_real) if p}
+    targets = _external_review_identity_targets([wd])
+    direct_message = (f"{label}不得直接引用外审原文 input/external-review.md；"
+                      "请宿主先独立核验并提炼到 sota/r*-brief.md 与 sota/r*-evidence.md，送审仍须遵守 32 KiB 上限")
+    alias_message = (f"{label}不得通过同 inode 别名引用外审原文 input/external-review.md；"
+                     "请宿主先独立核验并提炼到 sota/r*-brief.md 与 sota/r*-evidence.md，送审仍须遵守 32 KiB 上限")
+    candidates = _pre_research_candidate_paths(wd, raw)
+    for cand in candidates:
+        real = os.path.realpath(cand)
+        for path in (cand, os.path.normpath(cand), real):
+            parts = Path(path).parts
+            if path in forbidden_exact:
+                raise RuntimeError(direct_message)
+            if len(parts) >= 2 and parts[-2:] == ("input", "external-review.md"):
+                raise RuntimeError(direct_message)
+        for path in (cand, real):
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            if (st.st_dev, st.st_ino) in targets:
+                raise RuntimeError(alias_message)
+
+
 def reject_pre_research_artifact(wd, rel, label, pinned_path=None, *, reject_input=False):
     if not isinstance(rel, str) or not rel.strip():
         return
     _reject_pre_research_paths(wd, rel.strip(), label, pinned_path, reject_input=reject_input)
+    _reject_external_review_paths(wd, rel.strip(), label)
 
 
 def load_result(wd, stage):

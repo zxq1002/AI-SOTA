@@ -669,7 +669,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   // 报告解读待审通知：MCP 与站内翻译解读共用同一通道
   const reportPendingNotifier = createReportMcpPendingNotifier({ db, config, pusher, mailer, log: app.log });
   // 议题：前台申请与查看、后台审批与上架、执行器内部接口
-  const deepReviews = createDeepReviews(db, config.deepReview, deepReviewFetch);
+  const deepReviews = createDeepReviews(db, config.deepReview, deepReviewFetch, store.audit.bind(store));
   const topicRoutes = createTopicRoutes({
     deepReviews,
     config, store, topics, discussionModels, workerPreflight, signer, mailer, pusher, sendHtml, sameOrigin, setFlash, baseUrl, cookieOpts, ctx,
@@ -1065,13 +1065,17 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     });
 
     admin.post('/admin/reports/:id/deep-review/:action', { bodyLimit: 16384, preHandler: rejectMultipart }, async (req, reply) => {
+      const back = `/admin/reports/${Number(req.params.id)}#deep-review`;
       try {
-        const message = await deepReviews.run(req.params.id, req.params.action, req.body || {});
+        const message = await deepReviews.run(req.params.id, req.params.action, req.body || {}, actor(req));
         setFlash(reply, 'ok', message);
-        return reply.redirect(`/admin/reports/${Number(req.params.id)}#deep-review`, 303);
+        return reply.redirect(back, 303);
       } catch (error) {
         if (!(error instanceof UserError)) throw error;
-        return reply.code(error.status).type('text/plain; charset=utf-8').send(error.message);
+        // 后台表单错误走 Flash 回跳到报告页，重新渲染带新 requestId 的外审表单，避免返回旧表单重提。
+        // 登录、CSRF 与 multipart 校验在路由前直接返回 401/403/415。
+        setFlash(reply, 'error', error.message);
+        return reply.redirect(back, 303);
       }
     });
 

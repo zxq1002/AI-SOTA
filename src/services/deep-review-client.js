@@ -57,10 +57,12 @@ export function deepReviewClient(config, fetcher = fetch) {
       expires = Date.now() + (Number(auth.expires_in || 0) - 60) * 1000;
     }
     const media = typeof data === 'string';
-    const headers = { authorization: `Bearer ${token}`, 'x-goog-user-project': project,
-      'content-type': media ? 'text/markdown' : 'application/json' };
+    const headers = { authorization: `Bearer ${token}`, 'x-goog-user-project': project };
+    if (data !== undefined) headers['content-type'] = media ? 'text/markdown' : 'application/json';
     try {
-      const result = await request(fetcher, origin + path, { method, headers, body: media ? data : JSON.stringify(data) });
+      const result = await request(fetcher, origin + path, {
+        method, headers, body: data === undefined ? undefined : (media ? data : JSON.stringify(data)),
+      });
       // 防止异常响应回显密钥，禁止将整个响应写入数据库。
       const serialized = JSON.stringify(result);
       if ([token, geminiApiKey, clientSecret, refreshToken].some(v => v && serialized.includes(v))) invalid();

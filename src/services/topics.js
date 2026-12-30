@@ -1450,6 +1450,7 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
         topic: pid, version: v.seq, reportBodyMaxWords: maxWords, originalBodyWords: originalWords, reportType: rtype,
         preResearchMode: pre.mode,
         ...(pre.mode === 'manual' ? { preResearchBytes: pre.bytes, preResearchSha256: pre.sha256 } : {}),
+        ...(snapshot.externalReview ? { deepReviewId: snapshot.externalReview.reviewId } : {}),
       });
       return get(id);
     });
