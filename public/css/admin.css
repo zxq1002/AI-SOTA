@@ -87,6 +87,9 @@ form.inline { display: inline; margin: 0; }
 .flash { padding: 10px 14px; border-radius: 8px; margin-bottom: 16px; font-size: var(--fs-sm); border-left: 3px solid var(--accent); background: var(--accent-soft); }
 .flash.error { border-left-color: var(--danger); background: var(--danger-soft); color: var(--danger); }
 .flash.warn { border-left-color: var(--amber); background: var(--amber-soft); }
+/* Deep Review 额度结果：与查询按钮同行相邻，窄屏自动换行，长文案折行不溢出、不覆盖按钮 */
+.deep-review-quota { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-bottom: 12px; }
+.deep-review-quota .flash { margin: 0; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 
 .grid-2 { display: grid; gap: 0 20px; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
 .notify-method { margin: 0 0 16px; padding: 4px 20px 8px; border: 1px solid var(--line); border-radius: var(--radius-lg); min-width: 0; align-content: start; }
