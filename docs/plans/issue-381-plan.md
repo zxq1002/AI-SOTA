@@ -17,7 +17,7 @@
 1. **中断信息展示不完整、字段不兼容且失败阶段错位**：
    - `discuss/worker.py` 的 `review_failure_details()` 仅读取旧版阻塞项字段 `item.get("issue")`，无法解析当前结构化阻塞项（`proposition`、`quote`、`location`、`scope` 等），导致 `review-blocked` 事件中的 `issues` 为空数组，后台首屏无法呈现 5 项具体阻塞要点。
    - `FinalCouncilRequired` 仅携带 `seq`，`run_topic()` 捕获后只写入单条泛化提示（`按终审第 N 次反馈修订后全员复审`），丢失终审表决（`verdict`）、核心原因（`reasons`）、驳回的第三方核验异议短 ID（`rejected_ids`）与展示副本路径（`sota/final-review/<seq>/review.md`）；同时 `src/views/admin-topics.js` 对 `source === 'final-review'` 仍无条件渲染“上次有效赞成 未记录。强席异议 无”，容易造成误判。
-   - `run_topic()` 在 `rev4`/`final` 入口门禁检测到最近一轮复审（`last`，即 `r4` 或 `r3`）阻断时，错误地将循环变量 `key`（`rev4` 或 `final`）而非 `last` 传入错误事件和 `progress(..., failed=...)`，导致未执行的 `rev4` 被标为 `failed`、实际失败的 `r4` 显示为 `pending`。
+   - `run_topic()` 在 `rev4`/`final` 入口门禁检测到最近一轮复审（`last`，即 `r4` 或 `r3`）阻断时，错误地将循环变量 `key`（`rev4` 或 `final`）而非 `last` 传入错误事件和 `progress(..., failed=...)`，导致未执行的 `rev4` 被标为 `failed`、实际失败的 `r4` 显示为 `pending`；同时，`r4Attempt` 自动续修候选路径（`discuss/worker.py` 提交后直接返回、`src/services/topics.js` `fail()` 在预算耗尽等 `assessment.ok === false` 场景落为 `failed`）未同步更新 `topics.progress` 且未给 `error` 事件标明 `stage='r4'`，导致后台仍可能将实际阻断的 `r4` 显示为“已完成”。
 2. **终审全员复审后的续修恢复状态机存在旧终审回落与无效空转风险**：
    - `final-council` 私有待办在首次全员复审后长期保留至议题完成；站点 `finalReviewHistory()` 会永久在后续重排中附带 `source=final-review` 与历史 `previousFinalQueuedAt`。若仅删除 `final-council` 文件，`load_final_council()` 会按 `previousFinalQueuedAt` 复活旧 `final-review/1`（或因 `from_final` 校验失败中断）；若未显式切换状态，全员复审后的 r4 再次阻塞并重排时，难以保证续修输入切换到最新 `sota/stages/r4.json`、`review-r4/verdict.json` 与 `runs/r4-N` 席位原文，且在 `rev3` 原本可跳轮（`need_next_round=false`）的场景下还必须防止回退跳过 `r4`/`rev4`。
    - `RESUME_REVISION`（`resume-r4`）提示词尚未显式要求逐项读取最新 `sota/stages/r4.json` 的结构化 `blocking` 字段，也未强调管理员续做说明不能替代权威阻塞产物；且缺少对工作稿与送审材料三元组的组合摘要变更保护，若 `resume-r4` 未作任何实质改动仍继续派发 r4，将造成无效空转。
@@ -26,8 +26,8 @@
 
 - `review_failure_details()` 对旧 `issue` 结构与当前 `proposition` 结构均能稳定提取最多 5 条、单条不超过 240 字符的可读阻塞摘要；议题 #25 形态的 5 项强席阻塞在后台首屏完整可见。
 - 终审 `REVISE + rejected_ids + requires_council=true` 触发中断（含同队列重启重放）时，在不扩展 `reviewBlockedEvent()` 协议字段的前提下，`reviewFailure.issues` 输出 3–5 条结构化终审摘要；后台首屏隐藏 `source === 'final-review'` 下无意义的赞成/强席行，同时完整兼容历史事件。
-- r4（或 r3）在复审通过门禁处阻断时，错误事件 `stage` 与进度 `failed` 准确指向 `r4`（或 `r3`），不将未执行的 `rev4` 或 `final` 标为 `failed`。
-- 全员复审完成该轮 r4 后，`final-council` 私有状态显式标记已消费而不删文件；后续 r4 再次阻塞并二次重排时，`resume-r4` 确定性切换到最新 r4 阻塞产物且不复活旧 `final-review/N`，同时保持不跳轮与 `recovered_r4` 快照不变量。
+- r4（或 r3）在复审通过门禁处阻断时，非 `r4Attempt` 与 `r4Attempt` 失败（含重放）两条路径均准确保留 `last=failed`（`r4=failed` 或 `r3=failed`）、`rev4=pending` 及 `stage=last` 错误事件，不将未执行的 `rev4` 或 `final` 标为 `failed`；自动重排成功路径仍沿用既有进度重置、预算与幂等语义。
+- 全员复审完成该轮 r4 后，`final-council` 私有状态显式标记已消费而不删文件；消费后的同队列重启可凭 `consumedQueuedAt` 核验放行并从既有有效阶段或门禁继续（不误触 `from_final`、不重注旧 `finalReview`），同时以已消费 `seq` 为恢复下界允许恢复严格更新（`seq > N`）的新终审待办；后续 r4 再次阻塞并二次重排时，`resume-r4` 确定性切换到最新 r4 阻塞产物且不复活旧 `final-review/N`，同时保持不跳轮与 `recovered_r4` 快照不变量。
 - `resume-r4` 完成后校验 `(report_file, sota/r4-body.md, sota/r4-evidence.md)` 组合摘要：仅三者全部未变化时拦截并中断提示“送审材料未变化，不能重复复审”；仅补证更新 `sota/r4-evidence.md` 或仅修改送审正文时正常放行。
 - 现有 `source=final-review`、`previousFinalQueuedAt`、自动 r4 排除、可信派发、重排、取消与维护行为全部回归通过；`npm test`、Python 单元测试与 `npm run check:pre-merge` 全绿。
 
@@ -41,9 +41,9 @@
    - 升级 `discuss/worker.py` 的 `review_failure_details()` 兼容新旧阻塞结构。
    - 扩展 `FinalCouncilRequired` 及 `save_final_council()`/`load_final_council()` 的私有元数据，在 `run_topic()` 捕获时格式化 3–5 条终审摘要写入 `reviewFailure.issues`。
    - 调整 `src/views/admin-topics.js` 仅对 `source === 'final-review'` 隐藏无意义的“上次有效赞成 / 强席异议”行。
-   - 修正 `run_topic()` 复审门禁阻断时的 `stage` 与 `progress(..., failed=...)` 指向实际失败轮次 `last`。
+   - 修正 `run_topic()` 复审门禁阻断时的 `stage` 与 `progress(..., failed=...)` 指向实际失败轮次 `last`；同时在 `src/services/topics.js` `fail()` 的 `r4Attempt` 评估失败（`assessment.ok === false`）落为 `failed` 时，同步更新失败进度（`r4=failed`、`rev4=pending`）并给 `error` 事件补齐 `stage='r4'`，不扩展 `reviewBlockedEvent()` 协议字段，不改动自动重排成功路径。
 2. **终审全员复审后的续修恢复状态机与空转保护**：
-   - 为私有 `final-council` 增加显式一次性消费状态（未消费 / 已消费），分离“待消费的终审全员复审反馈”与“本议题须强制经过 r4 并保留 `recovered_r4` 差异”两个不变量。
+   - 为私有 `final-council` 增加显式一次性消费状态（未消费 / 已消费），分离“待消费的终审全员复审反馈”与“本议题须强制经过 r4 并保留 `recovered_r4` 差异”两个不变量；支持以 `consumedQueuedAt` 核验已消费同队列重放，并以已消费 `seq` 为恢复下界允许核验恢复严格更新的新终审记录（禁止恢复 `seq <= consumed_seq`）。
    - 明确区分 `resume-r4` 在“首次终审全员复审”与“全员复审后 r4 再次阻塞”两种输入模式，并强化 `RESUME_REVISION` 提示词对最新 `sota/stages/r4.json`、`review-r4/verdict.json` 与 `runs/r4-N` 席位原文的读取与 `r4-brief.md` 逐项记录要求。
    - 新增 `(report_file, sota/r4-body.md, sota/r4-evidence.md)` 组合摘要变更保护，拦截三者全未变化的重复复审。
 3. **测试、文档与版本同步（代码实施阶段落地）**：
@@ -52,7 +52,7 @@
 
 ### 2.2 非目标与范围红线
 
-- **不修改 `src/services/topics.js` 中 `reviewBlockedEvent()` 的事件 schema 与清洗逻辑**（保持最多 5 条 `issues`、单条 240 字截断及 `stage`/`source`/`substantive` 既有契约）。
+- **不修改 `src/services/topics.js` 中 `reviewBlockedEvent()` 的事件 schema 与清洗逻辑**（保持最多 5 条 `issues`、单条 240 字截断及 `stage`/`source`/`substantive` 既有契约），也不改动 `r4Attempt` 自动重排成功路径的进度重置、预算扣除与幂等重放（`businessPayload`/`resultDigest`）语义。
 - **不修改数据库 schema 或新增迁移脚本**。
 - **不改变 r2–r4 的法定人数、强席阻塞、异议对账、终审门槛及 `final-review` 的 `requires_council` 语义**。
 - **不改变站点对 `previousFinalQueuedAt`、`source=final-review`、人工重排、自动 r4 排除（`autoR4.canSubmit=false`）、可信派发与归档校验的安全语义**。
@@ -92,11 +92,11 @@ discuss/worker.py (run_final / run_topic / prepare_r4_resume / review_failure_de
 | --- | --- | --- | --- |
 | `discuss/worker.py` | 已有（拟修改） | `VERSION`、`review_failure_details`、`FinalCouncilRequired`、`build_prompt`、`run_final`、`review_materials`、`check_resume_revision`、`save_final_council`、`load_final_council`、`prepare_r4_resume`、`run_topic`、`progress` | `discuss/test_worker.py`、`discuss/test_final_review.py`、`test/worker.test.js` |
 | `src/views/admin-topics.js` | 已有（拟修改） | `topicAdminPage`（中断原因与续做上下文渲染段） | `test/topics.test.js` |
-| `src/services/topics.js` | 已有（只读核对，不改协议） | `lastInterruption`、`finalReviewHistory`、`classifyBatchSource`、`requeue`、`reviewBlockedEvent` | `test/topics.test.js` |
+| `src/services/topics.js` | 已有（拟修改：仅补齐 `fail()` 在 `r4Attempt` 失败路径的进度与错误阶段标记；不改 `reviewBlockedEvent()` 协议与预算/重排语义） | `fail`、`clearedAutoProgress`、`failedR4Progress`（拟新增辅助函数）、`lastInterruption`、`finalReviewHistory`、`classifyBatchSource`、`requeue`、`reviewBlockedEvent` | `test/topics.test.js` |
 | `src/routes/topics.js` | 已有（只读核对，不改路由） | `GET /admin/topics/:id`、`POST /admin/topics/:id/requeue`、`POST /internal/worker/topics/:id/fail` | `test/topics.test.js`、`test/worker.test.js` |
 | `discuss/test_worker.py` | 已有（拟增补测试） | `review_failure_details` 新旧格式测试、`progress_snapshot`/门禁失败阶段测试、`resume-r4` 组合摘要保护测试、`RESUME_REVISION` 提示词测试 | 同左（Python unittest） |
-| `discuss/test_final_review.py` | 已有（拟增补测试） | `FinalCouncilRequired` 摘要测试、终审全员复审→r4再阻塞→二次重排不回落旧终审回归测试、同队列重启与存量升级兼容测试 | 同左（Python unittest） |
-| `test/topics.test.js` | 已有（拟增补测试） | 后台 `source=final-review` 隐藏无意义赞成/强席行并展示终审 `issues`、`r4` 5 项阻塞展示、旧载荷兼容、`autoR4.canSubmit=false` 回归 | 同左（Node test） |
+| `discuss/test_final_review.py` | 已有（拟增补测试） | `FinalCouncilRequired` 摘要测试、终审全员复审→r4再阻塞→二次重排不回落旧终审回归测试、`r4` 采纳后/门禁上报前/进入 `rev4` 后的同队列重领回归、缺失或不匹配 `consumedQueuedAt` 拒绝负例、旧消费记录（`N`）与新终审（`N+1`）已落盘但待办未覆盖的重启恢复回归、存量升级兼容测试 | 同左（Python unittest） |
+| `test/topics.test.js` | 已有（拟增补测试） | 后台 `source=final-review` 隐藏无意义赞成/强席行并展示终审 `issues`、`r4` 5 项阻塞展示、旧载荷兼容、`autoR4.canSubmit=false` 回归、`r4Attempt` 预算耗尽失败（含重放）进度为 `r4=failed, rev4=pending` 与错误事件 `stage='r4'` 断言、自动重排成功进度重置与无错误事件断言 | 同左（Node test） |
 | `docs/discussion-worker.md` | 已有（代码阶段同步） | 终审全员复审生命周期、中断摘要协议、`resume-r4` 组合摘要变更保护说明 | `npm run check:pre-merge` |
 | `package.json`、`package-lock.json`、`README.md`、`CHANGELOG.md` | 已有（代码阶段同步） | 项目 patch 版本 `v1.94.4` 与 worker `1.26.2` 变更记录 | `npm run check:pre-merge` |
 
@@ -135,14 +135,19 @@ discuss/worker.py (run_final / run_topic / prepare_r4_resume / review_failure_de
   - `r4` 阻断事件（`source` 为空）：照常展示有效赞成家数、强席异议及最多 5 项阻塞摘要。
   - 旧事件（`interruption.review == null` 或旧版 1 条 `issues` 的 `final-review` 事件）：零迁移兼容，既有测试断言不受破坏。
 
-### 4.5 修正复审门禁中断的失败阶段标记：`run_topic()`
+### 4.5 修正复审门禁中断的失败阶段标记：`run_topic()` 与 `topics.fail()`
 
-- 在 `run_topic()` 的 `rev4`/`final` 门禁检查分支中，当 `blocked` 为真且走非 `r4Attempt` 自动提交路径时：
-  - 将 `self.stage = last`（`last` 为 `"r4"` 或 `"r3"`），确保后续异常捕获分支的阶段归属与遥测一致；
+- **非 `r4Attempt` 路径（`discuss/worker.py` `run_topic()`）**：
+  - 在 `rev4`/`final` 门禁检查分支中，当 `blocked` 为真且不走 `r4Attempt` 候选提交路径时，立即设置 `self.stage = last`（`last` 为 `"r4"` 或 `"r3"`），确保后续异常捕获分支的阶段归属与遥测一致；
   - 将 `self.report("error", msg, stage=key, internal=True, progress=self.progress(wd, failed=key))` 修正为 `stage=last` 与 `failed=last`。
-- 核对相邻分支兼容性：
   - `progress_snapshot()` 判定顺序为 `key in skip` -> `key == failed` -> `done` -> `current` -> `pending`，因此即使 `self.invalid` 已加入 `stages_from(last)`，`last` 仍准确标为 `failed`，未执行的 `rev4` 和 `final` 显示为 `pending`。
-  - `src/services/topics.js` 的 `classifyBatchSource()` 对 `r4` 与 `rev4` 错误阶段一视同仁（`!['r4', 'rev4'].includes(e.stage)`），修正为 `stage="r4"` 不影响自动 r4 批次分类与预算判断。
+- **`r4Attempt` 候选提交及重放路径（`discuss/worker.py` + `src/services/topics.js` `fail()`）**：
+  - Worker 在提交 `r4Attempt` 前不提前上报 `error` 事件，避免破坏自动重排成功路径“无错误事件”的不变量。
+  - 站点 `topics.fail()` 在 `r4Attempt` 事务中按评估结果分别处理（不扩展 `reviewBlockedEvent()` 协议字段）：
+    - **最终失败（`assessment.ok === false`，如 `budget`、`source`、`evidence`、`identity`）**：在同一事务内通过与 `clearedAutoProgress()` 对称的纯函数 `failedR4Progress(cur.progress, failedAt)` 更新 `topics.progress`（清空 `activity`/`waiting`/`current`，置 `failed = 'r4'`、`updated_at = failedAt`；若 `stages` 为数组，将 `r4` 置为 `status = 'failed'` 并移除陈旧 `summary`，将处于 `done`/`failed`/`running`/`waiting`/`paused` 的 `rev4`/`final` 重置为 `status = 'pending'` 并移除 `summary`），随 `transition(cur.id, ['discussing'], 'failed', { finished_at: failedAt, progress: failedProgress }, ...)` 原子落库；同时将错误事件改为 `event(cur.id, { kind: 'error', stage: 'r4', message, internal: true })`。
+    - **重放路径（`r4-pending` 重启补交或 `settled` 幂等重放）**：`businessPayload` 与 `resultDigest` 口径保持不变。首次失败事务已原子落库 `r4=failed, rev4=pending` 与 `stage='r4'`，后续 `settled` 幂等重放直接返回历史 `failed` 回执且不重复写事件；若首交未落库即重启，`_submit_r4_pending()` 重交后命中同一失败事务并原子落库。
+    - **自动重排成功（`assessment.ok === true`）**：沿用既有 `clearedAutoProgress()`（同步清理残留 `failed` 字段，将 `r4`/`rev4`/`final`/`resume-r4` 重置为 `pending`）、不写 `error` 事件、扣次与释放租约语义完全不变。
+- **相邻分支兼容性**：`src/services/topics.js` 的 `classifyBatchSource()` 对 `r4` 与 `rev4` 错误阶段一视同仁（`!['r4', 'rev4'].includes(e.stage)`），修正为 `stage='r4'` 不影响自动 r4 批次分类与预算判断。
 
 ### 4.6 终审全员复审的一次性消费状态机
 
@@ -151,30 +156,40 @@ discuss/worker.py (run_final / run_topic / prepare_r4_resume / review_failure_de
 在 `STATE_DIR/final-council/<sha256(_topic_key(topic))>.json` 中引入显式消费标记 `consumed`（布尔值，默认 `False`）及审计字段 `consumedAt`、`consumedQueuedAt`，**消费后更新该文件而不删除**（仅在议题 `complete` 成功后删除）。
 
 在 `Worker` 运行期严格分离两个语义：
-1. **待消费终审全员复审（`active_final_council` / `self.final_council`）**：仅当私有记录存在且 `consumed` 为 `False` 时非空。仅由此驱动：同队列重启抛出 `FinalCouncilRequired`、向 `resumeGuidance` 注入 `finalReview=seq`、`prepare_r4_resume()` 写出 `sota/final-review/<seq>/final.md` 与 `review.md`，以及 `build_prompt()` 进入终审全员复审提示模式。
-2. **已进入全员复审轨道（`has_final_council_history` / `force_r4`）**：只要该议题存在私有 `final-council` 记录（无论 `consumed` 为 `False` 或 `True`）即保持为 `True`。由此保证：
-   - `skipped_stages(..., force_r4=True)` 不会因历史 `rev3.json` 的 `need_next_round=false` 重新跳过 `r4`/`rev4`；
-   - `review_materials()` 仍可加载 `r4` 私有报告快照并在最终定稿终审时附带 `recovered_r4` 差异；
-   - `run_stage()` 重跑 `r4` 时保持既有的 `keep_objections` 保护，防止终审前已登记的旧 `r4` 异议被意外清空。
+1. **待消费终审全员复审（`self.final_council`）**：仅当私有记录存在且 `consumed` 为 `False` 时非空。仅由此驱动：同队列重启抛出 `FinalCouncilRequired`、向 `resumeGuidance` 注入 `finalReview=seq`、`prepare_r4_resume()` 写出 `sota/final-review/<seq>/final.md` 与 `review.md`，以及 `build_prompt()` 进入终审全员复审提示模式。
+2. **已进入全员复审轨道（`self.has_final_council_history` / `force_r4`）**：只要该议题存在私有 `final-council` 记录（无论 `consumed` 为 `False` 或 `True`）即保持为 `True`。由此保证：
+   - `skipped_stages(..., force_r4=True)` 与 `progress(..., force_r4=True)` 不会因历史 `rev3.json` 的 `need_next_round=false` 重新跳过 `r4`/`rev4`；
+   - `review_materials()` 按 `self.has_final_council_history` 加载 `r4` 私有报告快照并在最终定稿终审时附带 `recovered_r4` 差异；
+   - `run_stage()` 按 `self.has_final_council_history` 重跑 `r4` 时保持既有的 `keep_objections` 保护，防止终审前已登记的旧 `r4` 异议被意外清空。
+
+**消费落盘原子时机**：仅在 `run_stage(wd, "r4")` 完成 `check_review` 采纳、`save_council_checkpoint`（兼容/务虚模式）且 `save_invalid_stages` 成功将 `"r4"` 移出失效集合后，才将私有 `final-council` 原子更新为 `consumed: true, consumedAt, consumedQueuedAt: T1` 并清空内存活跃句柄 `self.final_council = None`（同时保持 `self.has_final_council_history = True`）。
 
 #### 状态流转表
 
-| 状态 / 事件 | `final-council` 私有文件 | `self.final_council`（活跃） | `force_r4` | 行为与边界 |
+| 状态 / 事件 | `final-council` 私有文件 | `self.final_council`（活跃） | `has_final_council_history` / `force_r4` | 行为与边界 |
 | --- | --- | --- | --- | --- |
 | 终审 `seq=N` 返回 `requires_council=true` | 原子写入 `{seq: N, queuedAt: T0, prepared: false, consumed: false, verdict, reasons, rejectedIds, reviewFile}` | 活跃 | `True` | 抛出携带完整摘要的 `FinalCouncilRequired` |
 | 同队列重启（`queuedAt == T0`） | 读取私有文件（`consumed=false`） | 活跃 | `True` | 再次抛出携带完整摘要的 `FinalCouncilRequired` |
 | 首次人工重排（`queuedAt == T1 != T0`） | `prepared: false -> true`，记录 `resumeQueuedAt=T1` | 活跃 | `True` | 失效 `stages_from("r4")`，注入 `finalReview=N`，按终审反馈执行 `resume-r4` 与 `r4` |
 | `resume-r4` 阶段失败后重排 | `prepared: false, consumed: false` | 活跃 | `True` | 尚未消费，下次重排仍按终审 `seq=N` 反馈修订 |
-| 该轮 `r4` 完成并被 `check_review` 采纳 | 原子更新为 `consumed: true, consumedAt, consumedQueuedAt: T1` | 清空为 `None` | `True` | 一次性消费闭环；无论本轮 `r4` 通过还是随后在门禁阻断，均不再回落 `final-review/N` |
-| `r4` 阻断后二次人工重排（`queuedAt == T2`） | 命中磁盘已消费文件（`consumed=true`），**不触发旧终审复活** | `None` | `True` | `from_final` 为 `False`（最新 `review-blocked` 来自 `r4`），不设 `finalReview`，按最新 `r4` 阻塞产物执行 `resume-r4` |
-| 后续新终审 `seq=N+1` 再次要求全员复审 | 覆盖写入 `{seq: N+1, queuedAt: T2, prepared: false, consumed: false, ...}` | 活跃（新周期） | `True` | 开启新一轮独立的一次性消费周期 |
+| 该轮 `r4` 被采纳且 `r4` 失效标记已清除 | 原子更新为 `consumed: true, consumedAt, consumedQueuedAt: T1` | 清空为 `None` | `True` | 一次性消费闭环；无论本轮 `r4` 通过还是随后在门禁阻断，均不再回落 `final-review/N` |
+| 消费后同队列重启（`queuedAt == T1`，崩溃于门禁上报前、`rev4` 或 `final` 期间，且无新终审 `N+1`） | 命中 `consumed=true` 且 `consumedQueuedAt == T1` | `None` | `True` | 放行同队列重领并重置 `self.stage = None`，禁止注入旧 `finalReview`，从既有有效阶段（`rev4` 门禁 / `rev4` / `final`）继续 |
+| `r4` 阻断后二次人工重排（`queuedAt == T2`） | 命中磁盘已消费文件（`consumed=true`），不恢复 `seq <= N` 的旧终审 | `None` | `True` | `from_final` 为 `False`（最新 `review-blocked` 来自 `r4`），不设 `finalReview`，按最新 `r4` 阻塞产物执行 `resume-r4` |
+| 新终审 `seq=N+1` 已落盘私有 `final-review/(N+1).json`，但进程在覆盖 `final-council` 前退出 | 以 `consumed_floor = N` 扫描核验 `seq=N+1 > N` 后覆盖写入 `{seq: N+1, consumed: false, ...}` | 活跃（新周期） | `True` | 触发 `FinalCouncilRequired(seq=N+1, ...)`，不漏掉有效的新一轮全员复审要求 |
+| 后续新终审 `seq=N+1` 正常返回 `requires_council=true` | 覆盖写入 `{seq: N+1, queuedAt: T2, prepared: false, consumed: false, ...}` | 活跃（新周期） | `True` | 开启新一轮独立的一次性消费周期 |
 | 议题最终 `complete` 成功 | `unlink(missing_ok=True)` | `None` | `False` | 清理全部私有恢复状态 |
 
-#### 存量升级与历史兜底兼容
+#### 存量升级、恢复下界与 `from_final` 校验
 
-- **`load_final_council()` 不复活已消费旧终审**：只要 `final-council/<identity>.json` 存在，即以该文件为权威状态；当其 `consumed=True` 时，禁止回退扫描 `STATE_DIR/final-review/<wd.name>/*.json` 复活任何 `seq <= record["seq"]` 的旧终审。仅当 `final-council` 文件不存在时，保留既有对旧版 `REJECT` 终审的恢复逻辑。
-- **在途议题原地升级兼容（如生产议题 #25）**：若读取到升级前落盘、缺少 `consumed` 字段的私有文件，且满足 `prepared is True`、`resumeQueuedAt` 非空且不等于当前 `topic.queuedAt`、且当前 `guidance.review` 存在且 `source != "final-review"`（确证已有新一轮 `r4` 阻断事件），则判定该次终审全员复审已消费并惰性回写 `consumed=True`，使议题 #25 升级后直接平滑进入最新 r4 续修路径，无需人工清理状态文件。
-- **`from_final` 校验不误杀**：`from_final` 保持按 `((guidance or {}).get("review") or {}).get("source") == "final-review"` 判定，不看站点顶层的历史审计字段 `guidance.source` / `previousFinalQueuedAt`。因此在全员复审后 `r4` 再次阻塞的二次重排中，`from_final` 自然为 `False`，不会触发“无法核验要求全员复审的私有终审记录”报错；而真正来自终审中断的重排仍严格要求存在未消费的私有终审记录。
+- **`load_final_council()` 以已消费序号 `consumed_floor` 为恢复下界**：
+  - 无 `final-council` 文件时 `consumed_floor = 0`；存在已消费记录（含存量在途惰性升级为已消费的记录）时 `consumed_floor = record["seq"]`。
+  - 严格禁止恢复 `seq <= consumed_floor` 的任何历史终审记录，杜绝旧 `final-review/N` 复活。
+  - 允许扫描 `STATE_DIR/final-review/<wd.name>/*.json` 中 `int(stem) > consumed_floor` 的最新记录：仅当 `seq == int(stem) > consumed_floor`、`topic == publicId`、`passed` 为假、`requires_council == "true"`、`started_at` 归属当前或对应历史队列（`>= current` 记 `origin=current`，否则 `previous` 存在且 `>= previous` 记 `origin=previous`）、`valid == True`（仅 `consumed_floor == 0` 时保留旧版 `legacy_reject` 兜底）且 `sota/final-review/<seq>/final.md` 摘要与 `review["identity"]["final"]` 一致时，才通过 `save_final_council()` 覆盖持久化并恢复为活跃 `final-council`。
+- **在途议题原地升级兼容（如生产议题 #25）**：若读取到升级前落盘、缺少 `consumed` 字段的私有文件，且满足 `prepared is True`、`resumeQueuedAt` 非空且不等于当前 `topic.queuedAt`、且当前 `guidance.review` 存在且 `source != "final-review"`（确证已有新一轮 `r4` 阻断事件），则判定该次终审全员复审已消费并惰性回写 `consumed=True`（`consumedQueuedAt` 沿用 `resumeQueuedAt`），使议题 #25 升级后直接平滑进入最新 r4 续修路径，无需人工清理状态文件。
+- **`from_final` 同队列已消费重放核验规则**：`from_final` 保持按 `((guidance or {}).get("review") or {}).get("source") == "final-review"` 判定，不看站点顶层的历史审计字段 `guidance.source` / `previousFinalQueuedAt`。当 `from_final` 为真时：
+  - 存在未消费活跃 `self.final_council`：按首次全员复审流程执行；
+  - 无活跃记录，但存在 `consumed == True` 且 `consumedQueuedAt == t.get("queuedAt")`（非空）的私有记录：判定为合法同队列已消费重放，立即重置 `self.stage = None`（防止后续异常重报旧终审摘要）、保持 `self.final_council = None`、禁止向 `guidance` 注入旧 `finalReview`、保持 `has_final_council_history = True`（`force_r4 = True`），沿既有有效阶段（`r4` 已 `done` 且 `"r4" in self.quorum`）进入 `rev4` 门禁、`rev4` 或 `final`（若异常丢失有效 `r4` 记录则显式报错中断而不回落旧终审或重报旧终审摘要）；
+  - 私有记录缺失，或 `consumedQueuedAt` 与当前队列身份不匹配：仍严格抛出 `RuntimeError("无法核验要求全员复审的私有终审记录")` 拒绝执行。
 
 ### 4.7 `RESUME_REVISION` 提示词区分与权威产物优先
 
@@ -201,9 +216,15 @@ discuss/worker.py (run_final / run_topic / prepare_r4_resume / review_failure_de
 
 1. **正常与二次恢复路径（终审要求全员复审 → 首次重排 r4 再阻塞 → 二次重排续修通过）**：
    - 终审 `seq=1` 返回 `REVISE` + `REJECT` 异议 + `requires_council=true` → 最先落盘私有 `final-council`（`consumed=false` + 摘要元数据） → 抛出 `FinalCouncilRequired` → `fail` 上报 `source="final-review"` 与 3–5 条 `issues` → 后台首屏隐藏无意义赞成/强席行并展示终审摘要。
-   - 管理员重排 #1 → `load_final_council()` 命中未消费记录 → `resume-r4` 读取 `final-review/1` 修订并补证（三元组相对空基线有变化，放行） → `r4-3` 完成并由 `check_review` 采纳 → **私有 `final-council` 原子标记 `consumed=true`** → 记录 `r4-3` 三元组基线 → `rev4` 门禁检测到强席阻塞 → 失效 `stages_from("r4")`、清除 `quorum["r4"]` → 上报 `stage="r4"`、`failed="r4"` 与包含 5 项阻塞摘要的 `reviewFailure.issues` → 后台首屏可见赞成数、强席异议、5 项阻塞要点且进度标明 `r4=failed, rev4=pending`。
-   - 管理员重排 #2（站点仍带 `previousFinalQueuedAt` 且 `autoR4.canSubmit=false`）→ `load_final_council()` 命中 `consumed=true`（不复活旧 `final-review/1`），保持 `force_r4=True` → `from_final=False`，不设 `finalReview` → `resume-r4` 按最新 `r4` 阻塞项修订并更新 `sota/r4-evidence.md` → 组合摘要变化放行 → 派发 `r4-4` 通过 → 进入 `rev4`（不被跳过）→ `final`（附带 `recovered_r4` 差异）→ `complete` 清理所有私有状态。
-2. **阻塞失败路径（`resume-r4` 空转未改动三元组）**：
+   - 管理员重排 #1（`queuedAt == T1`） → `load_final_council()` 命中未消费记录 → `resume-r4` 读取 `final-review/1` 修订并补证（三元组相对空基线有变化，放行） → `r4-3` 完成 `check_review` 采纳、`save_council_checkpoint` 并成功移出失效标记 `"r4"` → **私有 `final-council` 原子标记 `consumed=true, consumedQueuedAt=T1`** → 记录 `r4-3` 三元组基线 → `rev4` 门禁检测到强席阻塞 → 失效 `stages_from("r4")`、清除 `quorum["r4"]` → 上报 `stage="r4"`、`failed="r4"` 与包含 5 项阻塞摘要的 `reviewFailure.issues` → 后台首屏可见赞成数、强席异议、5 项阻塞要点且进度标明 `r4=failed, rev4=pending`。
+   - 管理员重排 #2（`queuedAt == T2`，站点仍带 `previousFinalQueuedAt` 且 `autoR4.canSubmit=false`） → `load_final_council()` 以 `consumed_floor=1` 跳过旧记录且不复活旧 `final-review/1`，保持 `has_final_council_history=True`（`force_r4=True`） → `from_final=False`，不设 `finalReview` → `resume-r4` 按最新 `r4` 阻塞项修订并更新 `sota/r4-evidence.md` → 组合摘要变化放行 → 派发 `r4-4` 通过 → 进入 `rev4`（不被跳过）→ `final`（附带 `recovered_r4` 差异）→ `complete` 清理所有私有状态。
+2. **消费后同队列重启与新终审写入间隙重启路径**：
+   - 同队列重启（`queuedAt == T1`，崩溃于 `r4` 采纳后门禁上报前、`rev4` 或 `final` 期间）：站点重领仍返回 `T1` 的 `review.source="final-review"` → `load_final_council()` 命中 `consumed=true` 且无 `seq > N` 新终审 → 核验 `consumedQueuedAt == T1` 放行 → 重置 `self.stage = None`、不注旧 `finalReview`、保持 `force_r4=True` → 从既有有效阶段（`rev4` 门禁 / `rev4` / `final`）继续，不误触 `from_final` 校验失败。若私有记录缺失或 `consumedQueuedAt != T1`，仍拒绝执行。
+   - 新终审写入间隙重启（`final-council` 仍为 `seq=N, consumed=true`，但私有 `final-review/(N+1).json` 已落盘且有效）：`load_final_council()` 以 `consumed_floor=N` 扫描命中 `seq=N+1 > N` → 核验队列归属、`requires_council="true"`、`valid=true` 及 `final.md` 摘要 → 覆盖写入活跃 `final-council(seq=N+1, consumed=false)` → 抛出 `FinalCouncilRequired(seq=N+1, ...)`。
+3. **`r4Attempt` 预算耗尽失败及重放 vs 自动重排成功路径**：
+   - 评估失败（`assessment.ok === false`，如第三次预算耗尽）：`topics.fail()` 同一事务内调用 `failedR4Progress()` 将 `topics.progress` 置为 `r4=failed, rev4=pending`（清 `activity`/`waiting`/`current` 与陈旧 `summary`），写 `kind='error', stage='r4'` 与 `review-blocked`；后续 `settled` 幂等重放直接返回历史 `failed` 回执不重复写事件；若首交未落库即重启，`_submit_r4_pending()` 重交命中同一失败事务。
+   - 评估成功（`assessment.ok === true`）：沿用 `clearedAutoProgress()`（清理残留 `failed` 与阶段状态），不写 `error` 事件，扣次并释放租约排到队尾。
+4. **阻塞失败路径（`resume-r4` 空转未改动三元组）**：
    - 二次重排进入 `prepare_r4_resume()` → `resume-r4` 仅改动无关注释或 `r4-brief.md`，`(report_file, sota/r4-body.md, sota/r4-evidence.md)` 摘要与 `r4-3` 基线完全一致 → 拦截抛出 `RuntimeError("送审材料未变化，不能重复复审")` → 不写 `r4-resume` `prepared` 标记、不派发 `r4` → 上报 `stage="resume-r4"` 失败并保留原 `guidance["review"]` → 管理员可再次带补充要求重排，且不损失阻塞上下文。
 
 ---
@@ -216,8 +237,8 @@ discuss/worker.py (run_final / run_topic / prepare_r4_resume / review_failure_de
 | --- | --- | --- | --- |
 | 1 | `review_failure_details()` 兼容旧 `issue` 与当前 `proposition`；议题 #25 形态 r4 阻塞后台首屏可见 5 项要点 | `discuss/test_worker.py`：覆盖纯旧 `issue`、纯新 `proposition+location+quote`（5 项及以上截断至 5 项、单条 `<=240` 字）、新旧混合及空白项过滤；`test/topics.test.js`：验证后台首屏完整渲染 5 项阻塞摘要 | `python3 -m unittest discuss.test_worker`、`npm test` |
 | 2 | 终审 `REVISE + rejected_ids + requires_council` 写入 `reviewFailure.issues`（表决、驳回异议、`review.md` 路径），后台隐藏赞成/强席行并兼容旧事件 | `discuss/test_final_review.py`：覆盖首次抛出与同队列重启重放，断言 `issues` 含表决/原因、短 ID、`sota/final-review/<seq>/review.md` 且 `stage="r4"`/`source="final-review"`/`substantive=True`；`test/topics.test.js`：断言 `source=final-review` 不含“上次有效赞成/强席异议”文案但渲染终审摘要，旧事件与 `r4` 事件均兼容 | `python3 -m unittest discuss.test_final_review`、`npm test` |
-| 3 | r4（或 r3）未达法定人数/硬上限中断时，进度和事件标明 `r4`（或 `r3`），不把 `rev4` 标成 `failed` | `discuss/test_worker.py`：模拟 `rev4` 与 `final` 门禁阻断（含 `last="r4"` 与 `last="r3"`），断言上报错误事件 `stage == last` 且进度快照中 `last` 为 `failed`、`rev4` 为 `pending` | `python3 -m unittest discuss.test_worker` |
-| 4 | 全员复审后 r4 再阻塞并二次重排时使用最新 r4 阻塞项、不复活旧 `final-review/N`；三者全未变化拦截、仅补证放行 | `discuss/test_final_review.py`：端到端回归测试“终审要求全员复审→重排1→`resume-r4`→`r4` 再次 `collected_only`+强席阻塞→重排2”，断言不加载旧 `final-review/1`、`force_r4=True` 不跳轮、提示词指向最新 `r4.json`、`verdict.json` 与 `runs/r4-N`；另测存量升级态；`discuss/test_worker.py`：测试三者全未变化拒绝复审（含不设 `prepared`、不派发 r4）与仅更新 `sota/r4-evidence.md` 正常放行 | `python3 -m unittest discuss.test_final_review discuss.test_worker` |
+| 3 | r4（或 r3）未达法定人数/硬上限中断时，进度和事件标明 `r4`（或 `r3`），不把 `rev4` 标成 `failed` | `discuss/test_worker.py`：模拟非 `r4Attempt` 下 `rev4` 与 `final` 门禁阻断（含 `last="r4"` 与 `last="r3"`），断言上报错误事件 `stage == last` 且进度快照中 `last` 为 `failed`、`rev4` 为 `pending`；`test/topics.test.js`：断言 `r4Attempt` 预算耗尽失败（含重放）后进度为 `r4=failed, rev4=pending` 且错误事件 `stage='r4'`，自动重排成功路径仍重置进度且无错误事件 | `python3 -m unittest discuss.test_worker`、`npm test` |
+| 4 | 全员复审后 r4 再阻塞并二次重排时使用最新 r4 阻塞项、不复活旧 `final-review/N`；三者全未变化拦截、仅补证放行 | `discuss/test_final_review.py`：端到端回归测试“终审要求全员复审→重排1→`resume-r4`→`r4` 再次 `collected_only`+强席阻塞→重排2”，断言不加载旧 `final-review/1`、`force_r4=True` 不跳轮、提示词指向最新 `r4.json`、`verdict.json` 与 `runs/r4-N`；另测 `r4` 采纳后/门禁上报前与进入 `rev4` 后的同队列重领（及缺失/不匹配 `consumedQueuedAt` 拒绝负例）、旧消费记录 `N` 与新终审 `N+1` 已落盘但待办未覆盖的重启恢复及存量升级态；`discuss/test_worker.py`：测试三者全未变化拒绝复审（含不设 `prepared`、不派发 r4）与仅更新 `sota/r4-evidence.md` 正常放行 | `python3 -m unittest discuss.test_final_review discuss.test_worker` |
 | 5 | 既有 `source=final-review`、`previousFinalQueuedAt`、自动 r4 排除、可信派发、重排、取消与维护回归通过 | 运行全量站点测试、Python 单元测试与合并前自检，确认 `autoR4.canSubmit=false`、`previousFinalQueuedAt`、可信派发与既有端到端测试全绿 | `npm test`、`python3 -m unittest discover -s discuss -p 'test_*.py'`、`npm run check:pre-merge` |
 | 6 | 文档、`CHANGELOG.md`、worker 版本号与项目版本号同步更新 | 代码阶段合并前由 `npm run check:pre-merge` 校验 `package.json`、`package-lock.json`、`README.md`、`CHANGELOG.md`、`docs/discussion-worker.md` 与 `discuss/worker.py` `VERSION` 一致性 | `npm run check:pre-merge` |
 
@@ -236,6 +257,9 @@ discuss/worker.py (run_final / run_topic / prepare_r4_resume / review_failure_de
 | 存量在途议题（如议题 #25）在升级前已写入无 `consumed` 字段的旧版 `final-council` 文件 | 若不做兼容识别，二次重排可能仍按旧终审回落或误报错 | 明确惰性识别规则（`prepared=True` 且 `resumeQueuedAt != current queuedAt` 且存在非 `final-review` 的 `r4` 阻断事件），升级后自动切换为已消费态 |
 | 消费 `final-council` 后若同步关闭 `force_r4`，导致原本 `rev3` 跳轮的议题跳过 `r4`/`rev4` | 直接跳过复审或漏掉 `recovered_r4` 终审差异 | 严格分离“待消费终审反馈”与“已进入全员复审轨道（`force_r4`）”，直至议题 `complete` 才释放 |
 | 组合摘要保护误杀合法续修（如仅补充 `r4-evidence.md` 或首次无历史 r4 材料） | 阻塞合法人工续修 | 仅在基线三元组全部有效且当前三元组与基线**全部相等**时触发拦截；缺基线或任一文件变化均放行 |
+| 消费后同队列重启（`queuedAt == T1`）仍带 `review.source='final-review'` 误触 `from_final` 校验 | 合法重领中断并可能重报旧终审摘要 | 凭 `consumedQueuedAt == queuedAt` 核验放行已消费同队列重放，重置 `self.stage = None`、禁止重注旧 `finalReview`，保持 `force_r4=True` 从既有有效阶段继续；缺失或不匹配仍严格拒绝 |
+| 新终审 `N+1` 已写私有 `final-review/(N+1).json` 但进程在覆盖 `final-council` 前退出 | 漏掉新一轮有效全员复审要求 | `load_final_council()` 以已消费序号 `consumed_floor` 为下界扫描私有终审目录，核验并恢复严格更新（`seq > consumed_floor`）且归属/摘要有效的终审记录，禁止恢复 `seq <= consumed_floor` 的旧终审 |
+| `r4Attempt` 预算耗尽等评估失败落为 `failed` 时漏更进度 | 后台仍将实际阻断的 `r4` 显示为“已完成” | 在 `src/services/topics.js` `fail()` 评估失败事务内通过 `failedR4Progress()` 原子更新 `r4=failed, rev4=pending` 并写 `error` 事件 `stage='r4'`；不改自动重排成功路径与 `reviewBlockedEvent()` 协议 |
 | 站点与执行器灰度/分步升级期间版本不一致 | 旧站点收新 worker 摘要，或新站点收旧 worker 事件 | 复用既有 `reviewFailure.issues` 通道（最多 5 条、单条 `<=240` 字），不新增协议字段，双向零迁移兼容 |
 
 ### 6.2 回滚边界与人工确认节点
@@ -250,19 +274,20 @@ discuss/worker.py (run_final / run_topic / prepare_r4_resume / review_failure_de
 
 ## 7. 实施顺序
 
-本次改动集中在执行器（`discuss/worker.py`）与单个后台视图文件（`src/views/admin-topics.js`），预计净改动约 300–600 行（含测试与文档），适合在 **1 个内聚的 Code PR** 内按以下可独立验证的小步顺序提交：
+本次改动集中在执行器（`discuss/worker.py`）、`src/services/topics.js`（仅 `fail()` 的 `r4Attempt` 失败进度与错误阶段）及单个后台视图文件（`src/views/admin-topics.js`），预计净改动约 350–650 行（含测试与文档），适合在 **1 个内聚的 Code PR** 内按以下可独立验证的小步顺序提交：
 
-1. **可观测性修复（Worker + 后台视图）**：
+1. **可观测性修复（Worker + 站点失败进度 + 后台视图）**：
    - 更新 `review_failure_details()` 新旧阻塞结构兼容提取；
    - 扩展 `FinalCouncilRequired`、`save_final_council()`/`load_final_council()` 元数据与 `run_topic()` 3–5 条摘要格式化；
-   - 修正 `run_topic()` 复审门禁中断的 `stage=last` / `failed=last`；
+   - 修正 `run_topic()` 非 `r4Attempt` 复审门禁中断的 `stage=last` / `failed=last`；
+   - 在 `src/services/topics.js` `fail()` 的 `r4Attempt` 评估失败分支补齐 `failedR4Progress()`（`r4=failed, rev4=pending`）与 `error` 事件 `stage='r4'`（保持自动重排成功路径与 `reviewBlockedEvent()` 协议不变）；
    - 更新 `src/views/admin-topics.js` 隐藏 `source === 'final-review'` 无意义赞成/强席行；
-   - 补充并运行 `discuss/test_worker.py`、`discuss/test_final_review.py`、`test/topics.test.js` 对应单测。
+   - 补充并运行 `discuss/test_worker.py`、`discuss/test_final_review.py`、`test/topics.test.js`（含 `r4Attempt` 预算耗尽失败与自动重排成功两条进度断言）对应单测。
 2. **续修恢复状态机与空转保护（Worker）**：
-   - 实现 `final-council` 一次性消费标记（`consumed`）、双不变量分离（`active` vs `force_r4`）与存量升级兼容；
+   - 实现 `final-council` 一次性消费标记（`consumed`、`consumedQueuedAt`，仅在 `r4` 采纳且清除失效标记后写入）、双不变量分离（`self.final_council` vs `self.has_final_council_history`）、`consumedQueuedAt` 同队列重放核验、`consumed_floor` 下界恢复（允许恢复 `seq > N` 新终审）与存量升级兼容；
    - 区分并强化 `build_prompt()` 中 `RESUME_REVISION` 的两种模式提示词；
    - 实现 `(report_file, sota/r4-body.md, sota/r4-evidence.md)` 私有基线采集与组合摘要变更保护及 `complete` 清理；
-   - 补充全员复审→r4再阻塞→二次重排端到端回归测试及空转拦截/仅补证放行测试。
+   - 补充全员复审→r4再阻塞→二次重排端到端回归、同队列重领（`r4` 采纳后门禁前、`rev4` 中及负例）、`N` 已消费 + `N+1` 已落盘待办未覆盖重启恢复及空转拦截/仅补证放行测试。
 3. **文档、版本同步与全量自检**：
    - 更新 `docs/discussion-worker.md`（同步版本基线与日期）；
    - 同步 `discuss/worker.py` `VERSION`（`1.26.2`）与项目版本（`v1.94.4`：`package.json`、`package-lock.json`、`README.md`、`CHANGELOG.md`）；
