@@ -965,6 +965,65 @@ class TopicRun(unittest.TestCase):
         self.assertFalse(record["consumed"])
         self.assertEqual(record["queuedAt"], topic["queuedAt"])
 
+    def test_consumed_replay_rejects_new_council_review_without_valid_final_display(self):
+        for idx, (pid, mode) in enumerate((("fresh-final-missing", "missing"),
+                                           ("fresh-final-modified", "modified"))):
+            with self.subTest(pid=pid):
+                topic = {"id": 70 + idx, "publicId": pid, "title": "t", "body": "b",
+                         "queuedAt": "2026-12-31T02:00:00Z",
+                         "resumeGuidance": {"id": 5, "stage": "r4", "revise": True,
+                                            "review": {"stage": "r4", "source": "final-review", "substantive": True,
+                                                       "approvingOrigins": 1, "strongObjections": [],
+                                                       "issues": ["旧终审"]}}}
+                wd = worker.ensure_workdir(topic)
+                draft = "report/r.md"
+                worker.safe_write(wd, *draft.split("/"), data="# 报告\n\n正文\n")
+                for key in ("r1", "draft", "r2", "rev2", "r3", "rev3", "r4"):
+                    data = {"status": "done"}
+                    if key in ("draft", "rev2", "rev3", "r4"):
+                        data["report_file"] = draft
+                    if key == "rev3":
+                        data["need_next_round"] = True
+                    worker.safe_write(wd, "sota", "stages", f"{key}.json", data=json.dumps(data))
+                worker.save_review_quorum(topic, {"r2": True, "r3": True, "r4": True})
+                identity = hashlib.sha256(worker._topic_key(topic).encode()).hexdigest()
+                fc_dir = self.state / "final-council"
+                fc_dir.mkdir(parents=True, exist_ok=True)
+                fc_path = fc_dir / f"{identity}.json"
+                fc_path.write_text(json.dumps({
+                    "seq": 1, "queuedAt": "2026-12-31T00:00:00Z", "sha256": "a" * 64,
+                    "prepared": True, "consumed": True, "consumedAt": "2026-12-31T01:20:00Z",
+                    "consumedQueuedAt": topic["queuedAt"], "verdict": "REVISE", "reasons": [],
+                    "rejectedIds": [], "reviewFile": "sota/final-review/1/review.md"}))
+                final_text = "# 终稿\n\n新一轮终审\n"
+                if mode == "modified":
+                    worker.safe_write(wd, "sota", "final-review", "2", "final.md",
+                                      data=final_text + "被改写\n")
+                review = {"seq": 2, "topic": pid, "passed": False, "requires_council": "true",
+                          "valid": True, "started_at": "2026-12-31T02:00:00Z",
+                          "display": "sota/final-review/2", "verdict": "REVISE", "reasons": ["新问题"],
+                          "objection_verdicts": {"c" * 64: "REJECT"},
+                          "identity": {"final": hashlib.sha256(final_text.encode()).hexdigest()},
+                          "message": "新终审意见"}
+                private = self.state / "final-review" / wd.name
+                private.mkdir(parents=True, exist_ok=True)
+                (private / "2.json").write_text(json.dumps(review, ensure_ascii=False))
+                before = fc_path.read_bytes()
+                calls, entered = [], []
+                w = worker.Worker()
+                with patch.object(w, "report"), \
+                        patch.object(w, "run_stage",
+                                     side_effect=lambda *a: entered.append(a) or None), \
+                        patch.object(worker, "api_retry",
+                                     side_effect=lambda m, p, b=None, **k: calls.append((p, b))):
+                    w.run_topic(topic)
+                self.assertEqual(entered, [], "新一轮终审展示稿无效时不得进入阶段主循环")
+                self.assertEqual([p for p, _ in calls if p.endswith("/complete")], [])
+                [fail] = [b for p, b in calls if p.endswith("/fail")]
+                self.assertIn("终稿展示副本", fail["message"])
+                self.assertIsNone(fail["reviewFailure"])
+                self.assertEqual(fc_path.read_bytes(), before, "拒绝恢复时保留旧消费记录")
+
     def test_legacy_final_council_record_is_lazily_consumed(self):
         topic = {"id": 63, "publicId": "legacy-upgrade", "title": "t", "body": "b",
                  "queuedAt": "2026-12-31T03:00:00Z",

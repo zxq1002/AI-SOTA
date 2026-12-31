@@ -22190,7 +22190,7 @@ class Worker:
         review_failure = record.get("reviewFailure")
         terminal_extra = record.get("terminalExtra") if isinstance(record.get("terminalExtra"), dict) else {}
         self.stage = stage
-        force_r4 = bool(record.get("forceR4"))
+        force_r4 = bool(record.get("forceR4")) or stage == "r4"
         self.report("error", message[:1500], stage=stage, internal=True,
                     progress=self.progress(wd, failed=stage, force_r4=force_r4))
         body = {"message": message[:2000], "reviewFailure": review_failure,
@@ -22516,6 +22516,10 @@ class Worker:
                         self.report("error", "定稿阶段判定不满足通过门槛（passed 不为 true），不发起终审", stage=stage, internal=True,
                                     progress=self.progress(wd, failed=stage))
                         raise RuntimeError("定稿阶段判定不满足通过门槛，不能标记讨论完成")
+                    if stage == "r4":
+                        # 组合摘要基线属于本轮 r4 采纳状态：先成功持久化再清除失效标记，避免旧基线继续生效
+                        if self._save_r4_material_baseline(wd, strict=True) is None:
+                            raise RuntimeError("记录第四轮送审材料基线失败")
                     self.invalid.discard(stage)
                     invalid_saved = True
                     try:
@@ -22526,7 +22530,6 @@ class Worker:
                         log(f"更新失效阶段记录失败：{e}")
                     if invalid_saved and stage == "r4":
                         self._consume_final_council_after_r4()
-                        self._save_r4_material_baseline(wd)
                     summary = str(result.get("summary") or "").strip()[:400]
                     if stage == "final":
                         # 定稿阶段只写出待审终稿：终审通过、上传前不显示为完成
@@ -22674,14 +22677,17 @@ class Worker:
                          and review["reasons"][0].startswith("终审判定驳回第三方核验异议处置（REJECT）"))
         if review.get("valid") is not True and not legacy_reject:
             return None
+        final_display = f"sota/final-review/{seq}/final.md"
         try:
             final = safe_read(wd, "sota", "final-review", str(seq), "final.md", errors="strict")
-        except (OSError, RuntimeError):
-            return None
+        except (OSError, RuntimeError) as exc:
+            raise RuntimeError(
+                f"第 {seq} 次终审明确要求全员复审，但终稿展示副本缺失或不可读：{final_display}") from exc
         identity = review.get("identity") if isinstance(review.get("identity"), dict) else {}
         expected = identity.get("final")
         if not isinstance(expected, str) or hashlib.sha256(final.encode("utf-8")).hexdigest() != expected:
-            return None
+            raise RuntimeError(
+                f"第 {seq} 次终审明确要求全员复审，但终稿展示副本与本轮摘要不符：{final_display}")
         self.final_council_consumed = None
         return self.save_final_council(review, final, origin)
 
@@ -22752,21 +22758,31 @@ class Worker:
                 return None
             digests[key] = value
         return {"version": 1, "topicKey": data.get("topicKey"), "digests": digests,
-                "guidanceId": data.get("guidanceId"), "recordedAt": data.get("recordedAt")}
+                "guidanceId": data.get("guidanceId"),
+                "queuedAt": data.get("queuedAt") if isinstance(data.get("queuedAt"), str) else None,
+                "recordedAt": data.get("recordedAt")}
 
-    def _save_r4_material_baseline(self, wd, guidance_id=None):
+    def _save_r4_material_baseline(self, wd, guidance_id=None, *, strict=False):
         try:
             rev3 = load_result(wd, "rev3") or {}
             report = rev3.get("report_file") if isinstance(rev3, dict) else None
+            guidance = (self.topic or {}).get("resumeGuidance")
+            guidance = guidance if isinstance(guidance, dict) else {}
+            if type(guidance_id) is not int or isinstance(guidance_id, bool):
+                guidance_id = guidance.get("id")
+            queued_at = (self.topic or {}).get("queuedAt")
             data = {"version": 1, "topicKey": _topic_key(self.topic or {}),
                     "reportFile": report if isinstance(report, str) else None,
                     "digests": self._r4_material_digests(wd),
                     "guidanceId": guidance_id if type(guidance_id) is int and not isinstance(guidance_id, bool) else None,
+                    "queuedAt": queued_at if isinstance(queued_at, str) and queued_at.strip() else None,
                     "recordedAt": now_iso()}
             _write_private_json_atomic(self._r4_resume_materials_path(), data)
             return data
         except Exception as exc:
             log(f"记录第四轮送审材料基线失败：{type(exc).__name__}")
+            if strict:
+                raise RuntimeError(f"记录第四轮送审材料基线失败：{type(exc).__name__}") from exc
             return None
 
     def _clear_r4_material_baseline(self):
@@ -23117,16 +23133,18 @@ class Worker:
                                 self._consume_cycle_extra(extra)
                                 self._submit_r4_pending(pending)
                                 return
-                        if last == "r4" and self._load_r4_material_baseline() is None:
-                            self._save_r4_material_baseline(wd)
                         self.stage = last
+                        if last == "r4":
+                            # 确认本轮 r4 阻断时强制刷新基线，避免历史队列或旧轮次基线继续生效
+                            if self._save_r4_material_baseline(wd, strict=True) is None:
+                                raise RuntimeError("记录第四轮送审材料基线失败")
                         queued_at = t.get("queuedAt")
                         record = {
                             "version": 1, "topicKey": _topic_key(t), "publicId": t.get("publicId"),
                             "queuedAt": queued_at if isinstance(queued_at, str) and queued_at.strip() else None,
                             "guidanceId": guidance.get("id") if isinstance(guidance, dict) else None,
                             "stage": last, "invalidateStages": sorted(stages_from(last)),
-                            "forceR4": bool(force_r4), "message": msg[:2000],
+                            "forceR4": bool(force_r4 or last == "r4"), "message": msg[:2000],
                             "reviewFailure": review_failure,
                             "terminalExtra": self._terminal_callback_extra(include_cycle=True, consume=False),
                             "savedAt": now_iso(),

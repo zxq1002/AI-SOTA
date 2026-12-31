@@ -2775,6 +2775,90 @@ test('第四轮自动续修：评估失败原子更新失败进度与错误阶�
   assert.equal(db.get("SELECT COUNT(*) AS n FROM topic_events WHERE topic_id=:id AND kind='review-blocked'", { id }).n, before.blocked + 1);
 });
 
+test('普通 fail 在 /report 返回 5xx 后仍按合规 reviewFailure 补齐失败进度与错误阶段', async () => {
+  const { app, db, sent } = await makeApp();
+  const { pid } = await submitVerified(app, sent);
+  const id = app.topics.getByPublicId(pid).id;
+  app.topics.approve(id, 'test');
+  const claim = (await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker })).json();
+  const lease = { generation: claim.maintenanceGeneration, leaseToken: claim.leaseToken };
+  const initial = await app.inject({
+    method: 'POST', url: `/internal/worker/topics/${id}/report`, headers: worker,
+    payload: {
+      kind: 'stage', stage: 'r4', message: '完成：第 4 轮复审（按需）', internal: true, ...lease,
+      progress: {
+        stages: [
+          { key: 'r1', name: '第 1 轮研讨', status: 'done', summary: '保留' },
+          { key: 'r4', name: '第 4 轮复审（按需）', status: 'done', summary: '旧摘要' },
+          { key: 'rev4', name: '第 4 轮意见修订（按需）', status: 'pending' },
+          { key: 'final', name: '定稿与 Codex 终审', status: 'pending' },
+        ],
+        current: null, activity: { started_at: 't', elapsed_sec: 1 },
+        waiting: { until: '2030-01-01T00:00:00.000Z', reason: '旧等待' }, failed: undefined,
+        updated_at: 'old',
+      },
+    },
+  });
+  assert.equal(initial.statusCode, 200, initial.body);
+  const originalReport = app.topics.report;
+  app.topics.report = () => { throw new Error('模拟 /report 临时失败'); };
+  let failedReport;
+  try {
+    failedReport = await app.inject({
+      method: 'POST', url: `/internal/worker/topics/${id}/report`, headers: worker,
+      payload: {
+        kind: 'error', stage: 'r4', message: '第 4 轮复审未达到插件法定人数', internal: true, ...lease,
+        progress: {
+          stages: [
+            { key: 'r1', name: '第 1 轮研讨', status: 'done', summary: '保留' },
+            { key: 'r4', name: '第 4 轮复审（按需）', status: 'failed' },
+            { key: 'rev4', name: '第 4 轮意见修订（按需）', status: 'pending' },
+            { key: 'final', name: '定稿与 Codex 终审', status: 'pending' },
+          ],
+          current: null, failed: 'r4', updated_at: 'new',
+        },
+      },
+    });
+  } finally {
+    app.topics.report = originalReport;
+  }
+  assert.equal(failedReport.statusCode, 500);
+  const issues = [1, 2, 3, 4, 5].map((i) => `命题 ${i}：需补充关键证据（report/report-v0.2.md:${i}）`);
+  const failRes = await app.inject({
+    method: 'POST', url: `/internal/worker/topics/${id}/fail`, headers: worker,
+    payload: {
+      message: '第 4 轮复审（按需）未达到插件法定人数', ...lease,
+      reviewFailure: {
+        stage: 'r4', approvingOrigins: 1,
+        strongObjections: [{ seat: 'skeptic', verdict: 'REVISE' }],
+        issues, substantive: true,
+      },
+    },
+  });
+  assert.equal(failRes.statusCode, 200, failRes.body);
+  const failed = db.get('SELECT status, progress, finished_at FROM topics WHERE id=:id', { id });
+  assert.equal(failed.status, 'failed');
+  const progress = JSON.parse(failed.progress);
+  assert.equal(progress.failed, 'r4');
+  assert.equal(progress.updated_at, failed.finished_at);
+  assert.equal(progress.activity, null);
+  assert.equal(progress.waiting, null);
+  assert.equal(progress.current, null);
+  const status = Object.fromEntries(progress.stages.map((row) => [row.key, row]));
+  assert.equal(status.r4.status, 'failed');
+  assert.equal(status.r4.summary, undefined);
+  assert.equal(status.rev4.status, 'pending');
+  assert.equal(status.final.status, 'pending');
+  assert.equal(status.r1.summary, '保留');
+  const error = db.get("SELECT stage, message FROM topic_events WHERE topic_id=:id AND kind='error' ORDER BY id DESC LIMIT 1", { id });
+  assert.equal(error.stage, 'r4');
+  assert.equal(error.message, '第 4 轮复审（按需）未达到插件法定人数');
+  const blocked = JSON.parse(db.get("SELECT message FROM topic_events WHERE topic_id=:id AND kind='review-blocked' ORDER BY id DESC LIMIT 1", { id }).message);
+  assert.equal(blocked.stage, 'r4');
+  assert.equal(blocked.issues.length, 5);
+  assert.equal(blocked.substantive, true);
+});
+
 test('第四轮自动续修表驱动负例：类型、来源、证据、票源、内容与阻塞项异常均不进入新路径', async () => {
   const pids = Array.from({ length: 50 }, (_, i) => `p-neg-${i}`);
   const { app, db, sent } = await makeAutoApp(pids);

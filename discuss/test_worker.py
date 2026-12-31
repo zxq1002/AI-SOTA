@@ -1889,6 +1889,7 @@ class Stages(unittest.TestCase):
                 self.assertEqual(len(records), 1)
                 record = json.loads(records[0].read_text())
                 self.assertEqual(record["stage"], last)
+                self.assertEqual(record["forceR4"], last == "r4")
                 self.assertEqual(record["reviewFailure"], first_fail[0]["reviewFailure"])
                 self.assertEqual(record["invalidateStages"], sorted(worker.stages_from(last)))
                 if last == "r3":
@@ -1908,6 +1909,143 @@ class Stages(unittest.TestCase):
                 self.assertFalse(records[0].exists(), "成功重报后清理私有阻断记录")
                 replay_error = next((a, k) for a, k in second_reports if a and a[0] == "error")
                 self.assertEqual(replay_error[1].get("stage"), last)
+
+    def test_gate_replay_progress_not_skipped_for_compat_r4_block(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(worker, "HOME", Path(tmp)), patch.object(worker, "STATE_DIR", Path(tmp) / "state"):
+            t = {"id": 8, "publicId": "gate-skip", "title": "t", "body": "b",
+                 "queuedAt": "2026-12-31T00:00:00Z",
+                 "resumeGuidance": {"id": 10, "stage": "r4", "revise": True,
+                                    "review": {"stage": "r4", "substantive": True, "issues": ["阻塞"]}}}
+            wd = worker.ensure_workdir(t)
+            draft = "report/r.md"
+            worker.safe_write(wd, *draft.split("/"), data="# 报告\n\n正文\n")
+            for key in ("r1", "draft", "r2", "rev2", "r3", "rev3", "r4"):
+                data = {"status": "done"}
+                if key in ("draft", "rev2", "rev3", "r4"):
+                    data["report_file"] = draft
+                if key == "rev3":
+                    data["need_next_round"] = False
+                worker.safe_write(wd, "sota", "stages", f"{key}.json", data=json.dumps(data))
+            # 兼容模式下 r3 仍有强席异议，即使 rev3 写 need_next_round=false 也不能跳过 r4
+            worker.safe_write(wd, "review-r3", "verdict.json", data=json.dumps({
+                "depth": "standard", "complete": True, "quorum_met": True, "collected_only": False,
+                "required_delivery_met": True, "passable": False, "approving_origins": 2,
+                "strong_objections": [{"index": 1, "seat": "skeptic", "phase": "critiques", "verdict": "REVISE"}],
+                "strong_unparsed": [], "seat_verdicts": []}, ensure_ascii=False))
+            worker.save_review_quorum(t, {"r2": True, "r3": True})
+            worker.save_invalid_stages(t, worker.stages_from("r4"))
+            w = worker.Worker()
+            w.topic = t
+            w.generation, w.lease_token = 1, "lease"
+            record = {
+                "version": 1, "topicKey": worker._topic_key(t), "publicId": t["publicId"],
+                "queuedAt": t["queuedAt"], "guidanceId": 10, "stage": "r4",
+                "invalidateStages": sorted(worker.stages_from("r4")),
+                "forceR4": False, "message": "第 4 轮复审（按需）未达到插件法定人数，重新排队后将从第 4 轮复审重新开始",
+                "reviewFailure": {"stage": "r4", "approvingOrigins": 1, "strongObjections": [],
+                                  "issues": ["阻塞"], "substantive": True},
+                "terminalExtra": {}, "savedAt": worker.now_iso(),
+            }
+            record_path = w._blocked_replay_path()
+            w._save_blocked_replay(record)
+            reports, fails = [], []
+            with patch.object(w, "report", side_effect=lambda *a, **k: reports.append((a, k))), \
+                    patch.object(w, "run_stage", side_effect=AssertionError("重放不得派发阶段")), \
+                    patch.object(worker, "api_retry",
+                                 side_effect=lambda m, p, b=None, **k: (fails.append((p, b)), {"ok": True})[1]):
+                w.run_topic(t, generation=1, lease_token="lease")
+            error = next((a, k) for a, k in reports if a and a[0] == "error")
+            statuses = {item["key"]: item["status"] for item in error[1]["progress"]["stages"]}
+            self.assertEqual(statuses["r4"], "failed")
+            self.assertEqual(statuses["rev4"], "pending")
+            self.assertEqual(len(fails), 1)
+            self.assertTrue(fails[0][0].endswith("/fail"))
+            self.assertFalse(record_path.exists())
+
+    def test_r4_adoption_persists_baseline_and_rejects_unchanged_retry(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(worker, "HOME", Path(tmp)), patch.object(worker, "STATE_DIR", Path(tmp) / "state"):
+            topic = {"id": 5, "publicId": "baseline-r4", "title": "t", "body": "b",
+                     "queuedAt": "2026-12-31T01:00:00Z",
+                     "resumeGuidance": {"id": 21, "stage": "r4", "revise": True}}
+            wd = worker.ensure_workdir(topic)
+            draft = "report/r.md"
+            worker.safe_write(wd, *draft.split("/"), data="工作稿 A")
+            worker.safe_write(wd, "sota", "r4-body.md", data="正文 A")
+            worker.safe_write(wd, "sota", "r4-evidence.md", data="证据 A")
+            worker.safe_write(wd, "sota", "r4-brief.md", data="简报 A")
+            worker.safe_write(wd, "sota", "stages", "rev3.json",
+                              data=json.dumps({"status": "done", "report_file": draft}))
+            w0 = worker.Worker()
+            w0.topic = topic
+            baseline_a = w0._save_r4_material_baseline(wd)
+            self.assertTrue(all(re.fullmatch(r"[0-9a-f]{64}", value)
+                                for value in baseline_a["digests"].values()))
+            # 续修产出 B 后 r4 采纳：基线写入失败不得提前清除 r4 失效标记
+            worker.safe_write(wd, *draft.split("/"), data="工作稿 B")
+            worker.safe_write(wd, "sota", "r4-body.md", data="正文 B")
+            worker.safe_write(wd, "sota", "r4-evidence.md", data="证据 B")
+            worker.safe_write(wd, "sota", "r4-brief.md", data="简报 B")
+            worker.save_invalid_stages(topic, worker.stages_from("r4"))
+            worker.safe_write(wd, "review-r4", "verdict.json", data=json.dumps({
+                "depth": "standard", "complete": True, "quorum_met": True, "collected_only": False,
+                "passable": True, "approving_origins": 2, "required_delivery_met": True,
+                "strong_objections": [], "strong_unparsed": [], "seat_verdicts": []}, ensure_ascii=False))
+            done_result = {"status": "done", "report_file": draft}
+
+            def run_claude(wd_, stage, attempt):
+                worker.safe_write(wd_, "sota", "stages", "r4.json", data=json.dumps(done_result))
+                return 0, {}, ""
+
+            baseline_path = w0._r4_resume_materials_path()
+            real_write = worker._write_private_json_atomic
+
+            def fail_baseline_write(path, data, **kw):
+                if Path(path) == baseline_path:
+                    raise OSError("disk full")
+                return real_write(path, data, **kw)
+
+            w = worker.Worker()
+            w.topic, w.invalid, w.quorum = topic, worker.stages_from("r4"), {"r2": True, "r3": True}
+            w.trusted_verdicts, w.locked_clauses = None, None
+            with patch.object(w, "run_preflight"), patch.object(w, "report"), \
+                    patch.object(w, "record_stage_usage"), \
+                    patch.object(w, "claude_usage", return_value=None), \
+                    patch.object(w, "run_claude", side_effect=run_claude), \
+                    patch.object(worker, "_write_private_json_atomic", side_effect=fail_baseline_write):
+                with self.assertRaisesRegex(RuntimeError, "记录第四轮送审材料基线失败"):
+                    w.run_stage(wd, "r4")
+            self.assertIn("r4", worker.load_invalid_stages(topic))
+            self.assertEqual(json.loads(baseline_path.read_text())["digests"], baseline_a["digests"])
+            # 重领后重跑 r4 采纳成功，基线更新为本轮 B
+            w2 = worker.Worker()
+            w2.topic, w2.invalid, w2.quorum = topic, worker.load_invalid_stages(topic), {"r2": True, "r3": True}
+            w2.trusted_verdicts, w2.locked_clauses = None, None
+            with patch.object(w2, "run_preflight"), patch.object(w2, "report"), \
+                    patch.object(w2, "record_stage_usage"), \
+                    patch.object(w2, "claude_usage", return_value=None), \
+                    patch.object(w2, "run_claude", side_effect=run_claude):
+                w2.run_stage(wd, "r4")
+            self.assertNotIn("r4", worker.load_invalid_stages(topic))
+            baseline_b = json.loads(baseline_path.read_text())
+            self.assertNotEqual(baseline_b["digests"], baseline_a["digests"])
+            # 后续人工重排原样保留 B，必须被空转保护拦截
+            topic2 = {**topic, "queuedAt": "2026-12-31T03:00:00Z",
+                      "resumeGuidance": {"id": 22, "stage": "r4", "revise": True}}
+            w3 = worker.Worker()
+            w3.topic, w3.invalid, w3.quorum = topic2, set(), {}
+            w3.trusted_verdicts, w3.final_review_ok = None, None
+            w3.final_council, w3.has_final_council_history = None, False
+            w3.locked_clauses = None
+
+            def unchanged_stage(wd_, key):
+                self.assertEqual(key, worker.RESUME_REVISION)
+                return {"status": "done", "report_file": draft}
+
+            with patch.object(w3, "report"), patch.object(w3, "run_stage", side_effect=unchanged_stage):
+                with self.assertRaisesRegex(RuntimeError, "送审材料未变化，不能重复复审"):
+                    w3.prepare_r4_resume(wd, topic2["resumeGuidance"])
 
     def test_resume_r4_prompt_requires_latest_r4_blocking_artifacts(self):
         wd = worker.HOME / "debates" / "007-sota-x"

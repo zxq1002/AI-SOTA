@@ -2716,7 +2716,9 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
     return JSON.stringify(progress);
   }
 
-  function failedR4Progress(raw, forIso) {
+  const REVIEW_PROGRESS_ORDER = ['r1', 'draft', 'r2', 'rev2', 'r3', 'rev3', 'r4', 'rev4', 'final'];
+
+  function failedReviewProgress(raw, failedStage, forIso) {
     if (!raw) return raw;
     let progress;
     try { progress = JSON.parse(raw); } catch { return raw; }
@@ -2724,17 +2726,18 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
     progress.activity = null;
     progress.waiting = null;
     progress.current = null;
-    progress.failed = 'r4';
+    progress.failed = failedStage;
+    const failedIndex = REVIEW_PROGRESS_ORDER.indexOf(failedStage);
     if (Array.isArray(progress.stages)) {
       progress.stages = progress.stages.map((stage) => {
         if (!isPlainObject(stage)) return stage;
-        if (stage.key === 'r4') {
+        if (stage.key === failedStage) {
           const next = { ...stage, status: 'failed' };
           delete next.summary;
           return next;
         }
-        if (['rev4', 'final'].includes(stage.key)
-            && ['done', 'failed', 'running', 'waiting', 'paused'].includes(stage.status)) {
+        const stageIndex = REVIEW_PROGRESS_ORDER.indexOf(stage.key);
+        if (failedIndex >= 0 && stageIndex > failedIndex && stage.status !== 'pending') {
           const next = { ...stage, status: 'pending' };
           delete next.summary;
           return next;
@@ -2744,6 +2747,23 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
     }
     progress.updated_at = forIso;
     return JSON.stringify(progress);
+  }
+
+  function failedR4Progress(raw, forIso) {
+    return failedReviewProgress(raw, 'r4', forIso);
+  }
+
+  function storedFailureStage(raw) {
+    if (!raw) return null;
+    let progress;
+    try { progress = JSON.parse(raw); } catch { return null; }
+    if (!isPlainObject(progress)) return null;
+    if (typeof progress.failed === 'string' && progress.failed) return progress.failed;
+    if (Array.isArray(progress.stages)) {
+      const failed = progress.stages.find((stage) => isPlainObject(stage) && stage.status === 'failed');
+      if (failed && typeof failed.key === 'string' && failed.key) return failed.key;
+    }
+    return null;
   }
 
   function fail(id, message, { generation, leaseToken, reviewFailure, r4Attempt, businessPayload } = {}) {
@@ -2782,8 +2802,23 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
           throw new UserError('任务所属维护代际已过期', 409);
         }
         const isValidation = isValidationTopic(cur.id, cur.public_id) || lease.is_validation === 1 || gateNow.mode === 'validation';
-        const res = transition(cur.id, ['discussing'], 'failed', { finished_at: now() }, '讨论中断，等待管理员处理');
-        if (message) event(cur.id, { kind: 'error', message, internal: true });
+        const failureStage = isPlainObject(reviewFailure) && (reviewFailure.stage === 'r4' || reviewFailure.stage === 'r3')
+          ? reviewFailure.stage : null;
+        const failedAt = now();
+        let failedProgress = null;
+        let errorStage = null;
+        if (failureStage) {
+          const storedStage = storedFailureStage(cur.progress);
+          if (!storedStage || storedStage === failureStage) {
+            failedProgress = failedReviewProgress(cur.progress, failureStage, failedAt);
+            errorStage = failureStage;
+          }
+        }
+        const res = transition(cur.id, ['discussing'], 'failed', {
+          finished_at: failedAt,
+          ...(failedProgress !== null ? { progress: failedProgress } : {}),
+        }, '讨论中断，等待管理员处理');
+        if (message) event(cur.id, { kind: 'error', ...(errorStage ? { stage: errorStage } : {}), message, internal: true });
         reviewBlockedEvent(cur.id, reviewFailure);
         res.validation = isValidation;
         return res;
