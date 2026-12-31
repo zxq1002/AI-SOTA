@@ -104,7 +104,9 @@ def main(argv):
     tail = f"REQUIRES_COUNCIL: {council}\nVERDICT: {verdict}" if mode != "malformed" else "结论：可以通过"
     if "--objections" in args:
         items = json.loads(Path(args["--objections"]).read_text())
-        decisions = ["REJECT" if mode == "reject-once" and seq == "1" else "ACCEPT_" + item["proposedDisposition"]["action"]
+        decisions = ["REJECT" if os.environ.get("FAKE_REVIEW_FORCE_REJECT") == "1"
+                     or (mode == "reject-once" and seq == "1")
+                     else "ACCEPT_" + item["proposedDisposition"]["action"]
                      for item in items]
         tail = "".join(f"OBJECTION_VERDICT: {item['id']} {decision}\n" for item, decision in zip(items, decisions)) + tail
     emit({"type": "item.completed", "item": {"id": f"item_{n + 1}", "type": "agent_message", "text": body + tail}})

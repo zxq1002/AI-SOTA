@@ -3058,6 +3058,60 @@ class ReviewBlockingRegressionTests(TrackingBase):
         worker.save_review_quorum(topic, {"r2": True, "r3": True, "r4": True})
         return topic, p2
 
+    def test_non_candidate_gate_block_freezes_tracking_extra_across_reclaim(self):
+        topic, p2 = self._blocked_auto_setup()
+        topic = {**topic, "queuedAt": "2026-12-31T01:00:00Z",
+                 "resumeGuidance": {"id": 33, "mode": "manual", "stage": "r4", "revise": True,
+                                    "review": {"stage": "r4", "substantive": True, "issues": ["旧阻塞"]}}}
+        topic["autoR4"] = {**topic["autoR4"], "canSubmit": False}
+        first_bodies = []
+        def run_once(generation, lease, outcome):
+            w = self.bare_worker(model_config=p2, topic=topic)
+            w.generation, w.lease_token = generation, lease
+            def behavior(method, path, payload=None, **kw):
+                if outcome == "ok":
+                    return {"ok": True}
+                raise worker.ApiError(f"HTTP {outcome}", status=outcome)
+            with patch.object(worker, "api", side_effect=behavior), \
+                    patch.object(worker, "api_retry",
+                                 side_effect=lambda m, p, b=None, **k: (first_bodies.append(b), behavior(m, p, b))[1]), \
+                    patch.object(worker, "seat_isolation_available", return_value=True):
+                w.run_topic(topic, generation=generation, lease_token=lease)
+        run_once(1, "l1", 500)
+        self.assertEqual(len(first_bodies), 1)
+        body = first_bodies[0]
+        self.assertNotIn("r4Attempt", body, "非候选门禁阻断不得携带自动续修申请")
+        self.assertIn("r4CycleResult", body)
+        self.assertEqual(body["r4CycleResult"]["r4Outcome"], "blocked")
+        self.assertIn("strongBlockersSync", body)
+        record_path = worker._private_state_dir("blocked-replay") / (
+            hashlib.sha256(worker._topic_key(topic).encode()).hexdigest() + ".json")
+        self.assertTrue(record_path.is_file())
+        record = json.loads(record_path.read_text())
+        self.assertEqual(record["terminalExtra"], {
+            "r4CycleResult": body["r4CycleResult"], "strongBlockersSync": body["strongBlockersSync"]})
+        frozen = {k: v for k, v in body.items() if k not in ("generation", "leaseToken")}
+        replay_bodies = []
+        def run_replay(generation, lease, status):
+            w = self.bare_worker(model_config=p2, topic=topic)
+            w.generation, w.lease_token = generation, lease
+            def behavior(method, path, payload=None, **kw):
+                if status == 200:
+                    return {"ok": True}
+                raise worker.ApiError(f"HTTP {status}", status=status)
+            with patch.object(worker, "api", side_effect=behavior), \
+                    patch.object(worker, "api_retry",
+                                 side_effect=lambda m, p, b=None, **k: (replay_bodies.append(b), behavior(m, p, b))[1]), \
+                    patch.object(w, "run_stage", side_effect=AssertionError("不得进入阶段主循环")), \
+                    patch.object(worker, "seat_isolation_available", return_value=True):
+                w.run_topic(topic, generation=generation, lease_token=lease)
+        run_replay(2, "l2", 409)
+        self.assertTrue(record_path.is_file(), "409 保留私有阻断记录")
+        self.assertEqual({k: v for k, v in replay_bodies[-1].items() if k not in ("generation", "leaseToken")}, frozen)
+        run_replay(3, "l3", 200)
+        self.assertFalse(record_path.exists())
+        self.assertEqual({k: v for k, v in replay_bodies[-1].items() if k not in ("generation", "leaseToken")}, frozen)
+
     def test_r4_pending_is_frozen_before_invalidation_and_reclaim_completes(self):
         topic, p2 = self._blocked_auto_setup()
         w = self.bare_worker(model_config=p2, topic=topic)

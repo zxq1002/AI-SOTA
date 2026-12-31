@@ -2700,10 +2700,41 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
     progress.activity = null;
     progress.waiting = null;
     progress.current = null;
+    delete progress.failed;
     if (Array.isArray(progress.stages)) {
       progress.stages = progress.stages.map((stage) => {
         if (!isPlainObject(stage) || !['r4', 'rev4', 'final', 'resume-r4'].includes(stage.key)) return stage;
         if (['done', 'failed', 'running', 'waiting', 'paused'].includes(stage.status)) {
+          const next = { ...stage, status: 'pending' };
+          delete next.summary;
+          return next;
+        }
+        return stage;
+      });
+    }
+    progress.updated_at = forIso;
+    return JSON.stringify(progress);
+  }
+
+  function failedR4Progress(raw, forIso) {
+    if (!raw) return raw;
+    let progress;
+    try { progress = JSON.parse(raw); } catch { return raw; }
+    if (!isPlainObject(progress)) return raw;
+    progress.activity = null;
+    progress.waiting = null;
+    progress.current = null;
+    progress.failed = 'r4';
+    if (Array.isArray(progress.stages)) {
+      progress.stages = progress.stages.map((stage) => {
+        if (!isPlainObject(stage)) return stage;
+        if (stage.key === 'r4') {
+          const next = { ...stage, status: 'failed' };
+          delete next.summary;
+          return next;
+        }
+        if (['rev4', 'final'].includes(stage.key)
+            && ['done', 'failed', 'running', 'waiting', 'paused'].includes(stage.status)) {
           const next = { ...stage, status: 'pending' };
           delete next.summary;
           return next;
@@ -2936,8 +2967,10 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
         };
       }
 
-      const failed = transition(cur.id, ['discussing'], 'failed', { finished_at: now() }, '讨论中断，等待管理员处理');
-      if (message) event(cur.id, { kind: 'error', message, internal: true });
+      const failedAt = now();
+      const failedProgress = failedR4Progress(cur.progress, failedAt);
+      const failed = transition(cur.id, ['discussing'], 'failed', { finished_at: failedAt, progress: failedProgress }, '讨论中断，等待管理员处理');
+      if (message) event(cur.id, { kind: 'error', stage: 'r4', message, internal: true });
       reviewBlockedEvent(cur.id, reviewFailure, {
         sourceFinalReview: attemptSourceFinalReview(shell), fallbackStage: 'r4',
       });

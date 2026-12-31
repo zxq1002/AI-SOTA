@@ -2013,6 +2013,49 @@ test('重新排队显示上次判定，续做说明仅交给本次领取和恢�
   assert.equal((await claim()).topic.resumeGuidance, null);
 });
 
+test('终审全员复审隐藏无意义票数行并展示终审摘要；r4 展示 5 项阻塞摘要', async () => {
+  const { app, sent } = await makeApp();
+  const { pid } = await submitVerified(app, sent);
+  const id = app.topics.getByPublicId(pid).id;
+  app.topics.approve(id, 'test');
+  const claim = (await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker })).json();
+  const finalIssues = [
+    '终审表决 REVISE：终审判定驳回第三方核验异议处置（REJECT），不予放行',
+    '驳回的第三方核验异议（2）：aaaaaaaaaaaa、bbbbbbbbbbbb',
+    '终审意见展示副本：sota/final-review/1/review.md',
+    '按终审第 1 次反馈修订后全员复审',
+  ];
+  const fail = async (lease, message, reviewFailure) => {
+    const res = await app.inject({ method: 'POST', url: `/internal/worker/topics/${id}/fail`, headers: worker,
+      payload: { generation: lease.maintenanceGeneration, leaseToken: lease.leaseToken, message, reviewFailure } });
+    assert.equal(res.statusCode, 200, res.body);
+  };
+  await fail(claim, '终审要求全员复审', {
+    stage: 'r4', source: 'final-review', substantive: true, approvingOrigins: 1,
+    strongObjections: [{ seat: 'skeptic', verdict: 'REVISE' }], issues: finalIssues,
+  });
+  const { cookie, csrf } = await adminCookie(app);
+  const cookies = { rs_sess: cookie };
+  let page = await app.inject({ url: `/admin/topics/${id}`, cookies });
+  assert.doesNotMatch(page.body, /上次有效赞成/);
+  assert.doesNotMatch(page.body, /强席异议/);
+  for (const issue of finalIssues) assert.ok(page.body.includes(issue), issue);
+  assert.match(page.body, /先按终审反馈修订，再从第 4 轮复核/);
+  assert.equal((await post(app, `/admin/topics/${id}/requeue`, { _csrf: csrf }, cookies)).statusCode, 303);
+  const resumed = (await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker })).json();
+  assert.equal(resumed.topic.resumeGuidance.review.source, 'final-review');
+  assert.equal(resumed.topic.resumeGuidance.previousFinalQueuedAt, claim.topic.queuedAt);
+  const r4Issues = [1, 2, 3, 4, 5].map((i) => `命题 ${i}：需补充关键证据与定位（report/report-v0.2.md:${i}）`);
+  await fail(resumed, '第 4 轮复审（按需）未达到插件法定人数', {
+    stage: 'r4', approvingOrigins: 1, strongObjections: [{ seat: 'skeptic', verdict: 'REVISE' }],
+    substantive: true, issues: r4Issues,
+  });
+  page = await app.inject({ url: `/admin/topics/${id}`, cookies });
+  assert.match(page.body, /上次有效赞成 1 家。强席异议 质疑席 REVISE/);
+  const items = [...page.body.matchAll(/<li>([^<]+)<\/li>/g)].map((m) => m[1]);
+  for (const issue of r4Issues) assert.ok(items.includes(issue), issue);
+});
+
 async function seedReport(app, { slug, title = slug, content, visibility = 'public', publish = true, category = 'external', tags = '', groupId = null } = {}) {
   const raw = content || `# ${title}\n\n## 一、背景\n\n${title}正文。`;
   const draft = app.store.createDraft({
@@ -2633,6 +2676,103 @@ test('第四轮自动续修正例：同事务队尾重排、无中断通知、�
   assert.equal(afterManual.topic.autoR4.canSubmit, false);
   assert.equal(afterManual.topic.autoR4.source, 'manual-r4');
   assert.ok(beforeLease.lease_token);
+});
+
+test('第四轮自动续修：评估失败原子更新失败进度与错误阶段，重放幂等；成功重置进度且无错误事件', async () => {
+  const { app, db } = await makeAutoApp(['p-progress-auto']);
+  const id = seedQueuedTopic(db, { publicId: 'p-progress-auto' });
+  const progressPayload = (stages, extra = {}) => ({
+    stages, current: 'r4', waiting: { until: '2026-12-31T00:00:00.000Z', reason: '旧等待' },
+    activity: { started_at: 't', elapsed_sec: 1 }, failed: 'rev4', updated_at: 'old', ...extra,
+  });
+  const stageRows = (states) => [
+    { key: 'r1', name: '首轮', status: 'done', summary: '保留' },
+    { key: 'r4', name: '第 4 轮复审', ...states.r4 },
+    { key: 'rev4', name: '第 4 轮修订', ...states.rev4 },
+    { key: 'final', name: '定稿与终审', ...states.final },
+  ];
+  const reportProgress = async (claim, progress) => {
+    const res = await app.inject({ method: 'POST', url: `/internal/worker/topics/${id}/report`, headers: worker,
+      payload: { kind: 'info', stage: 'r4', message: '进度', internal: true, progress,
+        generation: claim.maintenanceGeneration, leaseToken: claim.leaseToken } });
+    assert.equal(res.statusCode, 200, res.body);
+  };
+  const c1 = await claimAuto(app);
+  assert.equal(c1.topic.id, id);
+  await reportProgress(c1, progressPayload(stageRows({
+    r4: { status: 'done', summary: '旧摘要' }, rev4: { status: 'done', summary: '旧摘要' }, final: { status: 'done', summary: '旧摘要' },
+  })));
+  const ok1 = await failAttempt(app, c1, attemptPayload(c1, { attemptId: 'prog-1', archiveDigest: '1'.repeat(64) }));
+  assert.equal(ok1.statusCode, 200, ok1.body);
+  assert.equal(ok1.json().status, 'queued');
+  let progress = JSON.parse(db.get('SELECT progress FROM topics WHERE id=:id', { id }).progress);
+  assert.equal(progress.failed, undefined);
+  assert.equal(progress.activity, null);
+  assert.equal(progress.waiting, null);
+  assert.equal(progress.current, null);
+  for (const key of ['r4', 'rev4', 'final']) {
+    const row = progress.stages.find((s) => s.key === key);
+    assert.equal(row.status, 'pending', key);
+    assert.equal(row.summary, undefined, key);
+  }
+  assert.equal(progress.stages.find((s) => s.key === 'r1').summary, '保留');
+  assert.equal(db.get("SELECT COUNT(*) AS n FROM topic_events WHERE topic_id=:id AND kind='error'", { id }).n, 0);
+
+  const c2 = await claimAuto(app);
+  assert.equal(c2.topic.id, id);
+  const ok2 = await failAttempt(app, c2, attemptPayload(c2, {
+    attemptId: 'prog-2', archiveDigest: '2'.repeat(64),
+    source: { ...structuredClone(r4Fixture.source), kind: 'auto', eventId: ok1.json().resumeId },
+  }));
+  assert.equal(ok2.statusCode, 200, ok2.body);
+  assert.equal(ok2.json().autoNo, 2);
+  const c3 = await claimAuto(app);
+  assert.equal(c3.topic.id, id);
+  assert.equal(c3.topic.autoR4.used, 2);
+  assert.equal(c3.topic.autoR4.canSubmit, false);
+  await reportProgress(c3, progressPayload(stageRows({
+    r4: { status: 'done', summary: '旧摘要' }, rev4: { status: 'done', summary: '旧摘要' }, final: { status: 'done', summary: '旧摘要' },
+  })));
+  const attempt3 = attemptPayload(c3, {
+    attemptId: 'prog-3', archiveDigest: '3'.repeat(64),
+    source: { ...structuredClone(r4Fixture.source), kind: 'auto', eventId: ok2.json().resumeId },
+  });
+  const before = await new Promise((resolve) => setImmediate(() => resolve({
+    errors: db.get("SELECT COUNT(*) AS n FROM topic_events WHERE topic_id=:id AND kind='error'", { id }).n,
+    blocked: db.get("SELECT COUNT(*) AS n FROM topic_events WHERE topic_id=:id AND kind='review-blocked'", { id }).n,
+  })));
+  const failedRes = await failAttempt(app, c3, attempt3);
+  assert.equal(failedRes.statusCode, 200, failedRes.body);
+  assert.equal(failedRes.json().status, 'failed');
+  assert.equal(failedRes.json().reason, 'budget');
+  const failedTopic = db.get('SELECT progress, finished_at FROM topics WHERE id=:id', { id });
+  progress = JSON.parse(failedTopic.progress);
+  assert.equal(progress.failed, 'r4');
+  assert.equal(progress.updated_at, failedTopic.finished_at);
+  assert.equal(progress.activity, null);
+  assert.equal(progress.waiting, null);
+  assert.equal(progress.current, null);
+  const r4Row = progress.stages.find((s) => s.key === 'r4');
+  assert.equal(r4Row.status, 'failed');
+  assert.equal(r4Row.summary, undefined);
+  for (const key of ['rev4', 'final']) {
+    const row = progress.stages.find((s) => s.key === key);
+    assert.equal(row.status, 'pending', key);
+    assert.equal(row.summary, undefined, key);
+  }
+  const errorEvent = db.get("SELECT stage, message FROM topic_events WHERE topic_id=:id AND kind='error' ORDER BY id DESC LIMIT 1", { id });
+  assert.equal(errorEvent.stage, 'r4');
+  assert.equal(errorEvent.message, '第四轮强席意见要求修订');
+  assert.equal(db.get("SELECT COUNT(*) AS n FROM topic_events WHERE topic_id=:id AND kind='error'", { id }).n, before.errors + 1);
+  assert.equal(db.get("SELECT COUNT(*) AS n FROM topic_events WHERE topic_id=:id AND kind='review-blocked'", { id }).n, before.blocked + 1);
+  const replay = await failAttempt(app, c3, attempt3);
+  assert.equal(replay.statusCode, 200, replay.body);
+  assert.equal(replay.json().replayed, true);
+  assert.equal(replay.json().status, 'failed');
+  assert.equal(replay.json().reason, 'budget');
+  assert.equal(JSON.parse(db.get('SELECT progress FROM topics WHERE id=:id', { id }).progress).updated_at, failedTopic.finished_at);
+  assert.equal(db.get("SELECT COUNT(*) AS n FROM topic_events WHERE topic_id=:id AND kind='error'", { id }).n, before.errors + 1);
+  assert.equal(db.get("SELECT COUNT(*) AS n FROM topic_events WHERE topic_id=:id AND kind='review-blocked'", { id }).n, before.blocked + 1);
 });
 
 test('第四轮自动续修表驱动负例：类型、来源、证据、票源、内容与阻塞项异常均不进入新路径', async () => {
