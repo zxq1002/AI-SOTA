@@ -382,14 +382,15 @@ test('端到端：拒绝重提后重新审批人工预研材料不复用旧执�
   assert.match(finalSources, /缺口/);
   assert.match(finalSources, /不凑链接/);
   assert.ok(!/sota\/sources\//.test(finalSources), '离线来源记录不得伪造快照路径');
-  assert.ok(!finalSources.includes('https://example.com/unverified-334'), '离线来源记录不得把未核实链接写成来源');
+  const unverifiedUrl = /https:\/\/example\.com\/unverified-334/;
+  assert.doesNotMatch(finalSources, unverifiedUrl, '离线来源记录不得把未核实链接写成来源');
   const reviewSources = readFileSync(join(workdir, 'sota', 'final-review', '1', 'sources.md'), 'utf8');
   assert.match(reviewSources, /首轮前一手资料核验记录/);
   assert.match(reviewSources, /离线范围与缺口/);
   assert.match(reviewSources, /不凑链接/);
   assert.ok(!reviewSources.includes('已引用的受控检索来源快照片段'), '离线样例终审材料不得附入伪造快照');
   assert.match(done.result_md, /本任务明确限定离线分析/);
-  assert.ok(!done.result_md.includes('https://example.com/unverified-334'));
+  assert.doesNotMatch(done.result_md, unverifiedUrl);
   for (const item of forbiddenB) {
     assert.ok(!done.result_md.includes(item), `终稿不得包含底稿内容 ${item}`);
     assert.ok(!research.includes(item), `研究记录不得包含底稿内容 ${item}`);
