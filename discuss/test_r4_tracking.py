@@ -499,6 +499,44 @@ class TrackingRoundTests(TrackingBase):
         self.assertIn(blocker_id, closed_prompt)
         self.assertIn("new_evidence|post_fix_regression", closed_prompt)
 
+    def test_large_r4_body_inline_snapshot_requires_tail_and_binds_real_digest(self):
+        body_text = "# 报告\n\n" + ("正文段落。\n" * 2950) + "UNIQUE_CLAUSE_AFTER_32K\n尾行\n"
+        evidence_text = "证据：sota/sources/" + "a" * 64 + ".md:11\n"
+        brief_text = "送审覆盖声明：完整内联全部实质章节与尾部条款。\n"
+        self.assertGreater(len(body_text.encode("utf-8")), 32768)
+        self.assertIn("UNIQUE_CLAUSE_AFTER_32K\n尾行", body_text)
+        for rel, text in (("sota/r4-body.md", body_text),
+                          ("sota/r4-evidence.md", evidence_text),
+                          ("sota/r4-brief.md", brief_text)):
+            (self.wd / rel).write_text(text, encoding="utf-8")
+        args = ["核对第四轮长稿"]
+        for rel in ("sota/r4-body.md", "sota/r4-evidence.md", "sota/r4-brief.md"):
+            args.extend(["--context-file", str(self.wd / rel)])
+        archive = self.wd / "runs" / "r4-1"
+        (archive / "plan").mkdir(parents=True, exist_ok=True)
+        (archive / "plan" / "args.json").write_text(json.dumps(args, ensure_ascii=False), encoding="utf-8")
+        full_prompt = "核对第四轮长稿\n" + body_text + "\n" + evidence_text + "\n" + brief_text
+        worker.record_dispatch_material_snapshot(
+            self.wd, self.topic, "r4", "long-run", ("runs", "r4-1"), "skeptic", full_prompt)
+        snapshot = worker.load_material_snapshot(
+            self.topic, "r4", run_id="long-run", archive_root=("runs", "r4-1"), seat_id="skeptic")
+        self.assertIsNotNone(snapshot)
+        self.assertEqual(snapshot["materials"]["sota/r4-body.md"]["sha256"],
+                         hashlib.sha256(body_text.encode("utf-8")).hexdigest())
+        self.assertEqual(snapshot["materials"]["sota/r4-evidence.md"]["sha256"],
+                         hashlib.sha256(evidence_text.encode("utf-8")).hexdigest())
+        self.assertEqual(snapshot["materials"]["sota/r4-brief.md"]["sha256"],
+                         hashlib.sha256(brief_text.encode("utf-8")).hexdigest())
+        # 去掉 32 KiB 之后的唯一 clause 与尾行：该席位不得被绑定为已完整内联
+        truncated_prompt = ("核对第四轮长稿\n" + body_text.split("UNIQUE_CLAUSE_AFTER_32K")[0]
+                            + "\n" + evidence_text + "\n" + brief_text)
+        worker.record_dispatch_material_snapshot(
+            self.wd, self.topic, "r4", "long-run", ("runs", "r4-1"), "verifier", truncated_prompt)
+        truncated = worker.load_material_snapshot(
+            self.topic, "r4", run_id="long-run", archive_root=("runs", "r4-1"), seat_id="verifier")
+        self.assertIsNotNone(truncated)
+        self.assertNotIn("sota/r4-body.md", truncated["materials"])
+
     def test_ordinary_objections_ledger_not_touched(self):
         # 普通核验异议账本仍按原路径与职责维护
         w = worker.Worker.__new__(worker.Worker)

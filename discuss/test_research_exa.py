@@ -2086,6 +2086,32 @@ class FetchAndSnapshotTest(ResearchBase):
         self.assertNotIn("另一行不应进入终审", source)
         self.assertIn("获取方式：direct", source)
 
+    def test_host_fetched_pdf_snapshot_header_layout_echoes_metadata_and_line_numbers(self):
+        wd = self.fresh_wd("pdf-snapshot")
+        header = ("# 来源快照：示例规范官方 PDF（宿主补取）\n\n"
+                  "原始 URL：https://docs.example.org/spec-v2.pdf\n"
+                  "实际来源：https://docs.example.org/spec-v2.pdf\n"
+                  "标题和版本：示例规范 v2（2026-12-01）\n"
+                  "取得时间（UTC）：2027-01-01T00:00:00.000Z\n"
+                  "获取方式：WebFetch + pdftotext（宿主补取）\n"
+                  "页数或可见范围：共 12 页，提取全文\n"
+                  "截断状态：未截断\n\n")
+        content = header + "第 3 条 核心控制要求。\n第 4 条 例外与适用范围。\n尾行不应被引用。\n"
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        worker.safe_write(wd, "sota", "sources", digest + ".md", data=content)
+        # 标题 1 行 + 空行 + 7 行元数据后空行，正文从第 11 行开始
+        self.assertEqual(content.splitlines()[10], "第 3 条 核心控制要求。")
+        excerpts = worker.research_snapshot_excerpts(wd, f"sota/sources/{digest}.md:11")
+        for needle in ("原始 URL：https://docs.example.org/spec-v2.pdf",
+                       "实际来源：https://docs.example.org/spec-v2.pdf",
+                       "标题和版本：示例规范 v2（2026-12-01）",
+                       "取得时间（UTC）：2027-01-01T00:00:00.000Z",
+                       "获取方式：WebFetch + pdftotext（宿主补取）",
+                       "页数或可见范围：共 12 页，提取全文", "截断状态：未截断",
+                       "11: 第 3 条 核心控制要求。"):
+            self.assertIn(needle, excerpts)
+        self.assertNotIn("尾行不应被引用", excerpts)
+
     def test_research_direct_fetch_short_html_and_long_chinese_via_local_https(self):
         if not shutil.which("openssl"):
             return
