@@ -26,6 +26,9 @@ const start = { action: 'opened', repository, issue: { number } };
 const close = { action: 'closed', repository, pull_request: { number: prNumber, merged: true, base: { ref: 'main' } } };
 const label = { name: 'tri-agent:start' };
 const liteLabel = { name: 'tri-agent:lite' };
+// 测试镜像构建时主干尚未换锁，派发用例应显式控制预检状态。
+const matchedLock = () => ({ status: 0, stdout: '{"status":"MATCH"}' });
+
 function testConfig() {
   return {
     require_design_paths: ['.github/', 'scripts/ci/', 'discuss/', 'deploy/', 'src/db/', 'src/db.js'],
@@ -184,7 +187,7 @@ function fixture() {
     },
   };
   scenario.run = (event = start, eventName = event.issue ? 'issues' : 'pull_request_target', options = {}) => handleAutomation({
-    api, config, eventName, event, findPlan: () => scenario.plan, ...options,
+    api, config, eventName, event, findPlan: () => scenario.plan, runLockCheck: matchedLock, ...options,
   });
   scenario.api = api;
   scenario.enable = (step) => { config.automation[step].enabled = true; };
@@ -344,6 +347,96 @@ test('启动标签配置、Issue 标签结构与 require_design_paths 异常时 
     assert.equal(f.calls.length, 0);
     assert.equal(f.comments.size, 0);
   }
+});
+
+test('代码派发前预检：手动合并、自动合并与轻量通道按来源和锁状态去重，修锁后可重新接力', async () => {
+  for (const mode of ['manual', 'auto', 'lite']) {
+    const f = mode === 'auto' ? designFixture() : fixture();
+    const lite = mode === 'lite';
+    const source = lite ? number : prNumber;
+    if (lite) {
+      f.enable('issue_to_design');
+      f.issue.labels.push(liteLabel);
+    } else if (mode === 'manual') {
+      f.pr = pull('design');
+      f.plan = 'docs/plans/issue-131-demo.md';
+    }
+    const notices = [];
+    let runId = 100;
+    const alert = (kind, pr, sha, issue, options) => notifyAutomation({
+      api: f.api, kind, pr, sha, issue, ...options, runId: ++runId,
+      notifier: { send: async ({ content }) => notices.push(content) },
+    });
+    const run = (runLockCheck) => mode === 'auto'
+      ? f.merge({ runLockCheck, alert })
+      : f.run(lite ? start : close, undefined, { runLockCheck, alert });
+    const stale = (main, lock) => () => ({
+      status: 2,
+      stdout: JSON.stringify({ status: 'DEPENDENCY_MISMATCH', reason: 'lock_behind_main',
+        main_deps_hash: main.repeat(64), lock_deps_hash: lock.repeat(64) }),
+    });
+    for (const [main, lock] of [['a', 'b'], ['a', 'b'], ['c', 'b'], ['c', 'd']]) {
+      const result = await run(stale(main, lock));
+      assert.equal(result.outcome, 'skipped');
+      assert.match(result.message, /lock_behind_main/);
+    }
+    assert.equal(f.calls.length, 0);
+    const comments = f.comments.get(source).map((row) => row.body);
+    assert.ok(!comments.some((body) => body.startsWith('<!-- tri-agent-auto:design_merge_to_code')
+      || body.startsWith('<!-- tri-agent-auto:issue_to_design')));
+    const warnings = comments.filter((body) => body.startsWith('<!-- tri-agent-alert:builder_deps_lock_blocked:'));
+    assert.equal(warnings.length, 3);
+    assert.equal(notices.length, 3);
+    for (const text of [warnings[0], notices[0]]) {
+      assert.match(text, /lock_behind_main/);
+      assert.match(text, /test-image\.lock.*独立 PR/);
+      assert.match(text, /gh workflow run tri-agent-dev.yml --ref main -f action=implement_code -f issue_number=131/);
+      assert.equal(text.includes('-f skip_design=true'), lite);
+    }
+    let argv;
+    const ok = await run((...args) => { argv = args; return matchedLock(); });
+    assert.equal(ok.outcome, 'dispatched');
+    assert.deepEqual(argv.slice(0, 2), ['python3', ['scripts/ci/check-builder-test-lock.py', '--workdir', '.',
+      '--main-ref', 'HEAD', '--fingerprint-script', 'scripts/builder-test/fingerprint.py']]);
+    assert.match((await run(stale('a', 'b'))).message, /已登记/);
+    assert.equal(f.calls.length, 1);
+    if (mode === 'auto') assert.equal(f.merges.length, 1);
+  }
+});
+
+test('锁缺失、损坏、脚本异常或退出码与 MATCH 不一致时不登记、不派发，不泄露诊断正文', async () => {
+  for (const [runLockCheck, expected] of [
+    [() => ({ status: 3, stdout: '', stderr: '/private/secret' }), 'lock_unavailable'],
+    [() => ({ status: 3, stdout: '{"status":"LOCK_UNAVAILABLE","reason":"invalid_lockfile: /private/secret"}' }), 'invalid_lockfile'],
+    [() => ({ status: 0, stdout: '{"status":"DEPENDENCY_MISMATCH","main_deps_hash":"/private/secret"}' }), 'dependency_mismatch'],
+    [() => ({ status: 0, stdout: 'not JSON' }), 'preflight_error'],
+    [() => ({ status: 0, stdout: '{}' }), 'preflight_error'],
+    [() => ({ ...matchedLock(), status: 1 }), 'preflight_error'],
+    [() => ({ ...matchedLock(), error: new Error('/private/secret') }), 'preflight_error'],
+    [() => { throw new Error('/private/secret'); }, 'preflight_error'],
+  ]) {
+    const f = fixture();
+    f.enable('issue_to_design');
+    f.issue.labels.push(liteLabel);
+    const alert = (kind, pr, sha, issue, options) => notifyAutomation({
+      api: f.api, kind, pr, sha, issue, ...options, notifier: null,
+    });
+    const result = await f.run(start, 'issues', { runLockCheck, alert });
+    assert.equal(result.outcome, 'skipped');
+    assert.equal(f.calls.length, 0);
+    assert.equal(f.comments.get(number).length, 1);
+    const body = f.comments.get(number)[0].body;
+    assert.ok(body.includes('原因：`' + expected + '`'));
+    assert.doesNotMatch(result.message + body, /private|secret|tri-agent-auto:/);
+  }
+});
+
+test('普通设计派发不读取自测依赖锁', async () => {
+  const f = fixture();
+  f.enable('issue_to_design');
+  const runLockCheck = () => { throw new Error('设计阶段不应执行预检'); };
+  assert.equal((await f.run(start, 'issues', { runLockCheck })).outcome, 'dispatched');
+  assert.equal(f.calls[0].inputs.action, 'draft_design');
 });
 
 test('Design → Code 核对已合并方案、实际合并者及 head 双绿，已有代码 PR 或重放时跳过', async () => {
@@ -720,7 +813,7 @@ function designFixture() {
     return { merged: true, sha: mergeSha };
   };
   f.merge = (overrides = {}) => mergeApprovedDesign({
-    api: f.api, config: f.config, prNumber, sha: headSha, alert: async (...args) => f.alerts.push(args), ...overrides,
+    runLockCheck: matchedLock, api: f.api, config: f.config, prNumber, sha: headSha, alert: async (...args) => f.alerts.push(args), ...overrides,
   });
   return f;
 }

@@ -1,4 +1,5 @@
 // 三工具阶段自动接力。事件仅确定候选对象，写操作前再以 GitHub 当前记录核对。
+import { spawnSync } from 'node:child_process';
 import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
@@ -126,11 +127,44 @@ async function commentOnce(api, number, marker, message) {
   if (!await findBotReceipt(api, number, marker)) await api.commentIssue(number, `${marker}\n${message}`);
 }
 
+// 两个自动接力 Job 都只检出可信 main，浅克隆以 HEAD 作为主干基线。
+function builderLockFailure(runLockCheck = spawnSync) {
+  try {
+    const check = runLockCheck('python3', [
+      'scripts/ci/check-builder-test-lock.py', '--workdir', '.', '--main-ref', 'HEAD',
+      '--fingerprint-script', 'scripts/builder-test/fingerprint.py',
+    ], { encoding: 'utf8', timeout: 30000 });
+    if (check.error || check.signal) return { reason: 'preflight_error' };
+    // 缺少锁文件时 Python 可能在 git archive 阶段退出，仅向 stderr 写诊断。
+    if (check.status === 3 && !check.stdout?.trim()) return { reason: 'lock_unavailable' };
+    const result = JSON.parse(check.stdout);
+    if (check.status === 0 && result.status === 'MATCH') return null;
+    if (result.status === 'DEPENDENCY_MISMATCH' || result.status === 'LOCK_UNAVAILABLE') {
+      const reason = typeof result.reason === 'string' && /^([a-z_]{1,64})(?::|$)/.exec(result.reason)?.[1];
+      return { reason: reason || result.status.toLowerCase(), main: result.main_deps_hash, lock: result.lock_deps_hash };
+    }
+  } catch {
+    // 不转发子进程输出、异常正文或私有路径。
+  }
+  return { reason: 'preflight_error' };
+}
+
 // 源对象的工作流串行，先写入一次性登记再调用派发，避免请求响应丢失后重复启动。
 // 响应未知时由维护者查询 Actions 后从手动入口恢复。
-async function dispatchOnce(api, source, step, workflow, inputs, { effectiveBuilder = '' } = {}) {
+async function dispatchOnce(api, source, step, workflow, inputs, { effectiveBuilder = '', alert, runLockCheck } = {}) {
   const marker = `<!-- tri-agent-auto:${step} -->`;
   if (await findBotReceipt(api, source, marker)) return skipped('该来源已登记过自动接力');
+  if (inputs.action === 'implement_code') {
+    const failure = builderLockFailure(runLockCheck);
+    if (failure) {
+      const { reason, main, lock } = failure;
+      const hash = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value) ? value : '-';
+      await alert('builder_deps_lock_blocked', step === DESIGN_STEP ? source : null, '', Number(inputs.issue_number), {
+        stage: step, reason, dedupeKey: [step, reason, hash(main), hash(lock)].join(':'),
+      });
+      return skipped(`受控自测依赖锁预检未通过（reason=${reason}），未登记或派发代码任务`);
+    }
+  }
   const builderNote = effectiveBuilder ? `，builder=${effectiveBuilder}` : '';
   const receipt = await api.commentIssue(source, `${marker}\n已登记一次自动接力（${workflow}${builderNote}）。若 Actions 中查不到对应运行，请核实后使用手动入口续做。`);
   try {
@@ -250,7 +284,7 @@ async function hasGreenChecks(api, sha) {
   return ['ci', GATE_CONTEXT].every((context) => statuses?.find((row) => row.context === context)?.state === 'success');
 }
 
-async function dispatchDesign(api, pr, number, alert, handoffRule, config = null, { eventsFile = '' } = {}) {
+async function dispatchDesign(api, pr, number, alert, handoffRule, config = null, { eventsFile = '', runLockCheck } = {}) {
   try {
     if (await hasOpenPipelinePr(api, number, ['code'])) return skipped('Issue 已有打开的代码 PR');
     if (await latestMaintainerCommand(api, number, handoffRule.allowed_mergers, [MANUAL_CODE, RESUME_AUTO_CODE]) === MANUAL_CODE) {
@@ -263,7 +297,7 @@ async function dispatchDesign(api, pr, number, alert, handoffRule, config = null
     const res = await dispatchOnce(api, pr.number, DESIGN_STEP, 'tri-agent-dev.yml', {
       action: 'implement_code', issue_number: String(number),
       ...(overrideBuilder ? { builder: overrideBuilder } : {}),
-    }, { effectiveBuilder });
+    }, { effectiveBuilder, alert, runLockCheck });
     if (res.outcome === 'dispatched' && eventsFile) {
       appendEventBestEffort(eventsFile, {
         event: 'auto_handoff_dispatched',
@@ -444,7 +478,7 @@ export function mergeApprovedDesign(options) {
 
 export async function mergeApprovedPull({
   api, config, prNumber, sha, paused = false, alert = async () => {}, waitForRetry = wait, expectedPhase = null,
-  authorizationCommentId = null, eventsFile = process.env.TRI_AGENT_EVENTS_FILE ?? '',
+  authorizationCommentId = null, runLockCheck, eventsFile = process.env.TRI_AGENT_EVENTS_FILE ?? '',
 }) {
   if (paused || (config.automation?.[DESIGN_MERGE_STEP]?.enabled !== true && config.automation?.[CODE_MERGE_STEP]?.enabled !== true)) {
     return skipped('设计和代码自动合并未启用或自动接力已暂停');
@@ -476,7 +510,7 @@ export async function mergeApprovedPull({
   const finishMerge = async (mergedPr) => {
     if (!design) return finishCodeMerge(api, mergedPr, issueNumber, config, alert, { eventsFile });
     if (!await api.hasNormalFile(plan, mergedPr.merge_commit_sha)) return skipped('实际合并提交缺少登记的方案文件');
-    return dispatchDesign(api, mergedPr, issueNumber, alert, handoff, config, { eventsFile });
+    return dispatchDesign(api, mergedPr, issueNumber, alert, handoff, config, { eventsFile, runLockCheck });
   };
   if (pr.merged) {
     if (!isActionsBot(pr.merged_by) || !SHA.test(pr.merge_commit_sha || '')
@@ -565,7 +599,7 @@ export async function mergeApprovedPull({
 }
 
 export async function handleAutomation({
-  api, config, eventName, event, paused = false, findPlan = findPlanFile, cwd = process.cwd(), alert = async () => {},
+  api, config, eventName, event, paused = false, findPlan = findPlanFile, cwd = process.cwd(), runLockCheck, alert = async () => {},
   eventsFile = process.env.TRI_AGENT_EVENTS_FILE ?? '',
 }) {
   if (paused) return skipped('TRI_AGENT_AUTO_PAUSED=true，自动接力已暂停');
@@ -610,7 +644,7 @@ export async function handleAutomation({
       issue_number: String(number), action: hasLite ? 'implement_code' : 'draft_design',
       ...(hasLite ? { skip_design: 'true' } : {}),
       ...(overrideBuilder ? { builder: overrideBuilder } : {}),
-    }, { effectiveBuilder });
+    }, { effectiveBuilder, alert, runLockCheck });
     if (res.outcome === 'dispatched' && eventsFile) {
       appendEventBestEffort(eventsFile, {
         event: 'auto_handoff_dispatched',
@@ -694,7 +728,7 @@ export async function handleAutomation({
   }
   if (design) {
     if (!findPlan(number)) return skipped('main 尚无对应方案文件');
-    return dispatchDesign(api, pr, number, alert, designRule, config, { eventsFile });
+    return dispatchDesign(api, pr, number, alert, designRule, config, { eventsFile, runLockCheck });
   }
 
   const rules = deployRules(config);

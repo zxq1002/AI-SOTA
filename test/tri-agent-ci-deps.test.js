@@ -251,6 +251,7 @@ test('自测准入阻断与必测拦截通知：无 PushPlus 时仍评论、脱�
     notifier: null,
   });
   assert.equal(lockBlocked, true);
+  assert.ok(comments[3].startsWith('<!-- tri-agent-alert:builder_deps_lock_blocked:run-52260667305 -->\n'));
   assert.match(comments[3], /受控自测依赖锁与主干不一致，已中止启动 Builder.*（原因：`lock_behind_main`）/);
   assert.match(comments[3], /\.github\/test-image\.lock/);
   assert.match(comments[3], /actions\/runs\/52260667305/);

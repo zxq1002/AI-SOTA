@@ -88,6 +88,7 @@ export function reviewResumeStalledMarker(sha, reviewEpoch = '', retryCount = nu
 
 export async function notifyAutomation({
   api, kind, pr, sha, issue, phase = '', stage = '', runId = process.env.GITHUB_RUN_ID, mergeSha = '', reasonFile, reviewEpoch = '', retryCount = null, reason = '',
+  dedupeKey = '',
   notifier = createPushNotifier({ pushplus: {
     token: process.env.TRI_AGENT_PUSHPLUS_TOKEN, channel: process.env.TRI_AGENT_PUSHPLUS_CHANNEL,
   } }),
@@ -114,10 +115,18 @@ export async function notifyAutomation({
     : (kind === 'review_resume_exhausted' && head
       ? `${head}:${epochKey}`
       : (perRun && runKey ? `run-${runKey}` : head || issueKey));
+  const lockKey = kind === 'builder_deps_lock_blocked' && typeof dedupeKey === 'string'
+    && /^[a-z0-9_:-]{1,224}$/.test(dedupeKey) ? dedupeKey : '';
   const marker = (kind === 'review_resume_stalled' && head)
     ? reviewResumeStalledMarker(head, reviewEpoch, retryCount)
-    : `<!-- tri-agent-alert:${kind}:${fingerprint} -->`;
-  const [title, advice] = messages[kind];
+    : `<!-- tri-agent-alert:${kind}:${lockKey || fingerprint} -->`;
+  let [title, advice] = messages[kind];
+  if (lockKey && Number.isSafeInteger(Number(issue)) && Number(issue) > 0) {
+    title = '受控自测依赖锁预检未通过，已跳过代码自动派发';
+    const lite = stage === 'issue_to_design' ? ' -f skip_design=true' : '';
+    advice = '请检查主干预检脚本和 .github/test-image.lock。若锁缺失、损坏或过期，请将 main 的 test-image 构建候选通过独立 PR 更新到主干。'
+      + `确认锁校验通过后，手动重跑：\`gh workflow run tri-agent-dev.yml --ref main -f action=implement_code -f issue_number=${Number(issue)}${lite}\`。`;
+  }
   const safeReason = typeof reason === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(reason.trim()) ? reason.trim() : '';
   const reasonSuffix = (kind === 'builder_test_admission_failed' || kind === 'builder_deps_lock_blocked') && safeReason
     ? `（原因：\`${safeReason}\`）`
