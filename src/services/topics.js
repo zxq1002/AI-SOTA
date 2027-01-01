@@ -2700,6 +2700,7 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
     progress.activity = null;
     progress.waiting = null;
     progress.current = null;
+    delete progress.failed;
     if (Array.isArray(progress.stages)) {
       progress.stages = progress.stages.map((stage) => {
         if (!isPlainObject(stage) || !['r4', 'rev4', 'final', 'resume-r4'].includes(stage.key)) return stage;
@@ -2713,6 +2714,60 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
     }
     progress.updated_at = forIso;
     return JSON.stringify(progress);
+  }
+
+  const REVIEW_PROGRESS_ORDER = ['r1', 'draft', 'r2', 'rev2', 'r3', 'rev3', 'r4', 'rev4', 'final'];
+
+  function failedReviewProgress(raw, failedStage, forIso) {
+    if (!raw) return raw;
+    let progress;
+    try { progress = JSON.parse(raw); } catch { return raw; }
+    if (!isPlainObject(progress)) return raw;
+    progress.activity = null;
+    progress.waiting = null;
+    progress.current = null;
+    progress.failed = failedStage;
+    const failedIndex = REVIEW_PROGRESS_ORDER.indexOf(failedStage);
+    if (Array.isArray(progress.stages)) {
+      progress.stages = progress.stages.map((stage) => {
+        if (!isPlainObject(stage)) return stage;
+        if (stage.key === failedStage) {
+          const next = { ...stage, status: 'failed' };
+          delete next.summary;
+          return next;
+        }
+        const stageIndex = REVIEW_PROGRESS_ORDER.indexOf(stage.key);
+        if (failedIndex >= 0 && stageIndex > failedIndex && stage.status !== 'pending') {
+          const next = { ...stage, status: 'pending' };
+          delete next.summary;
+          return next;
+        }
+        return stage;
+      });
+    }
+    progress.updated_at = forIso;
+    return JSON.stringify(progress);
+  }
+
+  function failedR4Progress(raw, forIso) {
+    return failedReviewProgress(raw, 'r4', forIso);
+  }
+
+  // 普通 /fail 可以携带历史复审意见。只有本轮进度与复审阶段相符时才补偿丢失的 /report。
+  function canRestoreReviewFailure(topic, stage) {
+    let progress;
+    try { progress = JSON.parse(topic.progress || '{}'); } catch { return false; }
+    if (!isPlainObject(progress)) return false;
+    if ([progress.failed, progress.current].some((key) => key && key !== stage)) return false;
+    if (Array.isArray(progress.stages) && progress.stages.some((item) => isPlainObject(item)
+      && (item.key === stage ? item.status === 'pending'
+        : ['failed', 'running', 'waiting', 'paused'].includes(item.status)))) return false;
+
+    // 续修刚完成时 current 已清空，空转检查仍属于 resume-r4。
+    const latest = db.get(`SELECT stage FROM topic_events WHERE topic_id = :id AND id > :start
+      AND kind IN ('stage', 'error') AND stage IS NOT NULL AND stage <> ''
+      ORDER BY id DESC LIMIT 1`, { id: topic.id, start: latestStartEventId(topic.id) ?? 0 });
+    return latest?.stage !== 'resume-r4';
   }
 
   function fail(id, message, { generation, leaseToken, reviewFailure, r4Attempt, businessPayload } = {}) {
@@ -2751,8 +2806,20 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
           throw new UserError('任务所属维护代际已过期', 409);
         }
         const isValidation = isValidationTopic(cur.id, cur.public_id) || lease.is_validation === 1 || gateNow.mode === 'validation';
-        const res = transition(cur.id, ['discussing'], 'failed', { finished_at: now() }, '讨论中断，等待管理员处理');
-        if (message) event(cur.id, { kind: 'error', message, internal: true });
+        const failureStage = isPlainObject(reviewFailure) && (reviewFailure.stage === 'r4' || reviewFailure.stage === 'r3')
+          ? reviewFailure.stage : null;
+        const failedAt = now();
+        let failedProgress = null;
+        let errorStage = null;
+        if (failureStage && !reviewFailureFinalReview(reviewFailure) && canRestoreReviewFailure(cur, failureStage)) {
+          failedProgress = failedReviewProgress(cur.progress, failureStage, failedAt);
+          errorStage = failureStage;
+        }
+        const res = transition(cur.id, ['discussing'], 'failed', {
+          finished_at: failedAt,
+          ...(failedProgress !== null ? { progress: failedProgress } : {}),
+        }, '讨论中断，等待管理员处理');
+        if (message) event(cur.id, { kind: 'error', ...(errorStage ? { stage: errorStage } : {}), message, internal: true });
         reviewBlockedEvent(cur.id, reviewFailure);
         res.validation = isValidation;
         return res;
@@ -2936,8 +3003,10 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
         };
       }
 
-      const failed = transition(cur.id, ['discussing'], 'failed', { finished_at: now() }, '讨论中断，等待管理员处理');
-      if (message) event(cur.id, { kind: 'error', message, internal: true });
+      const failedAt = now();
+      const failedProgress = failedR4Progress(cur.progress, failedAt);
+      const failed = transition(cur.id, ['discussing'], 'failed', { finished_at: failedAt, progress: failedProgress }, '讨论中断，等待管理员处理');
+      if (message) event(cur.id, { kind: 'error', stage: 'r4', message, internal: true });
       reviewBlockedEvent(cur.id, reviewFailure, {
         sourceFinalReview: attemptSourceFinalReview(shell), fallbackStage: 'r4',
       });

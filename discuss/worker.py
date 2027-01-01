@@ -79,7 +79,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.26.1"
+VERSION = "1.26.2"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -15515,6 +15515,49 @@ def report_type_prompt(topic):
             "不改变现有轮次、席位、票源校验、通过门槛与终审规则。\n\n")
 
 
+_REVIEW_ISSUE_MAX = 240
+
+
+def _clean_issue_text(value):
+    if not isinstance(value, str):
+        return ""
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def _blocking_item_location(item):
+    location = _clean_issue_text(item.get("location"))
+    if location:
+        return location[:80]
+    role = item.get("materialRole", item.get("material_role"))
+    if not isinstance(role, str) or not role.strip():
+        return ""
+    start = item.get("startLine", item.get("start_line"))
+    end = item.get("endLine", item.get("end_line"))
+    if type(start) is not int or isinstance(start, bool) or start <= 0:
+        return ""
+    role = role.strip()[:40]
+    if type(end) is int and not isinstance(end, bool) and end >= start:
+        return f"{role}:{start}-{end}"
+    return f"{role}:{start}"
+
+
+def _compose_review_issue(main, location="", quote="", *, from_proposition=False):
+    main = _clean_issue_text(main)
+    if not main:
+        return ""
+    if location:
+        suffix = f"（{location[:80]}）"
+        room = max(1, _REVIEW_ISSUE_MAX - len(suffix))
+        return (main[:room] + suffix)[:_REVIEW_ISSUE_MAX]
+    if from_proposition and quote:
+        quote = _clean_issue_text(quote)
+        if quote:
+            suffix = f"；引文：{quote[:80]}"
+            room = max(1, _REVIEW_ISSUE_MAX - len(suffix))
+            return (main[:room] + suffix)[:_REVIEW_ISSUE_MAX]
+    return main[:_REVIEW_ISSUE_MAX]
+
+
 def review_failure_details(stage, verdict, result=None):
     """只把执行器核对过的字段用于后台展示与续做；不参与通过判定。"""
     if not verdict:
@@ -15533,9 +15576,37 @@ def review_failure_details(stage, verdict, result=None):
     if strong:
         blocking = (result or {}).get("blocking")
         for item in blocking if isinstance(blocking, list) else []:
-            if isinstance(item, dict) and isinstance(item.get("issue"), str):
-                location = item.get("location")
-                issues.append(f"{item['issue'][:180]}（{str(location)[:55]}）" if location else item["issue"][:180])
+            if not isinstance(item, dict):
+                continue
+            raw_issue = item.get("issue")
+            if isinstance(raw_issue, str) and raw_issue.strip():
+                text = _clean_issue_text(raw_issue)
+                raw_location = item.get("location")
+                if raw_location:
+                    text = f"{text[:180]}（{str(raw_location)[:55]}）"
+                else:
+                    text = text[:180]
+                issues.append(text[:_REVIEW_ISSUE_MAX])
+                if len(issues) >= 5:
+                    break
+                continue
+            proposition = _clean_issue_text(item.get("proposition"))
+            requirement = (_clean_issue_text(item.get("requirementSummary"))
+                           or _clean_issue_text(item.get("requirement_summary")))
+            quote = _clean_issue_text(item.get("quote"))
+            location = _blocking_item_location(item)
+            if proposition:
+                text = _compose_review_issue(proposition, location, quote, from_proposition=True)
+            elif requirement:
+                text = _compose_review_issue(requirement, location, quote)
+            elif quote:
+                text = _compose_review_issue(quote, location)
+            else:
+                continue
+            if text:
+                issues.append(text[:_REVIEW_ISSUE_MAX])
+            if len(issues) >= 5:
+                break
     return {"stage": stage, "approvingOrigins": count, "strongObjections": strong,
             "substantive": substantive, "issues": issues[:5]}
 
@@ -15948,6 +16019,17 @@ def build_prompt(wd, stage, topic=None, feedback=None, exa_research=False, site_
 补齐核验记录和 r4-body.md、r4-evidence.md、r4-brief.md 三份送审材料，在任务书说明复核重点；r4-body.md 优先保留能直接验证争议的完整段落，重复说明压缩为定位与摘要。保留完整路径:行号和一手来源定位，沿用 32 KiB 派发预算，决定放行的条件与关键异议证据必须可回查。
 将工作稿的相对路径写入阶段结果的 report_file。此阶段不能派发 Council、发起终审、修改表决或异议账本。完成后由调度器启动 r4。
 """
+        guidance = (topic or {}).get("resumeGuidance") or {}
+        final_review = guidance.get("finalReview")
+        if not (type(final_review) is int and final_review > 0):
+            body += (
+                f"\n本轮按最新第 4 轮阻塞续修（不是旧终审反馈）。读取最新 {rel}/sota/stages/r4.json 的 blocking 明细"
+                f"（含 proposition、quote、location），并读取最新 {rel}/review-r4/verdict.json 的强席位阻塞与普通异议，"
+                "以及最新 runs/r4-<序号>/ 对应席位原文；若目录中存在历史 sota/final-review/，仅作背景对照，"
+                "不得替代最新 r4 阻塞项。\n"
+                "在 r4-brief.md 逐项记录每条阻塞项与普通异议的反馈要点、实际修订、稿件位置（路径:行号）与证据定位。\n"
+                "管理员续做说明仅作本次修订的补充约束，不能替代权威阻塞产物（sota/stages/r4.json、review-r4/verdict.json 与席位原文）。\n"
+            )
     elif stage in ("r2", "r3", "r4"):
         decision_scope = (
             "只有会改变方向、评级、投入顺位、建设时机、关键证据或生产资格的问题进入表决；须给出位置、依据及决策影响。实施细节单列专项建议。"
@@ -16197,9 +16279,65 @@ class QuotaExhaustedError(RuntimeError):
 
 
 class FinalCouncilRequired(RuntimeError):
-    def __init__(self, seq):
+    def __init__(self, seq, *, verdict=None, reasons=None, rejected_ids=None, review_file=None):
         self.seq = seq
+        self.verdict = verdict if isinstance(verdict, str) else None
+        self.reasons = [r for r in (reasons or []) if isinstance(r, str)]
+        self.rejected_ids = [r for r in (rejected_ids or []) if isinstance(r, str)]
+        self.review_file = review_file if isinstance(review_file, str) else None
         super().__init__(f"终审第 {seq} 次明确要求全员复审。管理员重新排队后将先按终审反馈修订，再从第 4 轮复核。")
+
+
+def _final_council_metadata(review):
+    review = review if isinstance(review, dict) else {}
+    reasons = []
+    raw_reasons = review.get("reasons")
+    if isinstance(raw_reasons, list):
+        for reason in raw_reasons[:10]:
+            text = _clean_issue_text(reason)[:240]
+            if text:
+                reasons.append(text)
+    rejected = []
+    verdicts = review.get("objection_verdicts")
+    if isinstance(verdicts, dict):
+        for oid, decision in verdicts.items():
+            if decision == "REJECT" and isinstance(oid, str) and oid.strip():
+                rejected.append(oid.strip()[:128])
+                if len(rejected) >= 20:
+                    break
+    display = review.get("display")
+    if not isinstance(display, str) or not display.strip():
+        display = f"sota/final-review/{review.get('seq')}"
+    verdict = review.get("verdict")
+    return {"verdict": verdict if isinstance(verdict, str) else None,
+            "reasons": reasons, "rejectedIds": rejected,
+            "reviewFile": f"{display.strip().rstrip('/')}/review.md"}
+
+
+def format_final_council_review_failure(exc):
+    """复用既有 reviewFailure.issues 通道输出 3–5 条终审结构化摘要（单条 <=240 字）。"""
+    seq = exc.seq
+    verdict = _clean_issue_text(exc.verdict or "")[:40] or "未记录"
+    reasons = [text for text in (_clean_issue_text(r)[:240] for r in (exc.reasons or [])) if text]
+    if reasons:
+        issues = [f"终审表决 {verdict}：{reasons[0]}"[:240]]
+    else:
+        issues = [f"终审表决 {verdict}：按终审第 {seq} 次反馈修订后全员复审"[:240]]
+    rejected = [str(oid).strip() for oid in (exc.rejected_ids or []) if isinstance(oid, str) and str(oid).strip()]
+    reserved = 3 + (1 if rejected else 0)
+    for reason in reasons[1:]:
+        if len(issues) >= 5 - (reserved - 1):
+            break
+        issues.append(f"终审原因：{reason}"[:240])
+    if rejected:
+        shown = [oid[:12] for oid in rejected[:8]]
+        suffix = f" 等共 {len(rejected)} 项" if len(rejected) > len(shown) else ""
+        issues.append(f"驳回的第三方核验异议（{len(rejected)}）：{'、'.join(shown)}{suffix}"[:240])
+    review_file = exc.review_file if isinstance(exc.review_file, str) and exc.review_file.strip() \
+        else f"sota/final-review/{seq}/review.md"
+    issues.append(f"终审意见展示副本：{review_file}"[:240])
+    issues.append(f"按终审第 {seq} 次反馈修订后全员复审"[:240])
+    return {"stage": "r4", "source": "final-review", "substantive": True, "issues": issues[:5]}
 
 
 def prune_logs(root, reserve=0):
@@ -16820,6 +16958,8 @@ class Worker:
         self.host_effort = ""
         self.host_model_source = "deployment_default" if default else "cli_default"
         self.final_council = None
+        self.final_council_consumed = None
+        self.has_final_council_history = False
         self.final_feedback = None  # 上一次终审未通过时交给定稿阶段的意见：{"verdict", "review_file"}
         self.final_review_ok = None  # 本议题已通过的终审结果（私有派生结果），上传前核对终稿摘要
         self.model_config = None
@@ -21010,7 +21150,9 @@ class Worker:
                             stage="final", internal=True)
             review = self.final_review(wd, result)
             if review["requires_council"] == "true":
-                raise FinalCouncilRequired(review["seq"])
+                meta = _final_council_metadata(review)
+                raise FinalCouncilRequired(review["seq"], verdict=meta["verdict"], reasons=meta["reasons"],
+                                           rejected_ids=meta["rejectedIds"], review_file=meta["reviewFile"])
             if review["passed"]:
                 self.final_review_ok = review
                 summary = str(result.get("summary") or "").strip()[:400]
@@ -21287,7 +21429,8 @@ class Worker:
         if not final.strip():
             raise RuntimeError(f"终稿为空：{result.get('report_file')}，不能发起终审")
         # 同一份文本用于正文字数、终审材料与摘要校验，局部文审和退修稿也按实送内容计数。
-        recovery_record, recovery_base = load_report_snapshot(self.topic, "r4") if getattr(self, "final_council", None) else (None, None)
+        recovery_record, recovery_base = load_report_snapshot(self.topic, "r4") if (
+            getattr(self, "final_council", None) or getattr(self, "has_final_council_history", False)) else (None, None)
         recovered_r4 = latest == "r4" and recovery_record is not None
         if recovered_r4:
             delta = difflib.unified_diff(recovery_base.splitlines(), final.splitlines(),
@@ -21975,6 +22118,103 @@ class Worker:
             log(f"第四轮自动续修提交结果未知，保留私有待提交记录：HTTP {exc.status}")
             return None, False
 
+    def _blocked_replay_path(self):
+        key = hashlib.sha256(_topic_key(self.topic or {}).encode("utf-8")).hexdigest()
+        return _private_state_dir("blocked-replay") / f"{key}.json"
+
+    def _load_blocked_replay(self):
+        try:
+            data = _read_private_json(self._blocked_replay_path())
+        except FileNotFoundError:
+            return None
+        except Exception as exc:  # noqa: BLE001
+            log(f"读取第四轮门禁待重放记录失败：{type(exc).__name__}")
+            return None
+        if isinstance(data, dict) and data.get("version") == 1:
+            return data
+        return None
+
+    def _save_blocked_replay(self, record):
+        _write_private_json_atomic(self._blocked_replay_path(), record)
+
+    def _clear_blocked_replay(self):
+        try:
+            self._blocked_replay_path().unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    def _blocked_replay_matches(self, record, t, guidance):
+        if not isinstance(record, dict) or not isinstance(t, dict):
+            return False
+        guidance = guidance if isinstance(guidance, dict) else {}
+        queued_at = t.get("queuedAt")
+        if not isinstance(queued_at, str) or not queued_at.strip():
+            return False
+        return (record.get("topicKey") == _topic_key(t)
+                and record.get("publicId") == t.get("publicId")
+                and record.get("queuedAt") == queued_at
+                and record.get("guidanceId") == guidance.get("id"))
+
+    def _replay_invalidation_stages(self, record):
+        raw = record.get("invalidateStages") if isinstance(record, dict) else None
+        if not isinstance(raw, list) or not raw:
+            return None
+        valid = {key for key, _, _ in STAGES}
+        stages = {name for name in raw if isinstance(name, str) and name in valid}
+        if len(stages) != len(raw):
+            return None
+        return stages
+
+    def _apply_replay_invalidation(self, t, record):
+        stages = self._replay_invalidation_stages(record)
+        if not stages:
+            raise RuntimeError("第四轮门禁待重放记录的阶段失效清单无效")
+        merged = self.invalid | stages
+        if merged != self.invalid:
+            save_invalid_stages(t, merged)
+            self.invalid = merged
+        quorum = {k: v for k, v in self.quorum.items() if k not in stages}
+        if quorum != self.quorum:
+            save_review_quorum(t, quorum)
+            self.quorum = quorum
+
+    def _submit_blocked_replay(self, t, wd, record, *, persisted=True):
+        """幂等补齐复审门禁失效并重报冻结载荷；成功/404 清理，409/5xx 保留保存供同队列重领。"""
+        try:
+            self._apply_replay_invalidation(t, record)
+        except Exception as exc:  # noqa: BLE001 — 失效未补齐时保留记录等待重领
+            log(f"补齐第四轮门禁待重放失效失败：{type(exc).__name__}")
+            return
+        stage = record.get("stage")
+        message = record.get("message") if isinstance(record.get("message"), str) else ""
+        review_failure = record.get("reviewFailure")
+        terminal_extra = record.get("terminalExtra") if isinstance(record.get("terminalExtra"), dict) else {}
+        self.stage = stage
+        force_r4 = bool(record.get("forceR4")) or stage == "r4"
+        self.report("error", message[:1500], stage=stage, internal=True,
+                    progress=self.progress(wd, failed=stage, force_r4=force_r4))
+        body = {"message": message[:2000], "reviewFailure": review_failure,
+                "generation": self.generation, "leaseToken": self.lease_token, **terminal_extra}
+        try:
+            api_retry("POST", f"/internal/worker/topics/{t['id']}/fail", body)
+        except ApiError as exc:
+            if exc.status == 404:
+                if persisted:
+                    self._clear_blocked_replay()
+                self._consume_cycle_extra(terminal_extra)
+                return
+            if exc.status == 409:
+                log("第四轮门禁失败重报被站点拒绝（409），保留私有记录等待同队列重领")
+                return
+            log(f"第四轮门禁失败重报结果未知，保留私有记录：HTTP {exc.status}")
+            return
+        except Exception as exc:  # noqa: BLE001 — 网络等未知结果保留待重放
+            log(f"第四轮门禁失败重报结果未知，保留私有记录：{type(exc).__name__}")
+            return
+        if persisted:
+            self._clear_blocked_replay()
+        self._consume_cycle_extra(terminal_extra)
+
     def _prepare_blocked_cycle_result(self, wd, last, verdict):
         if not (getattr(self, "r4_cycle", None) and last == "r4" and not getattr(self, "_r4_cycle_reported", None)):
             return None
@@ -22128,9 +22368,12 @@ class Worker:
                         stage=stage, internal=True)
 
     def progress(self, wd, **kw):
+        force_r4 = kw.pop("force_r4", None)
+        if force_r4 is None:
+            force_r4 = self.final_council is not None or bool(getattr(self, "has_final_council_history", False))
         progress = progress_snapshot(wd, invalid=self.invalid, quorum=self.quorum, final_reviewed=self.final_review_ok is not None,
                                      compat=self.trusted_verdicts is not None, trusted=self.trusted_verdicts,
-                                     force_r4=self.final_council is not None, **kw)
+                                     force_r4=bool(force_r4), **kw)
         activity = self.activity_snapshot()
         if activity and kw.get("current") == activity["stage"]:
             progress["activity"] = {k: activity[k] for k in ("started_at", "last_activity_at", "elapsed_sec")}
@@ -22162,7 +22405,8 @@ class Worker:
             if self.trusted_verdicts is not None:
                 self.clear_council_checkpoints(affected)
             keep_objections = getattr(self, "preserve_strategy_objections", False) or (
-                stage == "r4" and (self.final_council or resolve_report_type(self.topic) == "strategy")
+                stage == "r4" and (self.final_council or getattr(self, "has_final_council_history", False)
+                                   or resolve_report_type(self.topic) == "strategy")
             )
             if not keep_objections:
                 self.clear_objections_for_stages(wd, affected)
@@ -22272,12 +22516,20 @@ class Worker:
                         self.report("error", "定稿阶段判定不满足通过门槛（passed 不为 true），不发起终审", stage=stage, internal=True,
                                     progress=self.progress(wd, failed=stage))
                         raise RuntimeError("定稿阶段判定不满足通过门槛，不能标记讨论完成")
+                    if stage == "r4":
+                        # 组合摘要基线属于本轮 r4 采纳状态：先成功持久化再清除失效标记，避免旧基线继续生效
+                        if self._save_r4_material_baseline(wd, strict=True) is None:
+                            raise RuntimeError("记录第四轮送审材料基线失败")
                     self.invalid.discard(stage)
+                    invalid_saved = True
                     try:
                         # 终审在终稿上传成功前始终保留失效标记：上传前出现残留进程或执行器重启时，重新排队会重跑终审
                         save_invalid_stages(self.topic, self.invalid | {"final"})
                     except (OSError, RuntimeError) as e:  # 清除失败只会导致之后多重跑一次
+                        invalid_saved = False
                         log(f"更新失效阶段记录失败：{e}")
+                    if invalid_saved and stage == "r4":
+                        self._consume_final_council_after_r4()
                     summary = str(result.get("summary") or "").strip()[:400]
                     if stage == "final":
                         # 定稿阶段只写出待审终稿：终审通过、上传前不显示为完成
@@ -22337,44 +22589,207 @@ class Worker:
         record = save_report_snapshot(self.topic, "final-council", "final.md", final)
         if record["sha256"] != review["identity"]["final"]:
             raise RuntimeError("需全员复审的终稿与私有终审摘要不符")
-        pending = {"seq": review["seq"], "queuedAt": queued_at, "sha256": record["sha256"], "prepared": False}
+        meta = _final_council_metadata(review)
+        pending = {"seq": review["seq"], "queuedAt": queued_at, "sha256": record["sha256"],
+                   "prepared": False, "consumed": False, **meta}
         path = self.final_council_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        _write_private_json(path, pending)
+        _private_state_dir("final-council")
+        _write_private_json_atomic(path, pending)
+        self.has_final_council_history = True
         return pending
 
+    def _legacy_final_council_already_consumed(self, record, guidance):
+        current = (self.topic or {}).get("queuedAt")
+        review = guidance.get("review") if isinstance(guidance, dict) else None
+        resume_queued = record.get("resumeQueuedAt")
+        return (record.get("prepared") is True
+                and isinstance(resume_queued, str) and bool(resume_queued.strip())
+                and resume_queued != current
+                and isinstance(review, dict) and bool(review)
+                and review.get("source") != "final-review")
+
     def load_final_council(self, wd, guidance):
+        guidance = guidance if isinstance(guidance, dict) else {}
         try:
-            return json.loads(self.final_council_path().read_text(encoding="utf-8"))
+            record = _read_private_json(self.final_council_path())
         except FileNotFoundError:
-            pass
+            record = None
+        if record is not None and not isinstance(record, dict):
+            raise RuntimeError("私有终审记录格式错误")
+        if isinstance(record, dict):
+            if not isinstance(record.get("consumed"), bool):
+                if self._legacy_final_council_already_consumed(record, guidance):
+                    updated = {**record, "consumed": True, "consumedAt": now_iso(),
+                               "consumedQueuedAt": record.get("resumeQueuedAt")}
+                    _private_state_dir("final-council")
+                    _write_private_json_atomic(self.final_council_path(), updated)
+                    record = updated
+                else:
+                    record = {**record, "consumed": False}
+            if record.get("consumed") is False:
+                self.has_final_council_history = True
+                return record
+            self.has_final_council_history = True
+            self.final_council_consumed = record
+            seq = record.get("seq")
+            floor = seq if type(seq) is int and not isinstance(seq, bool) and seq > 0 else 0
+            return self._restore_final_council_from_private(wd, guidance, floor)
+        return self._restore_final_council_from_private(wd, guidance, 0)
+
+    def _restore_final_council_from_private(self, wd, guidance, consumed_floor):
         previous = guidance.get("previousFinalQueuedAt")
-        current = self.topic.get("queuedAt")
+        current = (self.topic or {}).get("queuedAt")
         if not current:
             return None
         # 恢复本次队列已落盘的终审，或上次队列中仅因 REJECT 被旧版判无效的终审。
         private = STATE_DIR / "final-review" / wd.name
-        attempts = [p for p in private.glob("*.json") if p.stem.isdecimal()]
+        attempts = [p for p in private.glob("*.json")
+                    if p.stem.isdecimal() and int(p.stem) > consumed_floor]
         if not attempts:
             return None
-        review = json.loads(max(attempts, key=lambda p: int(p.stem)).read_text(encoding="utf-8"))
-        if (review.get("topic") != self.topic.get("publicId") or review.get("passed")
-                or review.get("requires_council") != "true" or not review.get("started_at")):
+        path = max(attempts, key=lambda p: int(p.stem))
+        seq = int(path.stem)
+        try:
+            review = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
             return None
-        started = datetime.fromisoformat(review["started_at"])
-        if started >= datetime.fromisoformat(current):
-            origin = current
-        elif previous and started >= datetime.fromisoformat(previous):
-            origin = previous
-        else:
+        if not isinstance(review, dict):
             return None
-        legacy_reject = (origin == previous and review.get("exit_code") == 0 and not review.get("timed_out")
-                         and len(review.get("reasons") or []) == 1
+        if (review.get("seq") != seq or review.get("topic") != self.topic.get("publicId")
+                or review.get("passed") or review.get("requires_council") != "true"
+                or not review.get("started_at")):
+            return None
+        try:
+            started = datetime.fromisoformat(review["started_at"])
+            if started >= datetime.fromisoformat(current):
+                origin = current
+            elif previous and started >= datetime.fromisoformat(previous):
+                origin = previous
+            else:
+                return None
+        except (TypeError, ValueError):
+            return None
+        legacy_reject = (consumed_floor == 0 and origin == previous
+                         and review.get("exit_code") == 0 and not review.get("timed_out")
+                         and isinstance(review.get("reasons"), list)
+                         and len(review["reasons"]) == 1
+                         and isinstance(review["reasons"][0], str)
                          and review["reasons"][0].startswith("终审判定驳回第三方核验异议处置（REJECT）"))
-        if not (review.get("valid") or legacy_reject):
+        if review.get("valid") is not True and not legacy_reject:
             return None
-        final = safe_read(wd, "sota", "final-review", str(review["seq"]), "final.md", errors="strict")
+        final_display = f"sota/final-review/{seq}/final.md"
+        try:
+            final = safe_read(wd, "sota", "final-review", str(seq), "final.md", errors="strict")
+        except (OSError, RuntimeError) as exc:
+            raise RuntimeError(
+                f"第 {seq} 次终审明确要求全员复审，但终稿展示副本缺失或不可读：{final_display}") from exc
+        identity = review.get("identity") if isinstance(review.get("identity"), dict) else {}
+        expected = identity.get("final")
+        if not isinstance(expected, str) or hashlib.sha256(final.encode("utf-8")).hexdigest() != expected:
+            raise RuntimeError(
+                f"第 {seq} 次终审明确要求全员复审，但终稿展示副本与本轮摘要不符：{final_display}")
+        self.final_council_consumed = None
         return self.save_final_council(review, final, origin)
+
+    def _final_council_required(self, wd, record):
+        seq = record.get("seq")
+        if any(key not in record or record.get(key) is None
+               for key in ("verdict", "reasons", "rejectedIds", "reviewFile")):
+            try:
+                raw_review = json.loads((STATE_DIR / "final-review" / wd.name / f"{seq}.json").read_text(encoding="utf-8"))
+            except Exception:
+                raw_review = None
+            if isinstance(raw_review, dict):
+                derived = _final_council_metadata(raw_review)
+                for key in ("verdict", "reasons", "rejectedIds", "reviewFile"):
+                    if key not in record or record.get(key) is None:
+                        record[key] = derived[key]
+        return FinalCouncilRequired(seq, verdict=record.get("verdict"), reasons=record.get("reasons"),
+                                    rejected_ids=record.get("rejectedIds"), review_file=record.get("reviewFile"))
+
+    def _consume_final_council_after_r4(self):
+        record = getattr(self, "final_council", None)
+        if not isinstance(record, dict):
+            return
+        if record.get("consumed") is True:
+            self.final_council = None
+            return
+        queued_at = (self.topic or {}).get("queuedAt")
+        if not (isinstance(queued_at, str) and queued_at.strip()):
+            queued_at = record.get("resumeQueuedAt") or record.get("queuedAt")
+        updated = dict(record)
+        updated.update(consumed=True, consumedAt=now_iso(), consumedQueuedAt=queued_at)
+        _write_private_json_atomic(self.final_council_path(), updated)
+        self.final_council_consumed = updated
+        self.final_council = None
+        self.has_final_council_history = True
+
+    def _r4_resume_materials_path(self):
+        return _private_state_path("r4-resume-materials", self.topic or {})
+
+    def _r4_material_digests(self, wd):
+        rev3 = load_result(wd, "rev3") or {}
+        report = rev3.get("report_file") if isinstance(rev3, dict) else None
+        entries = (("report", report), ("body", "sota/r4-body.md"), ("evidence", "sota/r4-evidence.md"))
+        digests = {}
+        for key, rel in entries:
+            digest = None
+            if isinstance(rel, str) and rel.strip():
+                try:
+                    digest = _sha256_text(safe_read(wd, *split_rel(rel), errors="strict"))
+                except Exception:
+                    digest = None
+            digests[key] = digest
+        return digests
+
+    def _load_r4_material_baseline(self):
+        try:
+            data = _read_private_json(self._r4_resume_materials_path())
+        except Exception:
+            return None
+        if (not isinstance(data, dict) or data.get("version") != 1
+                or data.get("topicKey") != _topic_key(self.topic or {})
+                or not isinstance(data.get("digests"), dict)):
+            return None
+        digests = {}
+        for key in ("report", "body", "evidence"):
+            value = data["digests"].get(key)
+            if value is not None and not (isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)):
+                return None
+            digests[key] = value
+        return {"version": 1, "topicKey": data.get("topicKey"), "digests": digests,
+                "guidanceId": data.get("guidanceId"),
+                "queuedAt": data.get("queuedAt") if isinstance(data.get("queuedAt"), str) else None,
+                "recordedAt": data.get("recordedAt")}
+
+    def _save_r4_material_baseline(self, wd, guidance_id=None, *, strict=False):
+        try:
+            rev3 = load_result(wd, "rev3") or {}
+            report = rev3.get("report_file") if isinstance(rev3, dict) else None
+            guidance = (self.topic or {}).get("resumeGuidance")
+            guidance = guidance if isinstance(guidance, dict) else {}
+            if type(guidance_id) is not int or isinstance(guidance_id, bool):
+                guidance_id = guidance.get("id")
+            queued_at = (self.topic or {}).get("queuedAt")
+            data = {"version": 1, "topicKey": _topic_key(self.topic or {}),
+                    "reportFile": report if isinstance(report, str) else None,
+                    "digests": self._r4_material_digests(wd),
+                    "guidanceId": guidance_id if type(guidance_id) is int and not isinstance(guidance_id, bool) else None,
+                    "queuedAt": queued_at if isinstance(queued_at, str) and queued_at.strip() else None,
+                    "recordedAt": now_iso()}
+            _write_private_json_atomic(self._r4_resume_materials_path(), data)
+            return data
+        except Exception as exc:
+            log(f"记录第四轮送审材料基线失败：{type(exc).__name__}")
+            if strict:
+                raise RuntimeError(f"记录第四轮送审材料基线失败：{type(exc).__name__}") from exc
+            return None
+
+    def _clear_r4_material_baseline(self):
+        try:
+            self._r4_resume_materials_path().unlink(missing_ok=True)
+        except Exception:
+            pass
 
     def _r4_resume_sidecar(self, marker):
         return marker.with_name(marker.name[:-5] + ".execution.json") if marker.name.endswith(".json") else marker.with_suffix(".execution.json")
@@ -22472,8 +22887,22 @@ class Worker:
                 raise RuntimeError("全员复审所需的私有终稿或终审记录无法验证")
             safe_write(wd, "sota", "final-review", seq, "final.md", data=final)
             safe_write(wd, "sota", "final-review", seq, "review.md", data=review["message"])
+        baseline = self._load_r4_material_baseline()
+        if baseline is None:
+            baseline = self._save_r4_material_baseline(wd, guidance_id=guidance.get("id"))
+            if baseline is None:
+                baseline = {"version": 1, "topicKey": _topic_key(self.topic or {}),
+                            "digests": self._r4_material_digests(wd)}
         try:
             self.run_stage(wd, RESUME_REVISION)
+            baseline_digests = baseline.get("digests") if isinstance(baseline, dict) else {}
+            if (isinstance(baseline_digests, dict)
+                    and all(isinstance(baseline_digests.get(key), str)
+                            and re.fullmatch(r"[0-9a-f]{64}", baseline_digests.get(key))
+                            for key in ("report", "body", "evidence"))):
+                current = self._r4_material_digests(wd)
+                if all(current.get(key) == baseline_digests.get(key) for key in ("report", "body", "evidence")):
+                    raise RuntimeError("送审材料未变化，不能重复复审")
         except RuntimeError as exc:
             self.report("error", str(exc)[:1500], stage=RESUME_REVISION, internal=True,
                         progress=self.progress(wd, failed=RESUME_REVISION))
@@ -22522,6 +22951,8 @@ class Worker:
         self.lease_token = lease_token if lease_token is not None else (t.get("leaseToken") if isinstance(t, dict) else None)
         self.stage, self.invalid, self.quorum = None, set(), {}
         self.final_feedback, self.final_review_ok, self.final_council = None, None, None
+        self.final_council_consumed = None
+        self.has_final_council_history = False
         self.r4_cycle = r4_cycle_identity(t if isinstance(t, dict) else {})
         self._blocker_presync_failed = False
         self._r4_cycle_reported = None
@@ -22574,18 +23005,33 @@ class Worker:
                     return
                 if isinstance(t.get("autoR4"), dict):
                     self._clear_r4_pending()
-            strategy = resolve_report_type(t) == "strategy"
             guidance = t.get("resumeGuidance")
+            blocked_replay = self._load_blocked_replay()
+            if blocked_replay is not None:
+                if self._blocked_replay_matches(blocked_replay, t, guidance):
+                    self._submit_blocked_replay(t, wd, blocked_replay)
+                    return
+                self._clear_blocked_replay()
+            strategy = resolve_report_type(t) == "strategy"
             from_final = ((guidance or {}).get("review") or {}).get("source") == "final-review"
-            if from_final:
-                self.stage = RESUME_REVISION
             self.final_council = self.load_final_council(wd, guidance or {})
-            if from_final and not self.final_council:
-                raise RuntimeError("无法核验要求全员复审的私有终审记录")
+            if from_final:
+                if self.final_council:
+                    self.stage = RESUME_REVISION
+                else:
+                    consumed = getattr(self, "final_council_consumed", None)
+                    queued_at = t.get("queuedAt")
+                    if not (isinstance(consumed, dict) and consumed.get("consumed") is True
+                            and isinstance(queued_at, str) and queued_at.strip()
+                            and consumed.get("consumedQueuedAt") == queued_at
+                            and stage_done(wd, "r4", self.invalid)
+                            and "r4" in self.quorum):
+                        raise RuntimeError("无法核验要求全员复审的私有终审记录")
+                    self.stage = None
             if self.final_council:
                 if t.get("queuedAt") == self.final_council["queuedAt"]:
                     self.stage = "final"
-                    raise FinalCouncilRequired(self.final_council["seq"])
+                    raise self._final_council_required(wd, self.final_council)
                 if not self.final_council["prepared"]:
                     self.invalid |= stages_from("r4")
                     save_invalid_stages(t, self.invalid)
@@ -22613,7 +23059,7 @@ class Worker:
             self.report("info", f"讨论目录：{rel}", internal=True, workdir=rel, progress=self.progress(wd))
             # 记录本次讨论实际使用的讨论组项目版本，便于追溯规约与脚本
             self.report("info", f"讨论组项目版本：{describe_discussion_version(self.discussion_version())}", internal=True)
-            force_r4 = self.final_council is not None
+            force_r4 = self.final_council is not None or self.has_final_council_history
             if guidance:
                 # 说明只进入本次续做的第一个实际阶段，重启后仍以同一重排记录为准。
                 skipped = skipped_stages(wd, self.invalid, self.quorum, compat=self.trusted_verdicts is not None,
@@ -22687,12 +23133,35 @@ class Worker:
                                 self._consume_cycle_extra(extra)
                                 self._submit_r4_pending(pending)
                                 return
-                        self.invalid |= stages_from(last)
-                        save_invalid_stages(t, self.invalid)
-                        self.quorum = {k: v for k, v in self.quorum.items() if k not in stages_from(last)}
-                        save_review_quorum(t, self.quorum)
-                        self.report("error", msg, stage=key, internal=True, progress=self.progress(wd, failed=key))
-                        raise RuntimeError(msg)
+                        self.stage = last
+                        if last == "r4":
+                            # 刷新属于阻断写前准备。失败时保留采纳现场，同队列重领后重试门禁。
+                            try:
+                                if self._save_r4_material_baseline(wd, strict=True) is None:
+                                    raise RuntimeError("记录第四轮送审材料基线失败")
+                            except RuntimeError as exc:
+                                log(f"第四轮门禁基线刷新失败，等待重领：{type(exc).__name__}")
+                                return
+                        queued_at = t.get("queuedAt")
+                        record = {
+                            "version": 1, "topicKey": _topic_key(t), "publicId": t.get("publicId"),
+                            "queuedAt": queued_at if isinstance(queued_at, str) and queued_at.strip() else None,
+                            "guidanceId": guidance.get("id") if isinstance(guidance, dict) else None,
+                            "stage": last, "invalidateStages": sorted(stages_from(last)),
+                            "forceR4": bool(force_r4 or last == "r4"), "message": msg[:2000],
+                            "reviewFailure": review_failure,
+                            "terminalExtra": self._terminal_callback_extra(include_cycle=True, consume=False),
+                            "savedAt": now_iso(),
+                        }
+                        persisted = record["queuedAt"] is not None
+                        if persisted:
+                            try:
+                                self._save_blocked_replay(record)
+                            except Exception as exc:  # noqa: BLE001 — 写前冻结失败不得改失效或上报
+                                log(f"保存第四轮门禁待重放记录失败：{type(exc).__name__}")
+                                return
+                        self._submit_blocked_replay(t, wd, record, persisted=persisted)
+                        return
                 # 定稿阶段每次都重新进行（终审结果只在本次运行中有效，失效标记保留到上传成功）
                 if key in skip or (key != "final" and stage_done(wd, key, self.invalid)):
                     continue
@@ -22748,6 +23217,8 @@ class Worker:
                 save_invalid_stages(t, set())
                 save_review_quorum(t, {})
                 self.final_council_path().unlink(missing_ok=True)
+                self._clear_r4_material_baseline()
+                self._clear_blocked_replay()
                 clear_report_snapshots(t)
                 clear_site_report_snapshots(t)
                 clear_pre_research_snapshots(t)
@@ -22777,8 +23248,7 @@ class Worker:
         except Exception as e:  # 阶段失败或意外错误：标记中断，等待管理员处理（重新排队后从中断处继续）
             log(f"议题 {t['publicId']} 讨论中断：{e}")
             if isinstance(e, FinalCouncilRequired):
-                review_failure = {"stage": "r4", "source": "final-review", "substantive": True,
-                                  "issues": [f"按终审第 {e.seq} 次反馈修订后全员复审"]}
+                review_failure = format_final_council_review_failure(e)
             elif self.stage == RESUME_REVISION:
                 review_failure = (t.get("resumeGuidance") or {}).get("review")
             elif review_failure is None and self.stage == "r4":

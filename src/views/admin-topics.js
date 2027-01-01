@@ -531,7 +531,7 @@ export function topicAdminPage({ topic: t, events, revisions = [], deadline = ''
     ${isInterpretation ? html`<p class="desc">翻译解读失败或取消后，可改选其他已启用的执行器重新排队；原执行器仍启用时默认沿用。</p>
       <dl class="worker-check">${preflightBlock(worker?.preflight)}</dl>`
       : html`${interruption?.reason ? html`<p class="desc">上次中断原因</p><p>${interruption.reason}</p>` : ''}
-        ${interruption ? html`<p>上次有效赞成 ${interruption.review?.approvingOrigins ?? '未记录'}${interruption.review?.approvingOrigins != null ? ' 家' : ''}。强席异议 ${interruption.review
+        ${interruption && interruption.review?.source !== 'final-review' ? html`<p>上次有效赞成 ${interruption.review?.approvingOrigins ?? '未记录'}${interruption.review?.approvingOrigins != null ? ' 家' : ''}。强席异议 ${interruption.review
           ? interruption.review.strongObjections.map((o) => `${o.seat === 'skeptic' ? '质疑席' : '核验席'} ${o.verdict}`).join('、') || '无'
           : '未记录'}。</p>` : ''}
         ${interruption?.review?.issues?.length ? html`<ul>${interruption.review.issues.map((issue) => html`<li>${issue}</li>`)}</ul>` : ''}

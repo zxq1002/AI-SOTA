@@ -1,6 +1,6 @@
 # 议题申请与讨论执行器
 
-> 版本 v1.94.3 · 更新日期 2026-12-31 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.94.4 · 更新日期 2026-12-31 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 > 文档修订日期：2026-12-31；上行为项目版本日期。
 
 读者在站点提交议题，经邮箱校验与管理员审批后排队，由服务器上的讨论执行器按讨论组项目规约逐个完成多轮讨论；终稿经敏感信息审核后上架。端到端时序见[架构与流程 §2.2](architecture.md#22-议题讨论到上架)。
@@ -216,6 +216,13 @@ r1、rev2、rev3、rev4 和 resume-r4 宿主可获发短效访问，阶段退出
 - 完整报告、`research.md`、原始席位产物和异议账本保持保留，终审仍完整读取全部必读材料、按 SHA-256 绑定并逐项对账。送审编排不改变两家有效赞成、强席位阻塞、第三方普通异议或必需交付规则。
 - 验收任务的领取、等待、完成及对提交者/读者的普通通知继续静默；真实失败通过既有设置向管理员发送邮件或 PushPlus，包括退出验收模式后仍带验收身份的任务。只有有效租约促成的失败状态转换才触发告警，重复或无效失败回调不会重发。通道关闭或发送失败仍按原设置及后台动态处理。
 
+**终审全员复审与复审中断恢复（worker v1.26.2，对应 Issue #381）**
+
+- **中断摘要与失败阶段**：`review_failure_details()` 同时兼容旧 `issue` 字段与当前结构化阻塞项（`proposition`、`requirementSummary`/`requirement_summary`、`quote` 及 `location` 或 `materialRole`/`startLine`/`endLine`），按固定顺序提取最多 5 条、单条不超过 240 字符的可读摘要；旧结构与 `missing_strong_objections()` 补记项保留原有可读格式。`FinalCouncilRequired` 与 `final-council` 私有记录保存终审表决、原因、被驳回异议 ID 与展示副本路径，`run_topic()` 复用既有 `reviewFailure.issues` 通道（不扩展协议字段）输出 3–5 条终审摘要（表决与核心原因、驳回短 ID、`sota/final-review/<seq>/review.md`、处置指引）；升级前落盘的旧记录可从私有终审结果补全，缺失时降级默认文案。后台仅在 `source=final-review` 时隐藏无意义的“上次有效赞成/强席异议”行，`r4` 与旧事件仍展示既有票数和 `issues`。`rev4`/`final` 门禁检测到最近一轮复审（`r4` 或 `r3`）阻断时，错误事件阶段与失败进度指向实际失败的 `last`，未执行的 `rev4`/`final` 保持 `pending`；非候选门禁重放（含兼容模式 `rev3.need_next_round=false` 但 `r4` 阻断）强制按 `r4` 失败处理，不被跳轮逻辑误标为 `skipped`。站点普通 `/fail` 在 `/report` 未受理（如 5xx）时仍依据合规 `reviewFailure.stage` 补齐对应 `r4`/`r3` 失败进度与错误阶段（已记录不同失败阶段如 `resume-r4` 时不覆盖）；自动 `r4Attempt` 评估失败时站点在同一事务内以 `failedReviewProgress()` 落盘 `r4=failed, rev4=pending` 与 `stage='r4'` 错误事件，重放幂等且自动续修成功路径仍清空进度且不写错误事件。
+- **全员复审一次性消费与同队列重放**：`STATE_DIR/final-council/<topic-hash>.json` 增加显式 `consumed`/`consumedAt`/`consumedQueuedAt`，仅在 r4 阶段被采纳且失效标记成功清除后原子标记已消费而不删除（议题 `complete` 成功时才清理），并分离“待消费终审反馈”与“已进入全员复审轨道”（`force_r4`、`recovered_r4` 快照与 `keep_objections` 持续保留至完成）。`load_final_council()` 以已消费序号为恢复下界：禁止复活 `seq <= consumed_floor` 的旧终审，允许核验恢复严格更新的新终审记录；新终审已确认有效且归属匹配后，若 `sota/final-review/<seq>/final.md` 展示副本缺失、不可读或摘要不符则明确拒绝恢复并保留旧消费记录停止后续阶段，不得静默回落旧消费重放；存量在途记录在 `prepared`、`resumeQueuedAt` 与最新非终审 `r4` 阻塞并存时惰性升级为已消费。消费后同队列重领在 `from_final` 核验前可凭 `consumedQueuedAt` 与有效 `r4` 结论/quorum 直接继续既有阶段，并在非候选门禁阻断时优先消费队列绑定的私有待重放记录（`STATE_DIR/blocked-replay/`）：该记录在失效和清除 quorum 之前冻结消息、`reviewFailure` 与实际返回的 `terminalExtra`（含可用 `r4CycleResult`/`strongBlockersSync`），同队列重领幂等补齐失效并重报同一载荷，仅 `/fail` 成功或 `404` 时清理；`409` 或 5xx 保留记录供同队列新凭证重领，跨队列或用例完成/不匹配时清理。无待重放记录且缺少有效 `r4` 恢复依据时仍拒绝执行。
+- **中断恢复边界**：普通失败回调携带的复审意见可能来自终审退回或前次阻塞。站点保留这些意见，仅在本轮进度与复审阶段一致时补记失败。非自动续修候选在第四轮门禁刷新材料基线失败时保留已采纳结果，等待同队列重领，不提前提交失败。刷新成功后先持久化阻断与失效状态，再通知站点，以便人工重排能进入续修。
+- **续修输入与组合摘要保护**：`RESUME_REVISION`（`resume-r4`）区分终审全员复审模式（正整数 `finalReview`）与最新 `r4` 阻塞续修模式：后者要求读取 `sota/stages/r4.json` 的 `blocking` 明细（`proposition`/`quote`/`location`）、`review-r4/verdict.json` 的强席阻塞与普通异议及最新 `runs/r4-<序号>/` 席位原文，历史 `sota/final-review/` 仅作背景对照，并在 `r4-brief.md` 逐项记录反馈、修订、稿件位置与证据；管理员续做说明仅作补充约束而不能替代权威阻塞产物。执行器在 `STATE_DIR/r4-resume-materials/` 按议题维护 `(工作稿 report_file, sota/r4-body.md, sota/r4-evidence.md)` 的 SHA-256 基线（记录所属队列与续做标识）：r4 采纳时在清除失效标记前严格持久化基线（写入失败不采纳），确认本轮 `r4` 阻断时强制刷新，避免旧队列/旧轮次基线继续生效；存量缺失时在首次 `resume-r4` 前快照当前磁盘三元组；`resume-r4` 完成后若基线三元组均有效且三者全部未变化，立即中断并提示“送审材料未变化，不能重复复审”，不写准备标记、不派发 r4，仅补证（仅更新 `r4-evidence.md`）或修改正文/工作稿则正常放行。`complete` 时一并清理基线与待重放记录。
+
 ## 4. 执行器可调参数
 
 **DeepSeek 运行预算与脱敏诊断（worker v1.7.8，2026-11-09）**
@@ -424,6 +431,7 @@ python3 /opt/ai-sota-discuss/worker.py --lock-clauses TOPIC_ID PUBLIC_ID PREVIOU
 
 ## 本文更新历史
 
+- 2026-12-31 · v1.94.4：补充终审全员复审与复审中断恢复（Issue #381，执行器 1.26.2）：阻塞/终审摘要复用 `reviewFailure.issues`、失败阶段与进度修正、`final-council` 一次性消费与旧终审不回落、同队列门禁待重放记录与 `409`/5xx 保留、`resume-r4` 权威产物提示及工作稿/送审材料组合摘要空转保护。
 - 2026-12-31 · v1.94.3：说明首轮正式运行路径、撰稿副本和省略声明时的处理（Issue #378）。
 - 2026-12-30 · v1.94.1：补充执行器 1.26.0 启动就绪心跳经 `threading.Event` 单线程唤醒的时机、单写者不变量与 60 秒周期重置语义（Issue #369）。
 - 2026-12-30 · v1.94.0：补充智谱 Claude 兼容路由的预检与归档（Issue #363）。

@@ -46,9 +46,19 @@ if stage == "r1" and os.environ.get("FAKE_RESEARCH_BLOCKED"):
     res.update(status="failed", notes="一手原文读取失败，关键版本发布状态仍待核，无法完成议题。")
 if stage in ("r2", "r3", "r4"):
     os.makedirs(os.path.join(d, "review-" + stage), exist_ok=True)
-    json.dump(dict(depth="standard", complete=True, quorum_met=True, collected_only=False, passable=True, seat_verdicts=[],
-                   strong_objections=[], strong_unparsed=[]), open(os.path.join(d, "review-" + stage, "verdict.json"), "w"))
-    res["blocking"] = []
+    verdict = dict(depth="standard", complete=True, quorum_met=True, collected_only=False, passable=True, seat_verdicts=[],
+                   strong_objections=[], strong_unparsed=[])
+    if stage == "r4" and os.environ.get("FAKE_R4_COLLECTED_ONCE") and n == 1:
+        verdict.update(quorum_met=False, collected_only=True, passable=False, required_delivery_met=True,
+                       approving_origins=1, not_passable_reasons=["强席位最终表决为异议"],
+                       strong_objections=[{{"index": 1, "seat": "skeptic", "phase": "critiques", "verdict": "REVISE"}}])
+        res["blocking"] = [
+            {{"seat": "skeptic", "proposition": f"命题 {{i}}：需补充关键证据与定位", "location": f"report/report-v0.2.md:{{i}}",
+              "quote": f"引文 {{i}}"}} for i in range(1, 6)
+        ]
+    else:
+        res["blocking"] = []
+    json.dump(verdict, open(os.path.join(d, "review-" + stage, "verdict.json"), "w"))
 if stage == "draft":
     os.makedirs(os.path.join(d, "report"), exist_ok=True)
     open(os.path.join(d, "report", "report-v0.1.md"), "w").write({draft!r})
@@ -60,8 +70,11 @@ if stage == "resume-r4":
     res["report_file"] = "report/report-v0.2.md"
     if os.environ.get("FAKE_RESUME_USES_OLD_R4") and n == 1:
         res["report_file"] = "report/report-v0.2-r4.md"
+    evidence = "终审反馈已逐项处置"
+    if os.environ.get("FAKE_RESUME_EVIDENCE_TAG"):
+        evidence += " " + os.environ["FAKE_RESUME_EVIDENCE_TAG"]
     for name in ("r4-brief.md", "r4-body.md", "r4-evidence.md"):
-        open(os.path.join(d, "sota", name), "w").write("终审反馈已逐项处置")
+        open(os.path.join(d, "sota", name), "w").write(evidence if name == "r4-evidence.md" else "终审反馈已逐项处置")
 if stage == "final":
     os.makedirs(os.path.join(d, "final"), exist_ok=True)
     bad = os.environ.get("FAKE_SITE_BAD")
@@ -633,6 +646,406 @@ class TopicRun(unittest.TestCase):
         self.assertIn("恢复后第 4 轮", (self.wd / "sota/final-review/2/council.md").read_text())
         self.assertIn("只有仍未被该轮覆盖", (self.wd / "sota/final-review/2/request.md").read_text())
         self.assertFalse(list((self.state / "final-council").glob("*.json")))
+
+    def test_final_council_issues_include_verdict_rejected_ids_and_review_path(self):
+        self.topic["queuedAt"] = "2026-12-31T00:00:00Z"
+        item = {"id": "b" * 64, "stage": "r3", "fileSha256": hashlib.sha256("核验原文".encode()).hexdigest(),
+                "sourceContent": "核验原文", "status": "OPEN"}
+        w = worker.Worker()
+        run_stage = w.run_stage
+        def stage(wd, key):
+            result = run_stage(wd, key)
+            if key == "r3":
+                w.save_objections_ledger(wd, {"topicId": self.topic["publicId"], "items": [item]})
+            return result
+        env = {"FAKE_REVIEW_MODE": "council", "FAKE_OBJECTION": item["id"], "FAKE_REVIEW_FORCE_REJECT": "1"}
+        with patch.object(w, "run_stage", side_effect=stage):
+            calls = self.run_topic(env, w=w)
+        failure = next(b for p, b in calls if p.endswith("/fail"))
+        review = failure["reviewFailure"]
+        self.assertEqual(review["stage"], "r4")
+        self.assertEqual(review["source"], "final-review")
+        self.assertTrue(review["substantive"])
+        self.assertTrue(3 <= len(review["issues"]) <= 5, review["issues"])
+        self.assertTrue(all(len(x) <= 240 for x in review["issues"]))
+        joined = "\n".join(review["issues"])
+        self.assertIn("终审表决 REVISE：", joined)
+        self.assertIn(item["id"][:12], joined)
+        self.assertIn("sota/final-review/1/review.md", joined)
+        self.assertIn("按终审第 1 次反馈修订后全员复审", joined)
+        [record] = [json.loads(p.read_text()) for p in (self.state / "final-council").glob("*.json")]
+        self.assertFalse(record["consumed"])
+        self.assertEqual(record["verdict"], "REVISE")
+        self.assertEqual(record["rejectedIds"], [item["id"]])
+        self.assertEqual(record["reviewFile"], "sota/final-review/1/review.md")
+        self.assertTrue(record["reasons"])
+        # 同队列重启重放携带同一结构化摘要
+        replay = self.run_topic()
+        replay_failure = next(b for p, b in replay if p.endswith("/fail"))
+        self.assertEqual(replay_failure["reviewFailure"], review)
+        # 升级前落盘的旧记录缺元数据时从私有终审结果补全
+        record.pop("verdict"); record.pop("reasons"); record.pop("rejectedIds"); record.pop("reviewFile")
+        record.pop("consumed")
+        [path] = list((self.state / "final-council").glob("*.json"))
+        path.write_text(json.dumps(record, ensure_ascii=False))
+        legacy_replay = self.run_topic()
+        legacy_failure = next(b for p, b in legacy_replay if p.endswith("/fail"))
+        self.assertEqual(legacy_failure["reviewFailure"], review)
+        minimal = worker.format_final_council_review_failure(worker.FinalCouncilRequired(3))
+        self.assertEqual(len(minimal["issues"]), 3)
+        self.assertIn("sota/final-review/3/review.md", "\n".join(minimal["issues"]))
+
+    def test_council_then_r4_block_second_requeue_uses_latest_r4_and_digest_guard(self):
+        t0, t1, t2, t3 = ("2026-12-31T01:00:00Z", "2026-12-31T02:00:00Z",
+                          "2026-12-31T03:00:00Z", "2026-12-31T04:00:00Z")
+        self.topic["queuedAt"] = t0
+        env0 = {"FAKE_REVIEW_MODE": "council", "FAKE_R4_COLLECTED_ONCE": "1", "FAKE_RESUME_EVIDENCE_TAG": "v1"}
+        calls = self.run_topic(env0)
+        final_failure = next(b for p, b in calls if p.endswith("/fail"))["reviewFailure"]
+        self.assertEqual(final_failure["source"], "final-review")
+        self.assertFalse((self.wd / "prompts/r4-1.txt").exists(), "初始第 3 轮无需第 4 轮")
+
+        self.topic.update(queuedAt=t1, resumeGuidance={
+            "id": 1, "stage": "r4", "revise": True, "note": "按终审修订并补证",
+            "review": final_failure, "previousFinalQueuedAt": t0})
+        calls = self.run_topic({"FAKE_R4_COLLECTED_ONCE": "1", "FAKE_RESUME_EVIDENCE_TAG": "v1"})
+        fail1 = next(b for p, b in calls if p.endswith("/fail"))
+        r4_review = fail1["reviewFailure"]
+        self.assertEqual(r4_review["stage"], "r4")
+        self.assertNotIn("source", r4_review)
+        self.assertTrue(r4_review["substantive"])
+        self.assertEqual(r4_review["approvingOrigins"], 1)
+        self.assertEqual(len(r4_review["issues"]), 5)
+        self.assertTrue(all("命题" in issue for issue in r4_review["issues"]))
+        self.assertTrue(any(o.get("seat") == "skeptic" for o in r4_review["strongObjections"]))
+        self.assertIn("sota/final-review/1/review.md", (self.wd / "prompts/resume-r4-1.txt").read_text())
+        [fc_path] = list((self.state / "final-council").glob("*.json"))
+        fc_record = json.loads(fc_path.read_text())
+        self.assertTrue(fc_record["consumed"])
+        self.assertEqual(fc_record["consumedQueuedAt"], t1)
+        error = next((a, k) for a, k in self.reports
+                     if a and a[0] == "error" and k.get("stage") == "r4" and k.get("progress"))
+        statuses = {item["key"]: item["status"] for item in error[1]["progress"]["stages"]}
+        self.assertEqual(statuses["r4"], "failed")
+        self.assertEqual(statuses["rev4"], "pending")
+        self.assertTrue((self.wd / "prompts/r4-1.txt").exists())
+        self.assertFalse((self.wd / "prompts/r4-2.txt").exists())
+
+        self.topic.update(queuedAt=t2, resumeGuidance={
+            "id": 2, "stage": "r4", "revise": True, "note": "继续修订",
+            "review": r4_review, "previousFinalQueuedAt": t0})
+        calls = self.run_topic({"FAKE_R4_COLLECTED_ONCE": "1", "FAKE_RESUME_EVIDENCE_TAG": "v1"})
+        [fail2] = [b for p, b in calls if p.endswith("/fail")]
+        self.assertIn("送审材料未变化，不能重复复审", fail2["message"])
+        self.assertEqual(fail2["reviewFailure"], r4_review)
+        self.assertFalse((self.wd / "prompts/r4-2.txt").exists())
+        marker = self.state / (
+            "r4-resume-" + hashlib.sha256(worker._topic_key(self.topic).encode()).hexdigest() + ".json")
+        self.assertFalse(marker.exists())
+        prompt2 = (self.wd / "prompts/resume-r4-2.txt").read_text()
+        self.assertIn("sota/stages/r4.json", prompt2)
+        self.assertIn("review-r4/verdict.json", prompt2)
+        self.assertNotIn("sota/final-review/1/review.md", prompt2)
+
+        self.topic.update(queuedAt=t3, resumeGuidance={
+            "id": 3, "stage": "r4", "revise": True, "note": "仅补充证据",
+            "review": r4_review, "previousFinalQueuedAt": t0})
+        calls = self.run_topic({"FAKE_R4_COLLECTED_ONCE": "1", "FAKE_RESUME_EVIDENCE_TAG": "v2"})
+        self.assertEqual(len(self.completed(calls)), 1)
+        self.assertFalse(list((self.state / "final-council").glob("*.json")))
+        self.assertTrue((self.wd / "prompts/r4-2.txt").exists())
+        self.assertTrue((self.wd / "prompts/rev4-1.txt").exists())
+        self.assertIn("恢复后第 4 轮", (self.wd / "sota/final-review/2/council.md").read_text())
+        prompt3 = (self.wd / "prompts/resume-r4-3.txt").read_text()
+        self.assertIn("sota/stages/r4.json", prompt3)
+        self.assertNotIn("sota/final-review/1/review.md", prompt3)
+        self.assertNotIn("sota/final-review/1/review.md", (self.wd / "prompts/r4-2.txt").read_text())
+
+    def test_gate_blocked_replay_preserves_frozen_payload_and_cleanup(self):
+        topic = {"id": 77, "publicId": "replay", "title": "重放", "body": "说明",
+                 "queuedAt": "2026-12-31T01:00:00Z",
+                 "resumeGuidance": {"id": 11, "stage": "r4", "revise": True, "note": "续修",
+                                    "review": {"stage": "r4", "source": "final-review", "substantive": True,
+                                               "approvingOrigins": 1, "strongObjections": [], "issues": ["旧终审摘要"]}}}
+        wd = worker.ensure_workdir(topic)
+        draft = "report/r.md"
+        worker.safe_write(wd, *draft.split("/"), data="# 报告\n\n正文\n")
+        for key in ("r1", "draft", "r2", "rev2", "r3", "rev3", "r4"):
+            data = {"status": "done"}
+            if key in ("draft", "rev2", "rev3", "r4"):
+                data["report_file"] = draft
+            if key == "rev3":
+                data["need_next_round"] = True
+            if key == "r4":
+                data["blocking"] = [
+                    {"seat": "skeptic", "proposition": f"阻塞 {i}", "location": f"{draft}:{i}", "quote": f"引文 {i}"}
+                    for i in range(1, 6)
+                ]
+            worker.safe_write(wd, "sota", "stages", f"{key}.json", data=json.dumps(data, ensure_ascii=False))
+        worker.save_review_quorum(topic, {"r2": True, "r3": True, "r4": True})
+        worker.safe_write(wd, "review-r4", "verdict.json", data=json.dumps({
+            "depth": "standard", "complete": True, "quorum_met": True, "collected_only": True,
+            "required_delivery_met": True, "passable": False, "approving_origins": 1,
+            "strong_objections": [{"index": 1, "seat": "skeptic", "phase": "critiques", "verdict": "REVISE"}],
+            "strong_unparsed": [], "seat_verdicts": []}, ensure_ascii=False))
+        identity = hashlib.sha256(worker._topic_key(topic).encode()).hexdigest()
+        fc_dir = self.state / "final-council"
+        fc_dir.mkdir(parents=True, exist_ok=True)
+        (fc_dir / f"{identity}.json").write_text(json.dumps({
+            "seq": 1, "queuedAt": "2026-12-31T00:00:00Z", "sha256": "a" * 64, "prepared": True,
+            "consumed": True, "consumedAt": "2026-12-31T00:20:00Z", "consumedQueuedAt": topic["queuedAt"],
+            "verdict": "REVISE", "reasons": ["旧终审"], "rejectedIds": [],
+            "reviewFile": "sota/final-review/1/review.md"}, ensure_ascii=False))
+
+        def run_phase(generation, lease, behavior, current_topic=topic, stage_error=None):
+            w = worker.Worker()
+            w.generation, w.lease_token = generation, lease
+            reports, bodies, stages = [], [], []
+            def fake_stage(wd_, key):
+                if stage_error is None:
+                    raise AssertionError("门禁重放不得进入阶段主循环")
+                stages.append(key)
+                raise stage_error
+            with patch.object(w, "report", side_effect=lambda *a, **k: reports.append((a, k))), \
+                    patch.object(w, "run_stage", side_effect=fake_stage), \
+                    patch.object(worker, "api_retry",
+                                 side_effect=lambda m, p, b=None, **k: (bodies.append(b), behavior(b))[1]):
+                w.run_topic(current_topic, generation=generation, lease_token=lease)
+            return reports, bodies, stages
+
+        def api_error(status):
+            def behavior(_body):
+                raise worker.ApiError(f"HTTP {status}", status=status)
+            return behavior
+
+        reports1, bodies1, _ = run_phase(1, "l1", api_error(500))
+        self.assertEqual(len(bodies1), 1)
+        self.assertEqual(bodies1[0]["stage"] if "stage" in bodies1[0] else None, None)
+        self.assertEqual(bodies1[0]["reviewFailure"]["stage"], "r4")
+        self.assertEqual(len(bodies1[0]["reviewFailure"]["issues"]), 5)
+        error = next((a, k) for a, k in reports1 if a and a[0] == "error")
+        self.assertEqual(error[1].get("stage"), "r4")
+        statuses = {item["key"]: item["status"] for item in error[1]["progress"]["stages"]}
+        self.assertEqual(statuses["r4"], "failed")
+        self.assertEqual(statuses["rev4"], "pending")
+        self.assertTrue({"r4", "rev4", "final"} <= worker.load_invalid_stages(topic))
+        self.assertNotIn("r4", worker.load_review_quorum(topic))
+        [record_path] = list((self.state / "blocked-replay").glob("*.json"))
+        record_bytes = record_path.read_bytes()
+        record = json.loads(record_bytes)
+        self.assertEqual(record["terminalExtra"], {
+            k: v for k, v in bodies1[0].items() if k not in ("message", "reviewFailure", "generation", "leaseToken")})
+        self.assertNotIn("r4CycleResult", record["terminalExtra"])
+        self.assertNotIn("strongBlockersSync", record["terminalExtra"])
+        frozen = {k: v for k, v in bodies1[0].items() if k not in ("generation", "leaseToken")}
+
+        # 跨队列不匹配：清理陈旧记录并回到正常流程
+        other = {**topic, "queuedAt": "2026-12-31T05:00:00Z",
+                 "resumeGuidance": {"id": 12, "stage": "r4", "revise": True,
+                                    "review": {"stage": "r4", "substantive": True, "issues": ["最新"]}}}
+        _, _, stages = run_phase(9, "l-stale", lambda _b: {"ok": True}, current_topic=other,
+                                 stage_error=RuntimeError("stale-continued"))
+        self.assertFalse(record_path.exists(), "跨队列陈旧记录应清理")
+        self.assertTrue(stages, "清理陈旧记录后应按正常流程继续")
+        record_path.write_bytes(record_bytes)
+
+        # 409 保留私有记录，同队列新凭证重领继续补报同一冻结载荷
+        _, bodies409, _ = run_phase(2, "l2", api_error(409))
+        self.assertEqual(len(bodies409), 1)
+        self.assertEqual({k: v for k, v in bodies409[0].items() if k not in ("generation", "leaseToken")}, frozen)
+        self.assertTrue(record_path.is_file(), "409 必须保留私有记录")
+        # 404 视为议题已不存在，清理私有记录
+        _, bodies404, _ = run_phase(3, "l3", api_error(404))
+        self.assertEqual({k: v for k, v in bodies404[0].items() if k not in ("generation", "leaseToken")}, frozen)
+        self.assertFalse(record_path.exists())
+        record_path.write_bytes(record_bytes)
+        # 成功补报后清理私有记录且不进入阶段主循环
+        _, bodies_ok, _ = run_phase(4, "l4", lambda _b: {"ok": True})
+        self.assertEqual({k: v for k, v in bodies_ok[0].items() if k not in ("generation", "leaseToken")}, frozen)
+        self.assertFalse(record_path.exists())
+        # 无待重放记录且缺失有效 r4 恢复依据时仍拒绝，不回落旧终审
+        reports_neg, bodies_neg, _ = run_phase(5, "l5", lambda _b: {"ok": True})
+        self.assertEqual(len(bodies_neg), 1)
+        self.assertIn("无法核验要求全员复审的私有终审记录", bodies_neg[0]["message"])
+        self.assertIsNone(bodies_neg[0]["reviewFailure"])
+        self.assertFalse(record_path.exists())
+
+    def test_consumed_final_council_same_queue_replay_and_mismatch(self):
+        topic = {"id": 61, "publicId": "consumed", "title": "t", "body": "b",
+                 "queuedAt": "2026-12-31T02:00:00Z",
+                 "resumeGuidance": {"id": 5, "stage": "r4", "revise": True,
+                                    "review": {"stage": "r4", "source": "final-review", "substantive": True,
+                                               "approvingOrigins": 1, "strongObjections": [], "issues": ["旧终审"]}}}
+        wd = worker.ensure_workdir(topic)
+        draft = "report/r.md"
+        worker.safe_write(wd, *draft.split("/"), data="# 报告\n\n正文\n")
+        for key in ("r1", "draft", "r2", "rev2", "r3", "rev3", "r4"):
+            data = {"status": "done"}
+            if key in ("draft", "rev2", "rev3", "r4"):
+                data["report_file"] = draft
+            if key == "rev3":
+                data["need_next_round"] = True
+            worker.safe_write(wd, "sota", "stages", f"{key}.json", data=json.dumps(data))
+        worker.safe_write(wd, "review-r4", "verdict.json", data=json.dumps({
+            "depth": "standard", "complete": True, "quorum_met": True, "collected_only": False,
+            "required_delivery_met": True, "passable": True, "approving_origins": 2,
+            "strong_objections": [], "strong_unparsed": [], "seat_verdicts": []}))
+        worker.save_review_quorum(topic, {"r2": True, "r3": True, "r4": True})
+        identity = hashlib.sha256(worker._topic_key(topic).encode()).hexdigest()
+        fc_dir = self.state / "final-council"
+        fc_dir.mkdir(parents=True, exist_ok=True)
+        fc_path = fc_dir / f"{identity}.json"
+        fc_path.write_text(json.dumps({
+            "seq": 1, "queuedAt": "2026-12-31T01:00:00Z", "sha256": "a" * 64, "prepared": True,
+            "consumed": True, "consumedAt": "2026-12-31T01:20:00Z",
+            "consumedQueuedAt": topic["queuedAt"], "verdict": "REVISE", "reasons": [],
+            "rejectedIds": [], "reviewFile": "sota/final-review/1/review.md"}))
+        w = worker.Worker()
+        started, calls = [], []
+        def stop_stage(wd_, key):
+            started.append(key)
+            raise RuntimeError("stop-after-replay")
+        with patch.object(w, "report"), patch.object(w, "run_stage", side_effect=stop_stage), \
+                patch.object(worker, "api_retry", side_effect=lambda m, p, b=None, **k: calls.append((p, b))):
+            w.run_topic(topic)
+        self.assertEqual(started, ["rev4"], "已消费同队列重放直接继续既有阶段，不回落旧终审")
+        [fail] = [b for p, b in calls if p.endswith("/fail")]
+        self.assertIn("stop-after-replay", fail["message"])
+        self.assertIsNone(fail["reviewFailure"])
+
+        topic["queuedAt"] = "2026-12-31T04:00:00Z"
+        w2 = worker.Worker()
+        started2, calls2 = [], []
+        with patch.object(w2, "report"), \
+                patch.object(w2, "run_stage", side_effect=lambda *a: started2.append(a[1])), \
+                patch.object(worker, "api_retry", side_effect=lambda m, p, b=None, **k: calls2.append((p, b))):
+            w2.run_topic(topic)
+        self.assertEqual(started2, [])
+        [fail2] = [b for p, b in calls2 if p.endswith("/fail")]
+        self.assertIn("无法核验要求全员复审的私有终审记录", fail2["message"])
+        self.assertIsNone(fail2["reviewFailure"])
+
+    def test_new_final_review_after_consumed_record_is_restored(self):
+        topic = {"id": 62, "publicId": "fresh-final", "title": "t", "body": "b",
+                 "queuedAt": "2026-12-31T02:00:00Z"}
+        wd = worker.ensure_workdir(topic)
+        identity = hashlib.sha256(worker._topic_key(topic).encode()).hexdigest()
+        fc_dir = self.state / "final-council"
+        fc_dir.mkdir(parents=True, exist_ok=True)
+        fc_path = fc_dir / f"{identity}.json"
+        fc_path.write_text(json.dumps({
+            "seq": 1, "queuedAt": "2026-12-31T00:00:00Z", "sha256": "a" * 64, "prepared": True,
+            "consumed": True, "consumedAt": "2026-12-31T01:20:00Z",
+            "consumedQueuedAt": "2026-12-31T01:00:00Z"}))
+        final_text = "# 终稿\n\n新一轮终审\n"
+        worker.safe_write(wd, "sota", "final-review", "2", "final.md", data=final_text)
+        review = {"seq": 2, "topic": "fresh-final", "passed": False, "requires_council": "true",
+                  "valid": True, "started_at": "2026-12-31T02:00:00Z", "display": "sota/final-review/2",
+                  "verdict": "REVISE", "reasons": ["新问题"], "objection_verdicts": {"c" * 64: "REJECT"},
+                  "identity": {"final": hashlib.sha256(final_text.encode()).hexdigest()},
+                  "message": "新终审意见"}
+        private = self.state / "final-review" / wd.name
+        private.mkdir(parents=True, exist_ok=True)
+        (private / "2.json").write_text(json.dumps(review, ensure_ascii=False))
+        calls = []
+        w = worker.Worker()
+        with patch.object(w, "report"), \
+                patch.object(w, "run_stage", side_effect=AssertionError("不得进入阶段主循环")), \
+                patch.object(worker, "api_retry", side_effect=lambda m, p, b=None, **k: calls.append((p, b))):
+            w.run_topic(topic)
+        [fail] = [b for p, b in calls if p.endswith("/fail")]
+        failure = fail["reviewFailure"]
+        self.assertEqual(failure["source"], "final-review")
+        joined = "\n".join(failure["issues"])
+        self.assertIn("终审表决 REVISE：新问题", joined)
+        self.assertIn("c" * 12, joined)
+        self.assertIn("sota/final-review/2/review.md", joined)
+        record = json.loads(fc_path.read_text())
+        self.assertEqual(record["seq"], 2)
+        self.assertFalse(record["consumed"])
+        self.assertEqual(record["queuedAt"], topic["queuedAt"])
+
+    def test_consumed_replay_rejects_new_council_review_without_valid_final_display(self):
+        for idx, (pid, mode) in enumerate((("fresh-final-missing", "missing"),
+                                           ("fresh-final-modified", "modified"))):
+            with self.subTest(pid=pid):
+                topic = {"id": 70 + idx, "publicId": pid, "title": "t", "body": "b",
+                         "queuedAt": "2026-12-31T02:00:00Z",
+                         "resumeGuidance": {"id": 5, "stage": "r4", "revise": True,
+                                            "review": {"stage": "r4", "source": "final-review", "substantive": True,
+                                                       "approvingOrigins": 1, "strongObjections": [],
+                                                       "issues": ["旧终审"]}}}
+                wd = worker.ensure_workdir(topic)
+                draft = "report/r.md"
+                worker.safe_write(wd, *draft.split("/"), data="# 报告\n\n正文\n")
+                for key in ("r1", "draft", "r2", "rev2", "r3", "rev3", "r4"):
+                    data = {"status": "done"}
+                    if key in ("draft", "rev2", "rev3", "r4"):
+                        data["report_file"] = draft
+                    if key == "rev3":
+                        data["need_next_round"] = True
+                    worker.safe_write(wd, "sota", "stages", f"{key}.json", data=json.dumps(data))
+                worker.save_review_quorum(topic, {"r2": True, "r3": True, "r4": True})
+                identity = hashlib.sha256(worker._topic_key(topic).encode()).hexdigest()
+                fc_dir = self.state / "final-council"
+                fc_dir.mkdir(parents=True, exist_ok=True)
+                fc_path = fc_dir / f"{identity}.json"
+                fc_path.write_text(json.dumps({
+                    "seq": 1, "queuedAt": "2026-12-31T00:00:00Z", "sha256": "a" * 64,
+                    "prepared": True, "consumed": True, "consumedAt": "2026-12-31T01:20:00Z",
+                    "consumedQueuedAt": topic["queuedAt"], "verdict": "REVISE", "reasons": [],
+                    "rejectedIds": [], "reviewFile": "sota/final-review/1/review.md"}))
+                final_text = "# 终稿\n\n新一轮终审\n"
+                if mode == "modified":
+                    worker.safe_write(wd, "sota", "final-review", "2", "final.md",
+                                      data=final_text + "被改写\n")
+                review = {"seq": 2, "topic": pid, "passed": False, "requires_council": "true",
+                          "valid": True, "started_at": "2026-12-31T02:00:00Z",
+                          "display": "sota/final-review/2", "verdict": "REVISE", "reasons": ["新问题"],
+                          "objection_verdicts": {"c" * 64: "REJECT"},
+                          "identity": {"final": hashlib.sha256(final_text.encode()).hexdigest()},
+                          "message": "新终审意见"}
+                private = self.state / "final-review" / wd.name
+                private.mkdir(parents=True, exist_ok=True)
+                (private / "2.json").write_text(json.dumps(review, ensure_ascii=False))
+                before = fc_path.read_bytes()
+                calls, entered = [], []
+                w = worker.Worker()
+                with patch.object(w, "report"), \
+                        patch.object(w, "run_stage",
+                                     side_effect=lambda *a: entered.append(a) or None), \
+                        patch.object(worker, "api_retry",
+                                     side_effect=lambda m, p, b=None, **k: calls.append((p, b))):
+                    w.run_topic(topic)
+                self.assertEqual(entered, [], "新一轮终审展示稿无效时不得进入阶段主循环")
+                self.assertEqual([p for p, _ in calls if p.endswith("/complete")], [])
+                [fail] = [b for p, b in calls if p.endswith("/fail")]
+                self.assertIn("终稿展示副本", fail["message"])
+                self.assertIsNone(fail["reviewFailure"])
+                self.assertEqual(fc_path.read_bytes(), before, "拒绝恢复时保留旧消费记录")
+
+    def test_legacy_final_council_record_is_lazily_consumed(self):
+        topic = {"id": 63, "publicId": "legacy-upgrade", "title": "t", "body": "b",
+                 "queuedAt": "2026-12-31T03:00:00Z",
+                 "resumeGuidance": {"id": 9, "stage": "r4", "revise": True,
+                                    "review": {"stage": "r4", "substantive": True, "approvingOrigins": 1,
+                                               "strongObjections": [], "issues": ["最新r4阻塞"]}}}
+        wd = worker.ensure_workdir(topic)
+        identity = hashlib.sha256(worker._topic_key(topic).encode()).hexdigest()
+        fc_dir = self.state / "final-council"
+        fc_dir.mkdir(parents=True, exist_ok=True)
+        fc_path = fc_dir / f"{identity}.json"
+        fc_path.write_text(json.dumps({
+            "seq": 1, "queuedAt": "2026-12-31T01:00:00Z", "sha256": "a" * 64,
+            "prepared": True, "resumeQueuedAt": "2026-12-31T02:00:00Z"}))
+        w = worker.Worker()
+        w.topic = topic
+        active = w.load_final_council(wd, topic["resumeGuidance"])
+        self.assertIsNone(active)
+        self.assertTrue(w.has_final_council_history)
+        record = json.loads(fc_path.read_text())
+        self.assertTrue(record["consumed"])
+        self.assertEqual(record["consumedQueuedAt"], "2026-12-31T02:00:00Z")
 
     def test_legacy_rejected_final_review_recovers_only_on_requeue(self):
         prior = "2026-11-21T01:00:00Z"
