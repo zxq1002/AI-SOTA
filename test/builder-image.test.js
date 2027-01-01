@@ -614,7 +614,7 @@ from pathlib import Path
 spec = importlib.util.spec_from_file_location("crun", sys.argv[1])
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
-assert mod.INTERNAL_TIMEOUTS == {"js-check":30, "py-check":30, "test-file":180, "test-all":1200}
+assert mod.INTERNAL_TIMEOUTS == {"js-check":30, "py-check":30, "test-file":180, "test-all":1500}
 for op, p in [
     ("js-check", "scripts/vendor.mjs"),
     ("py-check", "scripts/builder-test/fingerprint.py"),

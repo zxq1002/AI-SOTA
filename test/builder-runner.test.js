@@ -576,7 +576,7 @@ loader.exec_module(mod)
 
 repo_root = Path(sys.argv[2])
 lock_text = (repo_root / ".github" / "test-image.lock").read_text(encoding="utf-8")
-assert mod.INTERNAL_OP_TIMEOUTS == {"js-check":30, "py-check":30, "test-file":180, "test-all":1200}
+assert mod.INTERNAL_OP_TIMEOUTS == {"js-check":30, "py-check":30, "test-file":180, "test-all":1500}
 # 正式锁只能在主干发布镜像后更新。始终校验真实锁，假 Docker 使用独立的匹配锁。
 parsed_lock = mod.fingerprint.parse_lockfile(lock_text)
 expected_deps = mod.fingerprint.compute_fingerprint(repo_root)

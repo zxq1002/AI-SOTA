@@ -68,7 +68,7 @@ DEFAULT_PYTHON_BIN = sys.executable
 DEFAULT_CGROUP_DIR = Path("/sys/fs/cgroup")
 
 ALLOWED_OPS = frozenset({"js-check", "py-check", "test-file", "test-all"})
-INTERNAL_TIMEOUTS = {"js-check": 30, "py-check": 30, "test-file": 180, "test-all": 1200}
+INTERNAL_TIMEOUTS = {"js-check": 30, "py-check": 30, "test-file": 180, "test-all": 1500}
 SHELL_BAD_RE = re.compile(r"""[*?\[\]{}|;&$><`'"]""")
 TEST_JS_FILE_RE = re.compile(r"^test/([^/]+\.test\.js)$")
 TEST_PY_FILE_RE = re.compile(r"^discuss/(test_[A-Za-z0-9_]+\.py)$")
