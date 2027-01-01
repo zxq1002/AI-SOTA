@@ -1,3 +1,18 @@
+// Deep Review 异步提交时清理二次确认定时器与按钮状态（全局点击委托与异步模块共用）。
+function disarmConfirmButton(btn) {
+  if (!btn) return;
+  if (btn._rsConfirmTimer !== undefined && btn._rsConfirmTimer !== null && typeof clearTimeout === 'function') {
+    try { clearTimeout(btn._rsConfirmTimer); } catch (e) { /* 忽略定时器清理异常 */ }
+  }
+  btn._rsConfirmTimer = null;
+  if (btn.dataset) btn.dataset.armed = '';
+  if (btn.classList && typeof btn.classList.remove === 'function') btn.classList.remove('armed');
+  if (typeof btn._rsConfirmOriginal === 'string') {
+    btn.textContent = btn._rsConfirmOriginal;
+    btn._rsConfirmOriginal = null;
+  }
+}
+
 // 后台交互
 (function () {
   'use strict';
@@ -85,23 +100,26 @@
   document.addEventListener('click', function (e) {
     var btn = e.target.closest('button[data-confirm]');
     if (!btn) return;
+    if (btn.disabled) return;
     if (btn.dataset.armed === '1') return;
     e.preventDefault();
     var original = btn.textContent;
     btn.dataset.armed = '1';
     btn.classList.add('armed');
     btn.textContent = btn.getAttribute('data-confirm');
-    setTimeout(function () {
-      btn.dataset.armed = '';
-      btn.classList.remove('armed');
-      btn.textContent = original;
+    btn._rsConfirmOriginal = original;
+    btn._rsConfirmTimer = setTimeout(function () {
+      btn._rsConfirmTimer = null;
+      disarmConfirmButton(btn);
     }, 4000);
   });
 
-  // 表单提交后禁用按钮，避免重复提交
+  // 表单提交后禁用按钮，避免重复提交；已由异步拦截处理的提交不在此永久禁用
   document.addEventListener('submit', function (e) {
+    if (e.defaultPrevented) return;
     var f = e.target;
     setTimeout(function () {
+      if (e.defaultPrevented) return;
       f.querySelectorAll('button[type=submit]').forEach(function (b) { b.disabled = true; });
     }, 0);
   });
@@ -868,5 +886,545 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
         recoveryButton(box, statusUrl, isCurrent, '网络错误，刷新请求未能受理。');
       });
     });
+  });
+})();
+
+// Google Deep Review 面板渐进增强：拦截面板内全部动作表单，同源异步提交并只更新 #deep-review。
+// 结果与错误均经服务端面板或 textContent 写入，不拼接 HTML、不触发整页导航或持久化。
+(function () {
+  'use strict';
+
+  if (typeof fetch !== 'function' || typeof URLSearchParams !== 'function'
+    || typeof setTimeout !== 'function' || typeof document.getElementById !== 'function') return;
+  var panel = document.getElementById('deep-review');
+  if (!panel || typeof panel.addEventListener !== 'function') return;
+
+  var TIMEOUT_MS = 125000;
+  var reqSeq = 0;
+  var activeSeq = 0;
+  var lastSubmitClick = null;
+
+  function removeNode(node) {
+    if (!node) return;
+    if (node.parentNode && typeof node.parentNode.removeChild === 'function') {
+      node.parentNode.removeChild(node);
+      return;
+    }
+    if (typeof node.remove === 'function') node.remove();
+  }
+
+  function childList(node) {
+    if (!node) return [];
+    if (node.childNodes && typeof node.childNodes.length === 'number') {
+      var nodes = [];
+      for (var i = 0; i < node.childNodes.length; i++) nodes.push(node.childNodes[i]);
+      return nodes;
+    }
+    if (node.children && typeof node.children.length === 'number') return Array.prototype.slice.call(node.children);
+    return [];
+  }
+
+  function findNode(root, selector) {
+    if (!root) return null;
+    if (typeof root.querySelector === 'function') {
+      try {
+        var found = root.querySelector(selector);
+        if (found) return found;
+      } catch (e) { /* 忽略选择器异常 */ }
+    }
+    if (typeof root.querySelectorAll === 'function') {
+      try {
+        var list = root.querySelectorAll(selector);
+        return list && list.length ? list[0] : null;
+      } catch (e) { /* 忽略选择器异常 */ }
+    }
+    return null;
+  }
+
+  function nodeContains(root, node) {
+    var cur = node;
+    while (cur) {
+      if (cur === root) return true;
+      cur = cur.parentNode || null;
+    }
+    return false;
+  }
+
+  function hasFocusInside(root) {
+    var active = typeof document.activeElement !== 'undefined' ? document.activeElement : null;
+    if (!active) return false;
+    if (typeof root.contains === 'function') {
+      try {
+        if (root.contains(active)) return true;
+      } catch (e) { /* 回退父链检查 */ }
+    }
+    return nodeContains(root, active);
+  }
+
+  function focusNode(node) {
+    if (!node || typeof node.focus !== 'function') return false;
+    try { node.focus({ preventScroll: true }); } catch (e) {
+      try { node.focus(); } catch (e2) { return false; }
+    }
+    return true;
+  }
+
+  function resolveTarget(form, submitter) {
+    var raw = null;
+    if (submitter && typeof submitter.getAttribute === 'function') {
+      var hasFormAction = typeof submitter.hasAttribute === 'function'
+        ? submitter.hasAttribute('formaction')
+        : submitter.getAttribute('formaction') !== null;
+      if (hasFormAction) raw = submitter.getAttribute('formaction');
+    }
+    if (raw === null || raw === undefined) {
+      raw = form && typeof form.getAttribute === 'function' ? form.getAttribute('action') : null;
+    }
+    var text = String(raw || '').trim();
+    if (!text) return null;
+    var path = null;
+    if (text.charAt(0) === '/') {
+      if (text.charAt(1) === '/') return null;
+      path = text.split('#')[0].split('?')[0];
+    } else {
+      try {
+        if (typeof URL !== 'function' || typeof location === 'undefined' || !location.href) return null;
+        var base = new URL(location.href);
+        var resolved = new URL(text, base.href);
+        if (resolved.origin !== base.origin) return null;
+        path = resolved.pathname;
+      } catch (e) { return null; }
+    }
+    var match = path.match(/^\/admin\/reports\/(\d+)\/deep-review\/([a-z]+)$/);
+    if (!match) return null;
+    return { path: path, action: match[2] };
+  }
+
+  function rowIdOfForm(form) {
+    if (!form || typeof form.querySelectorAll !== 'function') return null;
+    var inputs = form.querySelectorAll('input');
+    for (var i = 0; i < inputs.length; i++) {
+      var input = inputs[i];
+      var name = input.name != null ? input.name : (input.getAttribute ? input.getAttribute('name') : null);
+      if (name !== 'id') continue;
+      var value = input.value != null ? input.value : (input.getAttribute ? input.getAttribute('value') : '');
+      if (value !== null && value !== undefined && value !== '') return String(value);
+    }
+    return null;
+  }
+
+  function collectSubmitButtons(root) {
+    if (!root || typeof root.querySelectorAll !== 'function') return [];
+    var nodes = root.querySelectorAll('button, input');
+    var out = [];
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      var tag = String(el.tagName || '').toUpperCase();
+      if (tag === 'BUTTON') {
+        var type = el.getAttribute ? el.getAttribute('type') : el.type;
+        if (!type || String(type).toLowerCase() === 'submit') out.push(el);
+      } else if (tag === 'INPUT') {
+        var inputType = el.getAttribute ? el.getAttribute('type') : el.type;
+        if (String(inputType || '').toLowerCase() === 'submit') out.push(el);
+      }
+    }
+    return out;
+  }
+
+  function disarmArmed(root) {
+    if (!root || typeof root.querySelectorAll !== 'function') return;
+    var buttons = root.querySelectorAll('button');
+    for (var i = 0; i < buttons.length; i++) {
+      var btn = buttons[i];
+      if (btn && btn.dataset && btn.dataset.armed === '1' && typeof disarmConfirmButton === 'function') {
+        disarmConfirmButton(btn);
+      }
+    }
+  }
+
+  function collectOpenRawIds(root) {
+    var ids = [];
+    if (!root || typeof root.querySelectorAll !== 'function') return ids;
+    var nodes = root.querySelectorAll('[data-deep-review-raw]');
+    for (var i = 0; i < nodes.length; i++) {
+      var node = nodes[i];
+      var open = typeof node.hasAttribute === 'function' ? node.hasAttribute('open') : node.open === true;
+      if (!open) continue;
+      var id = node.getAttribute ? node.getAttribute('data-deep-review-raw') : null;
+      if (id !== null && id !== undefined) ids.push(String(id));
+    }
+    return ids;
+  }
+
+  function collectSelections(root) {
+    var out = {};
+    if (!root || typeof root.querySelectorAll !== 'function') return out;
+    var selects = root.querySelectorAll('select');
+    for (var i = 0; i < selects.length; i++) {
+      var select = selects[i];
+      var name = select.name != null ? select.name : (select.getAttribute ? select.getAttribute('name') : null);
+      if (name === 'version' || name === 'topology') out[name] = select.value;
+    }
+    return out;
+  }
+
+  function serializeForm(form, submitter) {
+    var params = new URLSearchParams();
+    var fields = form && typeof form.querySelectorAll === 'function' ? form.querySelectorAll('input, select, textarea') : [];
+    for (var i = 0; i < fields.length; i++) {
+      var el = fields[i];
+      if (!el || el.disabled) continue;
+      var name = el.name != null ? el.name : (el.getAttribute ? el.getAttribute('name') : null);
+      if (!name) continue;
+      var tag = String(el.tagName || '').toUpperCase();
+      var type = String((el.getAttribute ? el.getAttribute('type') : el.type) || '').toLowerCase();
+      if (tag === 'INPUT' && (type === 'checkbox' || type === 'radio') && !el.checked) continue;
+      if (tag === 'BUTTON' || type === 'submit' || type === 'button') continue;
+      var value = el.value;
+      if (value === undefined || value === null) value = el.getAttribute ? (el.getAttribute('value') || '') : '';
+      params.append(String(name), String(value));
+    }
+    if (submitter && submitter.name && !submitter.disabled) {
+      params.append(String(submitter.name), String(submitter.value || ''));
+    }
+    return params;
+  }
+
+  function findButtonInPanel(root, action, rowId) {
+    if (!root || typeof root.querySelectorAll !== 'function') return null;
+    var forms = root.querySelectorAll('form');
+    var suffix = '/deep-review/' + action;
+    for (var i = 0; i < forms.length; i++) {
+      var form = forms[i];
+      if (!form) continue;
+      if (rowId !== null && rowId !== undefined) {
+        var matched = false;
+        var inputs = typeof form.querySelectorAll === 'function' ? form.querySelectorAll('input') : [];
+        for (var a = 0; a < inputs.length; a++) {
+          var input = inputs[a];
+          var name = input.name != null ? input.name : (input.getAttribute ? input.getAttribute('name') : null);
+          if (name !== 'id') continue;
+          var val = input.value != null ? input.value : (input.getAttribute ? input.getAttribute('value') : '');
+          if (String(val) === String(rowId)) { matched = true; break; }
+        }
+        if (!matched) continue;
+      }
+      var formAction = form.getAttribute ? (form.getAttribute('action') || '') : '';
+      var controls = typeof form.querySelectorAll === 'function' ? form.querySelectorAll('button, input') : [];
+      for (var j = 0; j < controls.length; j++) {
+        var el = controls[j];
+        var tag = String(el.tagName || '').toUpperCase();
+        if (tag === 'BUTTON') {
+          var bt = el.getAttribute ? el.getAttribute('type') : el.type;
+          if (bt && String(bt).toLowerCase() !== 'submit') continue;
+        } else if (tag === 'INPUT') {
+          var it = el.getAttribute ? el.getAttribute('type') : el.type;
+          if (String(it || '').toLowerCase() !== 'submit') continue;
+        } else {
+          continue;
+        }
+        var fa = el.getAttribute ? el.getAttribute('formaction') : null;
+        var effective = fa || formAction;
+        if (effective && effective.length >= suffix.length && effective.slice(-suffix.length) === suffix) return el;
+      }
+    }
+    return null;
+  }
+
+  function feedbackContainer(root, action) {
+    if (action === 'quota') {
+      var quota = findNode(root, '.deep-review-quota');
+      if (quota) return quota;
+    }
+    return findNode(root, '[data-deep-review-feedback]') || root;
+  }
+
+  function clearResults(root) {
+    if (!root || typeof root.querySelectorAll !== 'function') return;
+    var nodes = root.querySelectorAll('[data-deep-review-result]');
+    for (var i = 0; i < nodes.length; i++) removeNode(nodes[i]);
+  }
+
+  function applyClientFeedback(root, action, message, type) {
+    if (!root) return;
+    clearResults(root);
+    var isError = type === 'error';
+    var node = document.createElement('div');
+    node.className = 'flash ' + (isError ? 'error' : 'ok') + (action === 'quota' ? ' deep-review-quota-result' : ' deep-review-result');
+    if (typeof node.setAttribute === 'function') {
+      node.setAttribute('data-deep-review-result', '');
+      node.setAttribute('tabindex', '-1');
+      node.setAttribute('role', isError ? 'alert' : 'status');
+    }
+    node.textContent = String(message === null || message === undefined ? '' : message);
+    var box = feedbackContainer(root, action);
+    if (box && typeof box.appendChild === 'function') box.appendChild(node);
+  }
+
+  function restoreOpenRaw(root, ids) {
+    if (!root || !ids || !ids.length || typeof root.querySelectorAll !== 'function') return;
+    var wanted = {};
+    for (var i = 0; i < ids.length; i++) wanted[ids[i]] = true;
+    var nodes = root.querySelectorAll('[data-deep-review-raw]');
+    for (var j = 0; j < nodes.length; j++) {
+      var node = nodes[j];
+      var id = node.getAttribute ? node.getAttribute('data-deep-review-raw') : null;
+      if (id === null || id === undefined || !wanted[String(id)]) continue;
+      if (typeof node.setAttribute === 'function') node.setAttribute('open', '');
+      try { node.open = true; } catch (e) { /* 忽略只读属性异常 */ }
+    }
+  }
+
+  function restoreSelections(root, selections) {
+    if (!root || !selections || typeof root.querySelectorAll !== 'function') return;
+    var selects = root.querySelectorAll('select');
+    for (var i = 0; i < selects.length; i++) {
+      var select = selects[i];
+      var name = select.name != null ? select.name : (select.getAttribute ? select.getAttribute('name') : null);
+      if ((name !== 'version' && name !== 'topology') || !Object.prototype.hasOwnProperty.call(selections, name)) continue;
+      var wanted = String(selections[name]);
+      var options = select.options || (typeof select.querySelectorAll === 'function' ? select.querySelectorAll('option') : []);
+      for (var j = 0; j < options.length; j++) {
+        var option = options[j];
+        var value = option.value !== null && option.value !== undefined && option.value !== ''
+          ? String(option.value) : String(option.textContent || '').trim();
+        if (value === wanted) { select.value = wanted; break; }
+      }
+    }
+  }
+
+  function parsePanelFragment(html) {
+    var source = String(html);
+    if (typeof DOMParser === 'function') {
+      try {
+        var parsed = new DOMParser().parseFromString(source, 'text/html');
+        var section = parsed && typeof parsed.querySelector === 'function' ? parsed.querySelector('section#deep-review') : null;
+        if (section && (!section.id || section.id === 'deep-review')
+          && (!section.tagName || String(section.tagName).toUpperCase() === 'SECTION')) return section;
+      } catch (e) { /* 回退 template 解析 */ }
+    }
+    if (typeof document.createElement === 'function') {
+      try {
+        var template = document.createElement('template');
+        if (template) {
+          template.innerHTML = source;
+          var root = template.content || template;
+          var found = root && typeof root.querySelector === 'function' ? root.querySelector('section#deep-review') : null;
+          if (found && (!found.id || found.id === 'deep-review')
+            && (!found.tagName || String(found.tagName).toUpperCase() === 'SECTION')) return found;
+        }
+      } catch (e) { /* 忽略解析异常 */ }
+    }
+    return null;
+  }
+
+  function replacePanelChildren(root, children) {
+    var oldChildren = childList(root);
+    for (var i = 0; i < oldChildren.length; i++) removeNode(oldChildren[i]);
+    for (var j = 0; j < children.length; j++) {
+      if (typeof root.appendChild === 'function') root.appendChild(children[j]);
+    }
+  }
+
+  function nonJsonMessage(status) {
+    if (status === 429) return '请求过于频繁，请稍后再试。';
+    return status ? '请求失败（HTTP ' + status + '），请刷新页面后重试。' : '请求失败，请刷新页面后重试。';
+  }
+
+  function startRequest(form, submitter, target, rowId, snapshot, params, csrf) {
+    reqSeq += 1;
+    var mySeq = reqSeq;
+    activeSeq = mySeq;
+    if (typeof panel.setAttribute === 'function') panel.setAttribute('aria-busy', 'true');
+
+    var locked = collectSubmitButtons(panel).map(function (el) { return { el: el, wasDisabled: !!el.disabled }; });
+    for (var i = 0; i < locked.length; i++) locked[i].el.disabled = true;
+
+    var controller = typeof AbortController === 'function' ? new AbortController() : null;
+    var timer = null;
+
+    function isCurrent() { return activeSeq === mySeq; }
+    function clearTimer() {
+      if (timer !== null && typeof clearTimeout === 'function') {
+        try { clearTimeout(timer); } catch (e) { /* 忽略定时器清理异常 */ }
+      }
+      timer = null;
+    }
+    function releaseBusy() {
+      if (typeof panel.removeAttribute === 'function') panel.removeAttribute('aria-busy');
+      else if (typeof panel.setAttribute === 'function') panel.setAttribute('aria-busy', 'false');
+    }
+    function releaseButtons() {
+      for (var j = 0; j < locked.length; j++) locked[j].el.disabled = locked[j].wasDisabled;
+    }
+    function focusAfter() {
+      if (!snapshot.hadFocusInside) return;
+      var trigger = findButtonInPanel(panel, target.action, rowId);
+      if (trigger && focusNode(trigger)) return;
+      var result = findNode(panel, '[data-deep-review-result]');
+      if (result && focusNode(result)) return;
+      var heading = findNode(panel, 'h2');
+      if (heading) focusNode(heading);
+    }
+    function abortController() {
+      if (controller && typeof controller.abort === 'function') {
+        try { controller.abort(); } catch (e) { /* 忽略中止异常 */ }
+      }
+    }
+    function finalize() {
+      if (!isCurrent()) return;
+      clearTimer();
+      activeSeq = 0;
+      releaseBusy();
+      releaseButtons();
+      focusAfter();
+    }
+
+    timer = setTimeout(function () {
+      if (!isCurrent()) return;
+      timer = null;
+      activeSeq = 0;
+      abortController();
+      releaseBusy();
+      releaseButtons();
+      applyClientFeedback(panel, target.action, '请求超时，请稍后检查最新状态或重试。', 'error');
+      focusAfter();
+    }, TIMEOUT_MS);
+
+    var options = {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'Accept': 'application/json',
+        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+        'X-CSRF-Token': csrf || '',
+      },
+      body: params.toString(),
+    };
+    if (controller && controller.signal) options.signal = controller.signal;
+
+    function handleAuthExpired() {
+      applyClientFeedback(panel, target.action, '登录已过期，请重新登录。', 'error');
+    }
+
+    function handleResponse(res, text) {
+      var status = res && typeof res.status === 'number' ? res.status : 0;
+      if (status === 403) {
+        var bodyText = String(text || '');
+        var forbidden = bodyText.indexOf('来源校验失败') >= 0 ? '来源校验失败，请刷新页面后重试。'
+          : bodyText.indexOf('表单已过期') >= 0 ? '表单已过期，请刷新页面后重试。'
+            : '请求被拒绝，请刷新页面后重试。';
+        applyClientFeedback(panel, target.action, forbidden, 'error');
+        return;
+      }
+      var contentType = '';
+      try {
+        contentType = res && res.headers && typeof res.headers.get === 'function'
+          ? (res.headers.get('content-type') || '') : '';
+      } catch (e) { contentType = ''; }
+      if (!/application\/json/i.test(contentType)) {
+        applyClientFeedback(panel, target.action, nonJsonMessage(status), 'error');
+        return;
+      }
+      var data = null;
+      try { data = JSON.parse(String(text || '')); } catch (e) { data = null; }
+      if (!data || typeof data !== 'object' || Array.isArray(data) || typeof data.message !== 'string') {
+        applyClientFeedback(panel, target.action, nonJsonMessage(status), 'error');
+        return;
+      }
+      var feedbackType = data.ok === true || data.type === 'ok' ? 'ok' : 'error';
+      if (typeof data.html === 'string' && data.html.trim()) {
+        var fresh = parsePanelFragment(data.html);
+        if (!fresh) {
+          applyClientFeedback(panel, target.action, '响应内容异常，请刷新页面后重试。', 'error');
+          return;
+        }
+        replacePanelChildren(panel, childList(fresh));
+        restoreOpenRaw(panel, snapshot.openRawIds);
+        restoreSelections(panel, snapshot.selections);
+        return;
+      }
+      if (typeof data.html === 'string' || data.html === null || data.html === undefined) {
+        if (typeof data.html === 'string' && data.html.trim()) return;
+        applyClientFeedback(panel, target.action, data.message, feedbackType);
+        return;
+      }
+      applyClientFeedback(panel, target.action, '响应内容异常，请刷新页面后重试。', 'error');
+    }
+
+    var pending;
+    try {
+      pending = fetch(target.path, options);
+    } catch (e) {
+      if (isCurrent()) applyClientFeedback(panel, target.action, '网络异常，请求未能完成，请检查连接后重试。', 'error');
+      finalize();
+      return;
+    }
+    Promise.resolve(pending).then(function (res) {
+      if (!isCurrent()) return;
+      if (res && (res.status === 401 || res.redirected === true)) {
+        handleAuthExpired();
+        return;
+      }
+      var reading;
+      try {
+        reading = res && typeof res.text === 'function' ? res.text() : '';
+      } catch (e) { throw e; }
+      return Promise.resolve(reading).then(function (text) {
+        if (!isCurrent()) return;
+        try {
+          handleResponse(res, text);
+        } catch (e) {
+          if (isCurrent()) applyClientFeedback(panel, target.action, '更新面板失败，请刷新页面后重试。', 'error');
+        }
+      });
+    }).catch(function () {
+      if (!isCurrent()) return;
+      applyClientFeedback(panel, target.action, '网络异常，请求未能完成，请检查连接后重试。', 'error');
+    }).then(function () {
+      finalize();
+    });
+  }
+
+  panel.addEventListener('click', function (e) {
+    var target = e.target;
+    var btn = target && typeof target.closest === 'function'
+      ? target.closest('button, input[type="submit"]') : null;
+    if (!btn || btn.disabled) return;
+    var form = btn.form || (typeof btn.closest === 'function' ? btn.closest('form') : null);
+    lastSubmitClick = { btn: btn, form: form || null };
+    if (typeof setTimeout === 'function') {
+      setTimeout(function () {
+        if (lastSubmitClick && lastSubmitClick.btn === btn) lastSubmitClick = null;
+      }, 0);
+    }
+  });
+
+  panel.addEventListener('submit', function (e) {
+    if (activeSeq !== 0) {
+      if (typeof e.preventDefault === 'function') e.preventDefault();
+      return;
+    }
+    if (e.defaultPrevented) return;
+    var form = e.target;
+    if (!form) return;
+    var submitter = e.submitter || null;
+    if (!submitter && lastSubmitClick) {
+      if (!lastSubmitClick.form || lastSubmitClick.form === form) submitter = lastSubmitClick.btn;
+    }
+    lastSubmitClick = null;
+    var target = resolveTarget(form, submitter);
+    if (!target) return;
+    if (typeof e.preventDefault === 'function') e.preventDefault();
+    disarmArmed(panel);
+    var rowId = rowIdOfForm(form);
+    var snapshot = {
+      openRawIds: collectOpenRawIds(panel),
+      selections: collectSelections(panel),
+      hadFocusInside: hasFocusInside(panel),
+    };
+    var params = serializeForm(form, submitter);
+    var csrf = params.get('_csrf') || '';
+    startRequest(form, submitter, target, rowId, snapshot, params, csrf);
   });
 })();

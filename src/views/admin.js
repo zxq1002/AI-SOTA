@@ -605,18 +605,21 @@ function stagedPanel(report, versions, subscribers, csrf) {
   </section>`;
 }
 
-function deepReviewPanel(report, versions, rows, paidKey, csrf, quotaFlash = null) {
+export function deepReviewPanel(report, versions, rows, paidKey, csrf, feedback = null) {
   if (!rows) return '';
   const base = `/admin/reports/${report.id}/deep-review`;
   const button = (row, action, label, confirm) => postForm(`${base}/${action}`, csrf,
     html`<input type="hidden" name="id" value="${row.id}">${confirm ? confirmBtn(label, confirm) : html`<button class="btn sm">${label}</button>`}`);
   const status = { estimated: '已预估', pending: '排队中', running: '评审中', submitting: '待确认', succeeded: '已完成', failed: '失败' };
+  const quotaFeedback = feedback && feedback.action === 'quota' ? feedback : null;
+  const panelFeedback = feedback && feedback.action !== 'quota' ? feedback : null;
+  const roleOf = (item) => item.type === 'error' ? 'alert' : 'status';
   return html`<section class="panel" id="deep-review">
-    <h2>Google Deep Review</h2>
+    <h2 tabindex="-1">Google Deep Review</h2>
     <p class="desc">预估与提交均会向 Google 上传所选版本全文（含私密内容）。请确认已获授权。提交可能计费${paidKey ? '，使用已配置的 Gemini 计费项目' : ''}，预估金额仅供参考。</p>
     <div class="deep-review-quota">
       ${postForm(base + '/quota', csrf, html`<button class="btn sm">查询滑动窗口额度</button>`)}
-      ${quotaFlash ? html`<div class="flash ${quotaFlash.type || ''} deep-review-quota-result" role="${quotaFlash.type === 'error' ? 'alert' : 'status'}">${quotaFlash.text}</div>` : ''}
+      ${quotaFeedback ? html`<div class="flash ${quotaFeedback.type || ''} deep-review-quota-result" data-deep-review-result tabindex="-1" role="${roleOf(quotaFeedback)}">${quotaFeedback.text}</div>` : ''}
     </div>
     <form method="post" action="${base}/estimate">${csrfField(csrf)}
       <input type="hidden" name="requestId" value="${randomUUID()}">
@@ -625,12 +628,13 @@ function deepReviewPanel(report, versions, rows, paidKey, csrf, quotaFlash = nul
       <button class="btn" type="submit">预估费用</button>
       <button class="btn primary" type="submit" formaction="${base}/submit" data-confirm="确认外发并提交？">提交外审</button>
     </form>
-    ${rows.length ? html`<p class="hint">清理或删除预估会移除共享远端文档及其全部远端评审，本地评审结果保留。</p>` : ''}
-    ${rows.map(row => html`<div class="field"><strong>#${row.id} · r${row.seq} · ${JSON.parse(row.run_config).topology} · ${status[row.status]}</strong>
+    <div class="deep-review-feedback" data-deep-review-feedback>${panelFeedback ? html`<div class="flash ${panelFeedback.type || ''} deep-review-result" data-deep-review-result tabindex="-1" role="${roleOf(panelFeedback)}">${panelFeedback.text}</div>` : ''}</div>
+    ${rows.length ? html`<p class="hint">清理或删除预估会移除共享远端文档及其全部远端评审，本地评审结果保留。</p>` : html`<p class="hint" data-deep-review-empty>暂无外审记录</p>`}
+    ${rows.map(row => html`<div class="field" data-deep-review-row="${row.id}"><strong>#${row.id} · r${row.seq} · ${JSON.parse(row.run_config).topology} · ${status[row.status]}</strong>
       <span>${row.created_at} UTC ${row.estimate} ${row.error}</span>
       ${['pending', 'running'].includes(row.status) ? button(row, 'refresh', '刷新进度') : ''}
       ${row.status === 'submitting' ? button(row, 'recover', '用原请求恢复', '可能计费，确认恢复？') : ''}
-      ${row.raw_text ? html`<details class="fold"><summary>查看外审原文</summary><pre class="pre-research-raw">${row.raw_text}</pre></details>` : ''}
+      ${row.raw_text ? html`<details class="fold" data-deep-review-raw="${row.id}"><summary>查看外审原文</summary><pre class="pre-research-raw">${row.raw_text}</pre></details>` : ''}
       ${row.document_deleted_at ? '远端已清理' : ['estimated', 'succeeded', 'failed'].includes(row.status) ? button(row, 'clean', '清理远端文档', '确认清理？') : ''}
       ${row.status === 'estimated' || (row.status === 'failed' && !row.operation_name)
         ? button(row, 'discard', row.status === 'estimated' ? '删除预估并清理' : '删除失败记录并清理', '确认删除？') : ''}
@@ -643,9 +647,14 @@ export function reportAdminPage({ report, review, versions, deepReviews, paidKey
   const cf = cloudflare || { enabled: true, configured: false };
   const cfLabel = cf.enabled === false ? '刷新 Cloudflare 缓存（已关闭）' : cf.configured ? '刷新 Cloudflare 缓存' : '刷新 Cloudflare 缓存（未配置）';
   // 仅当作用域匹配当前报告且 Deep Review 面板实际渲染时在面板内消费，其余情况保留为顶部全局 Flash。
-  const quotaFlash = flash && flash.scope === 'deep-review-quota' && flash.reportId === report.id && deepReviews
-    ? flash : null;
-  const layoutFlash = quotaFlash ? null : flash;
+  const deepReviewFlash = flash && (flash.scope === 'deep-review' || flash.scope === 'deep-review-quota')
+    && flash.reportId === report.id && deepReviews
+    ? {
+      type: flash.type,
+      text: flash.text,
+      action: flash.scope === 'deep-review-quota' ? 'quota' : (flash.action || ''),
+    } : null;
+  const layoutFlash = deepReviewFlash ? null : flash;
   const body = html`
   ${reportTabs('list', draftCount)}
   <div class="page-head">
@@ -665,7 +674,7 @@ export function reportAdminPage({ report, review, versions, deepReviews, paidKey
 
   ${reviewBanner(review)}
   ${stagedPanel(report, versions, subscribers, csrf)}
-  ${deepReviewPanel(report, versions, deepReviews, paidKey, csrf, quotaFlash)}
+  ${deepReviewPanel(report, versions, deepReviews, paidKey, csrf, deepReviewFlash)}
 
   <section class="panel">
     <h2>版本</h2>

@@ -1635,8 +1635,8 @@ test('后台报告导航收敛为 7 个一级入口，报告二级菜单覆盖�
   assert.match(detailTabs, /href="\/admin\/upload"\s*>上传报告<\/a>/);
 });
 
-test('Deep Review 额度结果在区块内按钮后展示，隐藏或跨报告时回退顶部全局 Flash，窄屏折行不溢出', async () => {
-  const { reportAdminPage } = await import('../src/views/admin.js');
+test('Deep Review 全动作结果在面板内展示，隐藏或跨报告时回退顶部全局 Flash，窄屏折行不溢出', async () => {
+  const { reportAdminPage, deepReviewPanel } = await import('../src/views/admin.js');
   const report = {
     id: 42, title: '外审测试报告', slug: 'deep-review-view', short_code: '', visibility: 'public',
     pinned: false, status: 'published', staged_seq: null, category: 'ai-infra',
@@ -1659,7 +1659,7 @@ test('Deep Review 额度结果在区块内按钮后展示，隐藏或跨报告�
   const ok = renderPage({ type: 'ok', text: quotaText, scope: 'deep-review-quota', reportId: 42 });
   const panel = panelOf(ok);
   assert.match(panel, /<div class="deep-review-quota">/);
-  assert.match(panel, /<div class="flash ok deep-review-quota-result" role="status">滚动 7 天额度 1，已用 1，免费可用共 3 次（含奖励 3 次）<\/div>/);
+  assert.match(panel, /<div class="flash ok deep-review-quota-result" data-deep-review-result tabindex="-1" role="status">滚动 7 天额度 1，已用 1，免费可用共 3 次（含奖励 3 次）<\/div>/);
   const formAt = panel.indexOf('/admin/reports/42/deep-review/quota');
   const formEnd = panel.indexOf('</form>', formAt);
   assert.ok(formAt >= 0 && formEnd > formAt && panel.indexOf('deep-review-quota-result') > formEnd, '结果节点紧随额度表单按钮之后');
@@ -1667,12 +1667,72 @@ test('Deep Review 额度结果在区块内按钮后展示，隐藏或跨报告�
   assert.equal((ok.match(/滚动 7 天额度 1/g) || []).length, 1);
 
   const err = renderPage({ type: 'error', text: 'Deep Review 上游请求失败（HTTP 401）', scope: 'deep-review-quota', reportId: 42 });
-  assert.match(panelOf(err), /<div class="flash error deep-review-quota-result" role="alert">Deep Review 上游请求失败（HTTP 401）<\/div>/);
+  assert.match(panelOf(err), /<div class="flash error deep-review-quota-result" data-deep-review-result tabindex="-1" role="alert">Deep Review 上游请求失败（HTTP 401）<\/div>/);
   assert.equal(topOf(err), '');
+
+  // 全部 7 个动作的成功/失败均进入面板对应结果区，顶部不重复
+  for (const action of ['quota', 'estimate', 'submit', 'refresh', 'recover', 'clean', 'discard']) {
+    for (const type of ['ok', 'error']) {
+      const text = `动作结果-${action}-${type}`;
+      const page = renderPage({ type, text, scope: 'deep-review', reportId: 42, action });
+      const bodyPanel = panelOf(page);
+      const role = type === 'error' ? 'alert' : 'status';
+      const container = action === 'quota' ? 'deep-review-quota-result' : 'deep-review-result';
+      assert.ok(bodyPanel.includes(text), `${action}/${type} 应在面板内显示`);
+      assert.match(bodyPanel, new RegExp(`<div class="flash ${type} ${container}" data-deep-review-result tabindex="-1" role="${role}">${text}</div>`));
+      assert.equal((bodyPanel.match(new RegExp(text, 'g')) || []).length, 1);
+      assert.equal(topOf(page), '', `${action}/${type} 顶部不得重复`);
+      if (action === 'quota') assert.doesNotMatch(bodyPanel, /class="flash[^"]*deep-review-result"/);
+      else assert.doesNotMatch(bodyPanel, /class="flash[^"]*deep-review-quota-result"/);
+    }
+  }
+
+  // discard 移除最后一条记录后两种成功文案仍留在面板内，空列表提示与清理说明正确切换
+  for (const text of ['已删除预估记录并清理远端文档', '已删除失败记录并清理远端文档']) {
+    const page = renderPage({ type: 'ok', text, scope: 'deep-review', reportId: 42, action: 'discard' }, []);
+    const bodyPanel = panelOf(page);
+    assert.match(bodyPanel, /<div class="deep-review-feedback" data-deep-review-feedback>/);
+    assert.ok(bodyPanel.includes(`role="status">${text}</div>`));
+    assert.match(bodyPanel, /data-deep-review-empty/);
+    assert.match(bodyPanel, /暂无外审记录/);
+    assert.doesNotMatch(bodyPanel, /清理或删除预估会移除共享远端文档/);
+    assert.equal(topOf(page), '');
+  }
+
+  // 记录行、原文折叠与转义标识
+  const rows = [
+    {
+      id: 5, seq: 1, status: 'failed', run_config: JSON.stringify({ topology: 'HIGH' }),
+      created_at: '2027-01-01 00:00:00', estimate: '', error: '<img src=x onerror=alert(1)>',
+      raw_text: '<script>外审原文</script>', operation_name: null, document_deleted_at: null,
+    },
+    {
+      id: 6, seq: 1, status: 'pending', run_config: JSON.stringify({ topology: 'MID' }),
+      created_at: '2027-01-01 00:00:00', estimate: '', error: '',
+      raw_text: null, operation_name: 'operations/documents/d/reviews/o', document_deleted_at: null,
+    },
+  ];
+  const rowsPage = renderPage(null, rows);
+  const rowsPanel = panelOf(rowsPage);
+  assert.match(rowsPanel, /<h2 tabindex="-1">Google Deep Review<\/h2>/);
+  assert.match(rowsPanel, /data-deep-review-row="5"/);
+  assert.match(rowsPanel, /<details class="fold" data-deep-review-raw="5">/);
+  assert.match(rowsPanel, /&lt;script&gt;外审原文&lt;\/script&gt;/);
+  assert.doesNotMatch(rowsPanel, /<script>外审原文/);
+  assert.match(rowsPanel, /&lt;img src=x onerror=alert\(1\)&gt;/);
+  assert.match(rowsPanel, /data-deep-review-row="6"/);
+  assert.match(rowsPanel, /刷新进度/);
+  assert.match(rowsPanel, /删除失败记录并清理/);
+  assert.match(rowsPanel, /name="requestId" value="[0-9a-f-]{36}"/);
+  assert.ok(String(deepReviewPanel(report, versions, rows, false, 'c', null)).includes('data-deep-review-row="5"'));
 
   const mismatch = renderPage({ type: 'ok', text: quotaText, scope: 'deep-review-quota', reportId: 43 });
   assert.match(topOf(mismatch), new RegExp(`<div class="flash ok" role="status">${quotaText}</div>`));
   assert.doesNotMatch(panelOf(mismatch), /deep-review-quota-result|滚动 7 天额度/);
+
+  const mismatchNew = renderPage({ type: 'ok', text: '新作用域提示', scope: 'deep-review', reportId: 43, action: 'estimate' });
+  assert.match(topOf(mismatchNew), /<div class="flash ok" role="status">新作用域提示<\/div>/);
+  assert.doesNotMatch(panelOf(mismatchNew), /新作用域提示/);
 
   const hidden = renderPage({ type: 'ok', text: quotaText, scope: 'deep-review-quota', reportId: 42 }, null);
   assert.equal(panelOf(hidden), '');
@@ -1692,6 +1752,24 @@ test('Deep Review 额度结果在区块内按钮后展示，隐藏或跨报告�
   assert.match(resultRule, /max-width: 100%;/);
   assert.match(resultRule, /overflow-wrap: anywhere;/);
   assert.doesNotMatch(resultRule, /position:\s*absolute/);
+  const feedbackRule = css.match(/\.deep-review-feedback \{[^}]*\}/)?.[0] || '';
+  assert.match(feedbackRule, /min-width: 0;/);
+  assert.match(feedbackRule, /max-width: 100%;/);
+  assert.match(feedbackRule, /overflow-wrap: anywhere;/);
+  assert.doesNotMatch(feedbackRule, /position:\s*absolute/);
+  assert.match(css, /\.deep-review-feedback:empty \{[^}]*display: none;/);
+  const feedbackFlashRule = css.match(/\.deep-review-feedback \.flash \{[^}]*\}/)?.[0] || '';
+  assert.match(feedbackFlashRule, /min-width: 0;/);
+  assert.match(feedbackFlashRule, /max-width: 100%;/);
+  assert.match(feedbackFlashRule, /overflow-wrap: anywhere;/);
+  assert.doesNotMatch(feedbackFlashRule, /position:\s*absolute/);
+  const fieldRule = css.match(/#deep-review \.field \{[^}]*\}/)?.[0] || '';
+  assert.match(fieldRule, /min-width: 0;/);
+  assert.match(fieldRule, /max-width: 100%;/);
+  assert.match(fieldRule, /overflow-wrap: anywhere;/);
+  assert.doesNotMatch(fieldRule, /position:\s*absolute/);
+  assert.match(css, /\[data-deep-review-result\]:focus-visible/);
+  assert.match(css, /#deep-review > h2:focus-visible/);
 });
 
 test('报告子页面统一展示报告二级菜单并正确高亮，全量脱敏复查文案与按钮分支持续一致', async () => {
@@ -2404,4 +2482,682 @@ test('admin.js 受理 POST 挂起时总截止自动中止并保留缓存', async
   panelDeadline.fn();
   assert.equal(submit.disabled, false);
   assert.ok(status.children.some((n) => n.type === 'button'));
+});
+
+function deepReviewVmHarness(fetchImpl, options = {}) {
+  const script = readFileSync(new URL('../public/js/admin.js', import.meta.url), 'utf8');
+  const parsed = new Map();
+  const timers = [];
+  let nextTimer = 1;
+  let document;
+
+  function matchesSelector(node, selector) {
+    return String(selector).split(',').some((part) => {
+      const trimmed = part.trim();
+      if (!trimmed) return false;
+      const tokens = trimmed.match(/[a-zA-Z0-9-]+|#[^.#\[\]\s]+|\.[^.#\[\]\s]+|\[[^\]]+\]/g) || [];
+      if (!tokens.length) return false;
+      for (const token of tokens) {
+        if (token.startsWith('#')) {
+          if (node.id !== token.slice(1)) return false;
+        } else if (token.startsWith('.')) {
+          if (!(node.attrs.class || '').split(/\s+/).includes(token.slice(1))) return false;
+        } else if (token.startsWith('[')) {
+          const inner = token.slice(1, -1).trim();
+          const eq = inner.indexOf('=');
+          if (eq < 0) {
+            if (!node.hasAttribute(inner)) return false;
+          } else {
+            const name = inner.slice(0, eq).trim();
+            let value = inner.slice(eq + 1).trim();
+            if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+              value = value.slice(1, -1);
+            }
+            if (node.getAttribute(name) !== value) return false;
+          }
+        } else if (node.tagName !== token.toUpperCase()) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }
+
+  function queryAll(root, selector) {
+    const out = [];
+    const visit = (node) => {
+      for (const child of node.children) {
+        if (child.tagName !== '#TEXT' && matchesSelector(child, selector)) out.push(child);
+        visit(child);
+      }
+    };
+    visit(root);
+    return out;
+  }
+
+  function createNode(tag) {
+    const node = {
+      tagName: String(tag).toUpperCase(),
+      attrs: {},
+      dataset: {},
+      children: [],
+      parentNode: null,
+      textContent: '',
+      value: '',
+      name: '',
+      type: '',
+      disabled: false,
+      checked: false,
+      open: false,
+      options: null,
+      style: {},
+      listeners: {},
+      appendChild(child) {
+        if (!child) return child;
+        if (child.parentNode && child.parentNode !== this && typeof child.parentNode.removeChild === 'function') {
+          child.parentNode.removeChild(child);
+        }
+        child.parentNode = this;
+        if (this.children.indexOf(child) === -1) this.children.push(child);
+        return child;
+      },
+      removeChild(child) {
+        const i = this.children.indexOf(child);
+        if (i >= 0) this.children.splice(i, 1);
+        if (child) child.parentNode = null;
+        return child;
+      },
+      replaceChildren(...items) {
+        for (const child of [...this.children]) this.removeChild(child);
+        for (const child of items) this.appendChild(child);
+      },
+      setAttribute(name, value) {
+        const v = String(value);
+        this.attrs[name] = v;
+        if (name === 'name') this.name = v;
+        if (name === 'value') this.value = v;
+        if (name === 'type') this.type = v;
+        if (name === 'open') this.open = true;
+        if (name.startsWith('data-')) {
+          const key = name.slice(5).replace(/-([a-z])/g, (_m, c) => c.toUpperCase());
+          this.dataset[key] = v;
+        }
+      },
+      getAttribute(name) {
+        return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null;
+      },
+      hasAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name); },
+      removeAttribute(name) {
+        delete this.attrs[name];
+        if (name === 'open') this.open = false;
+        if (name.startsWith('data-')) {
+          const key = name.slice(5).replace(/-([a-z])/g, (_m, c) => c.toUpperCase());
+          delete this.dataset[key];
+        }
+      },
+      addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
+      focus(focusOptions) { if (document) document.activeElement = this; this.lastFocusOptions = focusOptions; },
+      contains(other) {
+        let cur = other;
+        while (cur) { if (cur === this) return true; cur = cur.parentNode; }
+        return false;
+      },
+      closest(selector) {
+        let cur = this;
+        while (cur) { if (cur.matches && cur.matches(selector)) return cur; cur = cur.parentNode; }
+        return null;
+      },
+      matches(selector) { return matchesSelector(this, selector); },
+      querySelector(selector) { return queryAll(this, selector)[0] || null; },
+      querySelectorAll(selector) { return queryAll(this, selector); },
+    };
+    Object.defineProperty(node, 'childNodes', { get() { return node.children; } });
+    Object.defineProperty(node, 'firstChild', { get() { return node.children[0] || null; } });
+    Object.defineProperty(node, 'className', {
+      get() { return node.attrs.class || ''; },
+      set(v) { node.attrs.class = String(v); },
+    });
+    Object.defineProperty(node, 'id', {
+      get() { return node.attrs.id || ''; },
+      set(v) { node.attrs.id = String(v); },
+    });
+    Object.defineProperty(node, 'classList', {
+      value: {
+        add(name) {
+          const set = new Set((node.attrs.class || '').split(/\s+/).filter(Boolean));
+          set.add(name); node.attrs.class = [...set].join(' ');
+        },
+        remove(name) {
+          const set = new Set((node.attrs.class || '').split(/\s+/).filter(Boolean));
+          set.delete(name); node.attrs.class = [...set].join(' ');
+        },
+        contains(name) { return (node.attrs.class || '').split(/\s+/).includes(name); },
+      },
+    });
+    return node;
+  }
+
+  const panel = createNode('section');
+  panel.setAttribute('id', 'deep-review');
+  panel.setAttribute('class', 'panel');
+  document = {
+    activeElement: null,
+    listeners: {},
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
+    getElementById(id) { return id === 'deep-review' ? panel : null; },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    createElement(tag) { return createNode(tag); },
+    createTextNode(text) { const n = createNode('#text'); n.textContent = String(text); return n; },
+  };
+
+  function el(tag, attrs = {}, props = {}) {
+    const node = createNode(tag);
+    for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+    for (const [key, value] of Object.entries(props)) node[key] = value;
+    return node;
+  }
+  function input(form, attrs = {}) {
+    const node = el('input', { type: 'hidden', ...attrs });
+    form.appendChild(node);
+    return node;
+  }
+  function button(form, attrs = {}, text = '') {
+    const node = el('button', attrs, { textContent: text });
+    form.appendChild(node);
+    return node;
+  }
+  function select(form, name, choices, value) {
+    const node = el('select', { name });
+    node.options = choices.map((choice) => {
+      const option = createNode('option');
+      if (choice.value !== undefined) option.setAttribute('value', choice.value);
+      option.textContent = choice.text || choice.value || '';
+      if (choice.value === undefined || choice.value === '') option.value = option.textContent;
+      return option;
+    });
+    node.value = value;
+    form.appendChild(node);
+    return node;
+  }
+  function fireClick(target) {
+    const event = {
+      target,
+      defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true; },
+    };
+    const chain = [];
+    let cur = target;
+    while (cur) { chain.push(cur); cur = cur.parentNode; }
+    chain.push(document);
+    for (const node of chain) {
+      const list = node === document ? (document.listeners.click || []) : (node.listeners.click || []);
+      for (const fn of list) fn(event);
+    }
+    return event;
+  }
+  function fireSubmit(form, submitter) {
+    const event = {
+      target: form,
+      submitter: submitter || null,
+      defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true; },
+    };
+    for (const fn of panel.listeners.submit || []) fn(event);
+    for (const fn of document.listeners.submit || []) fn(event);
+    return event;
+  }
+
+  const location = { href: options.href || 'https://reports.test/admin/reports/7' };
+  const context = {
+    document, console, Date, Promise, URLSearchParams, location,
+    setTimeout(fn, ms) {
+      const id = nextTimer++;
+      timers.push({ id, fn, ms, cleared: false });
+      return id;
+    },
+    clearTimeout(id) {
+      const timer = timers.find((item) => item.id === id);
+      if (timer) timer.cleared = true;
+    },
+    fetch: fetchImpl,
+    DOMParser: function DOMParser() {
+      this.parseFromString = (html) => ({
+        querySelector(selector) {
+          if (selector === 'section#deep-review') return parsed.get(html) || null;
+          return null;
+        },
+      });
+    },
+  };
+  if (options.AbortController !== null) context.AbortController = options.AbortController || AbortController;
+
+  return {
+    document, panel, parsed, timers, context, location, createNode, el, input, button, select, fireClick, fireSubmit,
+    run() { runInNewContext(script, context); },
+    timersOf(ms) { return timers.filter((item) => item.ms === ms); },
+  };
+}
+
+function deepReviewScenarioPanel(h) {
+  const { panel, el, input, button, select } = h;
+  const heading = el('h2', { tabindex: '-1' }, { textContent: 'Google Deep Review' });
+  panel.appendChild(heading);
+  const quotaForm = el('form', { method: 'post', action: '/admin/reports/7/deep-review/quota' });
+  input(quotaForm, { name: '_csrf', value: 'csrf-1' });
+  const quotaBtn = button(quotaForm, { class: 'btn sm' }, '查询滑动窗口额度');
+  panel.appendChild(quotaForm);
+  const estimateForm = el('form', { method: 'post', action: '/admin/reports/7/deep-review/estimate' });
+  const csrfInput = input(estimateForm, { name: '_csrf', value: 'csrf-1' });
+  const requestIdInput = input(estimateForm, { name: 'requestId', value: 'req-1' });
+  const versionSelect = select(estimateForm, 'version', [{ value: '10', text: 'r1' }, { value: '11', text: 'r2' }], '10');
+  const topologySelect = select(estimateForm, 'topology', [{ value: 'MID', text: 'MID' }, { value: 'HIGH', text: 'HIGH' }], 'MID');
+  const estimateBtn = button(estimateForm, { type: 'submit' }, '预估费用');
+  const submitBtn = button(estimateForm, { type: 'submit', formaction: '/admin/reports/7/deep-review/submit', 'data-confirm': '确认外发并提交？' }, '提交外审');
+  panel.appendChild(estimateForm);
+  const feedback = el('div', { class: 'deep-review-feedback', 'data-deep-review-feedback': '' });
+  panel.appendChild(feedback);
+  const row = el('div', { class: 'field', 'data-deep-review-row': '5' });
+  row.appendChild(el('strong', {}, { textContent: '#5 外审行' }));
+  const rowForm = el('form', { method: 'post', action: '/admin/reports/7/deep-review/refresh' });
+  input(rowForm, { name: '_csrf', value: 'csrf-1' });
+  input(rowForm, { name: 'id', value: '5' });
+  const rowBtn = button(rowForm, {}, '刷新进度');
+  row.appendChild(rowForm);
+  panel.appendChild(row);
+  return { heading, quotaForm, quotaBtn, estimateForm, csrfInput, requestIdInput, versionSelect, topologySelect, estimateBtn, submitBtn, feedback, row, rowForm, rowBtn };
+}
+
+function fakeDeepReviewResponse({ status = 200, body = '', contentType = 'application/json; charset=utf-8', redirected = false, text } = {}) {
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    redirected,
+    headers: { get(name) { return String(name).toLowerCase() === 'content-type' ? contentType : ''; } },
+    text: text || (() => Promise.resolve(typeof body === 'string' ? body : JSON.stringify(body))),
+  };
+}
+
+function deepReviewDeferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+async function deepReviewSettle() {
+  for (let i = 0; i < 12; i += 1) await Promise.resolve();
+}
+
+test('admin.js Deep Review 异步提交：formaction、二次确认、全板禁用、局部替换、保持展开与选值、焦点', async () => {
+  const deferredFetch = deepReviewDeferred();
+  const fetchCalls = [];
+  const h = deepReviewVmHarness((url, options) => {
+    fetchCalls.push({ url, options });
+    return deferredFetch.promise;
+  });
+  const { panel, el, input, button, select } = h;
+  const outside = el('div', { id: 'outside' }, { textContent: '外部区域保持不变' });
+  const heading = el('h2', { tabindex: '-1' }, { textContent: 'Google Deep Review' });
+  panel.appendChild(heading);
+  const quotaForm = el('form', { method: 'post', action: '/admin/reports/7/deep-review/quota' });
+  input(quotaForm, { name: '_csrf', value: 'csrf-old' });
+  const quotaBtn = button(quotaForm, { class: 'btn sm' }, '查询滑动窗口额度');
+  panel.appendChild(quotaForm);
+  const estimateForm = el('form', { method: 'post', action: '/admin/reports/7/deep-review/estimate' });
+  input(estimateForm, { name: '_csrf', value: 'csrf-old' });
+  input(estimateForm, { name: 'requestId', value: 'req-old' });
+  select(estimateForm, 'version', [{ value: '10', text: 'r1 当前' }, { value: '11', text: 'r2 归档' }], '11');
+  select(estimateForm, 'topology', [{ value: 'MID', text: 'MID' }, { value: 'HIGH', text: 'HIGH' }], 'HIGH');
+  const estimateBtn = button(estimateForm, { type: 'submit' }, '预估费用');
+  const submitBtn = button(estimateForm, { type: 'submit', formaction: '/admin/reports/7/deep-review/submit', 'data-confirm': '确认外发并提交？' }, '提交外审');
+  const nonSubmitBtn = button(estimateForm, { type: 'button' }, '取消');
+  panel.appendChild(estimateForm);
+  const feedback = el('div', { class: 'deep-review-feedback', 'data-deep-review-feedback': '' });
+  panel.appendChild(feedback);
+  const row = el('div', { class: 'field', 'data-deep-review-row': '5' });
+  const rawDetails = el('details', { class: 'fold', 'data-deep-review-raw': '5', open: '' });
+  rawDetails.textContent = '外审原文';
+  row.appendChild(rawDetails);
+  const rowForm = el('form', { method: 'post', action: '/admin/reports/7/deep-review/refresh' });
+  input(rowForm, { name: '_csrf', value: 'csrf-old' });
+  input(rowForm, { name: 'id', value: '5' });
+  const rowBtn = button(rowForm, {}, '刷新进度');
+  row.appendChild(rowForm);
+  panel.appendChild(row);
+  h.document.activeElement = submitBtn;
+
+  const newPanel = el('section', { id: 'deep-review', class: 'panel' });
+  const newHeading = el('h2', { tabindex: '-1' }, { textContent: 'Google Deep Review' });
+  newPanel.appendChild(newHeading);
+  const newQuotaForm = el('form', { method: 'post', action: '/admin/reports/7/deep-review/quota' });
+  input(newQuotaForm, { name: '_csrf', value: 'csrf-new' });
+  const newQuotaBtn = button(newQuotaForm, { class: 'btn sm' }, '查询滑动窗口额度');
+  newPanel.appendChild(newQuotaForm);
+  const newEstimateForm = el('form', { method: 'post', action: '/admin/reports/7/deep-review/estimate' });
+  input(newEstimateForm, { name: '_csrf', value: 'csrf-new' });
+  const newRequestIdInput = input(newEstimateForm, { name: 'requestId', value: 'req-new' });
+  const newVersionSelect = select(newEstimateForm, 'version', [{ value: '10', text: 'r1 当前' }, { value: '11', text: 'r2 归档' }], '10');
+  const newTopologySelect = select(newEstimateForm, 'topology', [{ value: 'MID', text: 'MID' }, { value: 'HIGH', text: 'HIGH' }], 'MID');
+  button(newEstimateForm, { type: 'submit' }, '预估费用');
+  const newSubmitBtn = button(newEstimateForm, { type: 'submit', formaction: '/admin/reports/7/deep-review/submit', 'data-confirm': '确认外发并提交？' }, '提交外审');
+  newPanel.appendChild(newEstimateForm);
+  const newFeedback = el('div', { class: 'deep-review-feedback', 'data-deep-review-feedback': '' });
+  const newResult = el('div', { class: 'flash ok deep-review-result', 'data-deep-review-result': '', tabindex: '-1', role: 'status' }, { textContent: '已提交外审，请按需刷新进度' });
+  newFeedback.appendChild(newResult);
+  newPanel.appendChild(newFeedback);
+  const newRow = el('div', { class: 'field', 'data-deep-review-row': '5' });
+  const newRaw = el('details', { class: 'fold', 'data-deep-review-raw': '5' });
+  newRaw.textContent = '外审原文';
+  newRow.appendChild(newRaw);
+  newPanel.appendChild(newRow);
+  const responseHtml = '<section class="panel" id="deep-review">server panel</section>';
+  h.parsed.set(responseHtml, newPanel);
+
+  h.run();
+  const firstClick = h.fireClick(submitBtn);
+  assert.equal(firstClick.defaultPrevented, true, '首次点击只进入确认态');
+  assert.equal(submitBtn.dataset.armed, '1');
+  assert.ok(submitBtn.classList.contains('armed'));
+  assert.equal(submitBtn.textContent, '确认外发并提交？');
+  const confirmTimer = h.timersOf(4000).find((t) => !t.cleared);
+  assert.ok(confirmTimer);
+
+  const secondClick = h.fireClick(submitBtn);
+  assert.equal(secondClick.defaultPrevented, false, '第二次点击放行提交');
+  const submitEvent = h.fireSubmit(estimateForm, submitBtn);
+  assert.equal(submitEvent.defaultPrevented, true);
+  assert.equal(submitBtn.dataset.armed, '');
+  assert.ok(!submitBtn.classList.contains('armed'));
+  assert.equal(submitBtn.textContent, '提交外审', '提交时立即清理确认态与文案');
+  assert.equal(confirmTimer.cleared, true, '异步提交清理 4 秒确认还原定时器');
+  assert.equal(fetchCalls.length, 1);
+  assert.equal(fetchCalls[0].url, '/admin/reports/7/deep-review/submit', 'formaction 优先于表单 action');
+  const options = fetchCalls[0].options;
+  assert.equal(options.method, 'POST');
+  assert.equal(options.credentials, 'same-origin');
+  assert.equal(options.headers.Accept, 'application/json');
+  assert.match(options.headers['Content-Type'], /^application\/x-www-form-urlencoded/);
+  assert.equal(options.headers['X-CSRF-Token'], 'csrf-old');
+  const body = new URLSearchParams(options.body);
+  assert.equal(body.get('_csrf'), 'csrf-old');
+  assert.equal(body.get('requestId'), 'req-old');
+  assert.equal(body.get('version'), '11');
+  assert.equal(body.get('topology'), 'HIGH');
+  assert.equal(body.get('id'), null);
+
+  assert.equal(quotaBtn.disabled, true, '未声明 type 的额度按钮也被禁用');
+  assert.equal(estimateBtn.disabled, true);
+  assert.equal(rowBtn.disabled, true, '未声明 type 的行内按钮也被禁用');
+  assert.equal(submitBtn.disabled, true);
+  assert.equal(nonSubmitBtn.disabled, false, '普通按钮不误禁用');
+  assert.equal(panel.getAttribute('aria-busy'), 'true');
+  const duplicate = h.fireSubmit(estimateForm, estimateBtn);
+  assert.equal(duplicate.defaultPrevented, true);
+  assert.equal(fetchCalls.length, 1, '在途时不会再次发送');
+  const timeoutTimer = h.timersOf(125000).at(-1);
+  assert.ok(timeoutTimer);
+
+  deferredFetch.resolve(fakeDeepReviewResponse({
+    body: { ok: true, action: 'submit', type: 'ok', message: '已提交外审，请按需刷新进度', html: responseHtml },
+  }));
+  await deepReviewSettle();
+
+  assert.ok(panel.children.includes(newHeading), '仅以服务端片段替换 #deep-review 子节点');
+  assert.equal(heading.parentNode, null);
+  assert.equal(outside.textContent, '外部区域保持不变');
+  assert.equal(h.location.href, 'https://reports.test/admin/reports/7');
+  assert.ok(newRaw.hasAttribute('open'), '保留已展开的外审原文 details');
+  assert.equal(newRaw.open, true);
+  assert.equal(newVersionSelect.value, '11', '保留用户选择的版本');
+  assert.equal(newTopologySelect.value, 'HIGH', '保留用户选择的深度');
+  assert.equal(newRequestIdInput.value, 'req-new', '采用服务端最新 requestId');
+  assert.equal(newResult.textContent, '已提交外审，请按需刷新进度');
+  assert.equal(newResult.getAttribute('role'), 'status');
+  assert.equal(panel.getAttribute('aria-busy'), null);
+  assert.equal(submitBtn.disabled, false);
+  assert.equal(quotaBtn.disabled, false);
+  assert.equal(rowBtn.disabled, false);
+  assert.equal(timeoutTimer.cleared, true);
+  assert.equal(h.document.activeElement, newSubmitBtn, '触发按钮仍存在时焦点回到新按钮');
+  assert.equal(newSubmitBtn.lastFocusOptions.preventScroll, true);
+});
+
+test('admin.js Deep Review 异步容错：401/403/404/503 html null/非 JSON/429/网络/异常响应', async () => {
+  let responder = () => fakeDeepReviewResponse({ status: 401, body: '<html>login</html>', contentType: 'text/html' });
+  const h = deepReviewVmHarness((url, options) => responder(url, options));
+  const nodes = deepReviewScenarioPanel(h);
+  h.document.activeElement = nodes.estimateBtn;
+  h.run();
+
+  const assertSingleResult = (text, role = 'alert') => {
+    const results = h.panel.querySelectorAll('[data-deep-review-result]');
+    assert.equal(results.length, 1);
+    assert.ok(results[0].textContent.includes(text), `期望包含提示：${text}，实际：${results[0].textContent}`);
+    assert.equal(results[0].getAttribute('role'), role);
+    assert.equal(nodes.row.parentNode, h.panel, '失败时保留原有记录行');
+    assert.equal(nodes.requestIdInput.value, 'req-1', '不清空或替换当前面板');
+    assert.equal(nodes.estimateBtn.disabled, false);
+    assert.equal(nodes.quotaBtn.disabled, false);
+    assert.equal(nodes.rowBtn.disabled, false);
+    assert.equal(h.panel.getAttribute('aria-busy'), null);
+  };
+
+  let event = h.fireSubmit(nodes.estimateForm, nodes.estimateBtn);
+  assert.equal(event.defaultPrevented, true);
+  await deepReviewSettle();
+  assertSingleResult('登录已过期，请重新登录。');
+
+  responder = () => fakeDeepReviewResponse({ status: 403, body: '表单已过期，请刷新页面后重试', contentType: 'text/plain; charset=utf-8' });
+  h.fireSubmit(nodes.estimateForm, nodes.estimateBtn);
+  await deepReviewSettle();
+  assertSingleResult('表单已过期，请刷新页面后重试。');
+
+  responder = () => fakeDeepReviewResponse({ status: 403, body: '来源校验失败', contentType: 'text/plain; charset=utf-8' });
+  h.fireSubmit(nodes.estimateForm, nodes.estimateBtn);
+  await deepReviewSettle();
+  assertSingleResult('来源校验失败，请刷新页面后重试。');
+
+  responder = () => fakeDeepReviewResponse({
+    status: 404, body: { ok: false, action: 'estimate', type: 'error', message: '报告不存在', html: null },
+  });
+  h.fireSubmit(nodes.estimateForm, nodes.estimateBtn);
+  await deepReviewSettle();
+  assertSingleResult('报告不存在');
+
+  responder = () => fakeDeepReviewResponse({
+    status: 503, body: { ok: false, action: 'estimate', type: 'error', message: 'Deep Review 未启用或凭据不完整', html: null },
+  });
+  h.fireSubmit(nodes.estimateForm, nodes.estimateBtn);
+  await deepReviewSettle();
+  assertSingleResult('Deep Review 未启用或凭据不完整');
+
+  responder = () => fakeDeepReviewResponse({
+    status: 502, body: '<html><body><script>alert(1)</script>bad gateway</body></html>', contentType: 'text/html; charset=utf-8',
+  });
+  h.fireSubmit(nodes.estimateForm, nodes.estimateBtn);
+  await deepReviewSettle();
+  assertSingleResult('请求失败（HTTP 502）');
+  assert.ok(!h.panel.querySelector('[data-deep-review-result]').textContent.includes('<html'));
+  assert.equal(h.panel.querySelectorAll('script').length, 0);
+
+  responder = () => fakeDeepReviewResponse({ status: 429, body: '<html>slow down</html>', contentType: 'text/html' });
+  h.fireSubmit(nodes.estimateForm, nodes.estimateBtn);
+  await deepReviewSettle();
+  assertSingleResult('请求过于频繁，请稍后再试。');
+
+  responder = () => fakeDeepReviewResponse({ status: 500, body: '{not-json', contentType: 'application/json' });
+  h.fireSubmit(nodes.estimateForm, nodes.estimateBtn);
+  await deepReviewSettle();
+  assertSingleResult('请求失败（HTTP 500）');
+
+  responder = () => fakeDeepReviewResponse({
+    status: 200, body: { ok: true, action: 'estimate', type: 'ok', message: 'ok', html: '<section id="deep-review"><p>bad</p></section>' },
+  });
+  h.fireSubmit(nodes.estimateForm, nodes.estimateBtn);
+  await deepReviewSettle();
+  assertSingleResult('响应内容异常，请刷新页面后重试。');
+  assert.equal(h.panel.querySelector('section#deep-review'), null, '缺少合法 panel 片段时不注入任意 HTML');
+
+  responder = () => Promise.reject(new Error('offline'));
+  h.fireSubmit(nodes.estimateForm, nodes.estimateBtn);
+  await deepReviewSettle();
+  assertSingleResult('网络异常，请求未能完成，请检查连接后重试。');
+});
+
+test('admin.js Deep Review 超时与乱序：响应体挂起、无 AbortController 迟到响应、重试后旧响应不改状态', async () => {
+  // 1) 响应头已返回、响应体读取挂起：超时仍生效，读体期间互斥保持，超时后解锁且不清空面板
+  {
+    let releaseBody;
+    const h = deepReviewVmHarness(() => Promise.resolve(fakeDeepReviewResponse({
+      body: null,
+      text: () => new Promise((resolve) => { releaseBody = resolve; }),
+    })));
+    const nodes = deepReviewScenarioPanel(h);
+    h.run();
+    h.fireSubmit(nodes.estimateForm, nodes.estimateBtn);
+    await deepReviewSettle();
+    assert.equal(nodes.estimateBtn.disabled, true, '响应体读取期间仍保持互斥');
+    const timeout = h.timersOf(125000).at(-1);
+    assert.ok(timeout);
+    const blocked = h.fireSubmit(nodes.estimateForm, nodes.estimateBtn);
+    assert.equal(blocked.defaultPrevented, true);
+    timeout.fn();
+    assert.equal(nodes.estimateBtn.disabled, false);
+    const results = h.panel.querySelectorAll('[data-deep-review-result]');
+    assert.equal(results.length, 1);
+    assert.match(results[0].textContent, /超时/);
+    assert.equal(nodes.row.parentNode, h.panel);
+    releaseBody(JSON.stringify({ ok: true, action: 'estimate', type: 'ok', message: '迟到', html: null }));
+    await deepReviewSettle();
+    const after = h.panel.querySelectorAll('[data-deep-review-result]');
+    assert.equal(after[0].textContent, results[0].textContent, '挂起响应体迟到不覆盖超时提示');
+    assert.equal(nodes.row.parentNode, h.panel);
+  }
+
+  // 2) 无 AbortController：超时立即失效 activeSeq，未重试时的迟到成功响应被丢弃
+  {
+    const late = deepReviewDeferred();
+    const h = deepReviewVmHarness(() => late.promise, { AbortController: null });
+    const nodes = deepReviewScenarioPanel(h);
+    const newPanel = h.el('section', { id: 'deep-review', class: 'panel' });
+    newPanel.appendChild(h.el('h2', {}, { textContent: '迟到的续页' }));
+    const lateHtml = '<section id="deep-review">late</section>';
+    h.parsed.set(lateHtml, newPanel);
+    h.run();
+    h.fireSubmit(nodes.estimateForm, nodes.estimateBtn);
+    const timeout = h.timersOf(125000).at(-1);
+    timeout.fn();
+    assert.equal(nodes.estimateBtn.disabled, false);
+    assert.match(h.panel.querySelector('[data-deep-review-result]').textContent, /超时/);
+    late.resolve(fakeDeepReviewResponse({
+      body: { ok: true, action: 'estimate', type: 'ok', message: '迟到成功', html: lateHtml },
+    }));
+    await deepReviewSettle();
+    assert.equal(h.panel.querySelector('h2').textContent, 'Google Deep Review', '迟到响应被丢弃，不替换面板');
+    assert.match(h.panel.querySelector('[data-deep-review-result]').textContent, /超时/);
+    assert.equal(nodes.estimateBtn.disabled, false);
+  }
+
+  // 3) 超时后重试，旧请求响应体完成或 reject 均不得清除新定时器、解锁按钮或篡改面板
+  for (const oldOutcome of ['complete', 'reject']) {
+    const first = deepReviewDeferred();
+    const second = deepReviewDeferred();
+    let callCount = 0;
+    const h = deepReviewVmHarness(() => {
+      callCount += 1;
+      return callCount === 1 ? first.promise : second.promise;
+    });
+    const nodes = deepReviewScenarioPanel(h);
+    const oldHtml = '<section id="deep-review">old</section>';
+    const newHtml = '<section id="deep-review">new</section>';
+    const oldPanel = h.el('section', { id: 'deep-review', class: 'panel' });
+    oldPanel.appendChild(h.el('h2', {}, { textContent: '旧面板不应出现' }));
+    const goodPanel = h.el('section', { id: 'deep-review', class: 'panel' });
+    const goodHeading = h.el('h2', {}, { textContent: '新面板' });
+    goodPanel.appendChild(goodHeading);
+    const goodFeedback = h.el('div', { class: 'deep-review-feedback', 'data-deep-review-feedback': '' });
+    const goodResult = h.el('div', { class: 'flash ok deep-review-result', 'data-deep-review-result': '', role: 'status' }, { textContent: '重试成功' });
+    goodFeedback.appendChild(goodResult);
+    goodPanel.appendChild(goodFeedback);
+    h.parsed.set(oldHtml, oldPanel);
+    h.parsed.set(newHtml, goodPanel);
+    h.run();
+
+    h.fireSubmit(nodes.estimateForm, nodes.estimateBtn);
+    const firstTimeout = h.timersOf(125000).at(-1);
+    firstTimeout.fn();
+    assert.equal(nodes.estimateBtn.disabled, false);
+    h.fireSubmit(nodes.estimateForm, nodes.estimateBtn);
+    const secondTimeout = h.timersOf(125000).at(-1);
+    assert.notEqual(secondTimeout, firstTimeout);
+    assert.equal(nodes.estimateBtn.disabled, true, '重试请求在途保持禁用');
+    if (oldOutcome === 'complete') {
+      first.resolve(fakeDeepReviewResponse({
+        body: { ok: true, action: 'estimate', type: 'ok', message: '旧响应', html: oldHtml },
+      }));
+    } else {
+      first.reject(new Error('old failed'));
+    }
+    await deepReviewSettle();
+    assert.equal(nodes.estimateBtn.disabled, true, '旧响应不得解锁新请求按钮');
+    assert.equal(secondTimeout.cleared, false, '旧响应不得清除新请求超时定时器');
+    assert.equal(h.panel.querySelector('h2').textContent, 'Google Deep Review', '旧响应不得替换面板');
+    second.resolve(fakeDeepReviewResponse({
+      body: { ok: true, action: 'estimate', type: 'ok', message: '重试成功', html: newHtml },
+    }));
+    await deepReviewSettle();
+    assert.equal(secondTimeout.cleared, true);
+    assert.equal(h.panel.querySelector('h2').textContent, '新面板');
+    assert.equal(h.panel.querySelector('[data-deep-review-result]').textContent, '重试成功');
+    assert.equal(nodes.estimateBtn.disabled, false);
+  }
+});
+
+test('admin.js Deep Review 删除行移除按钮后焦点回落到结果区或标题', async () => {
+  async function runRemoveFocus({ action, withResult = true }) {
+    const responseHtml = '<section id="deep-review">fresh</section>';
+    const h = deepReviewVmHarness((url, options) => Promise.resolve(fakeDeepReviewResponse({
+      body: { ok: true, action, type: 'ok', message: '已删除预估记录并清理远端文档', html: responseHtml },
+    })));
+    const { panel, el, input, button } = h;
+    const heading = el('h2', { tabindex: '-1' }, { textContent: 'Google Deep Review' });
+    panel.appendChild(heading);
+    const feedback = el('div', { class: 'deep-review-feedback', 'data-deep-review-feedback': '' });
+    panel.appendChild(feedback);
+    const row = el('div', { class: 'field', 'data-deep-review-row': '5' });
+    panel.appendChild(row);
+    const form = el('form', { method: 'post', action: `/admin/reports/7/deep-review/${action}` });
+    input(form, { name: '_csrf', value: 'csrf-1' });
+    input(form, { name: 'id', value: '5' });
+    const trigger = button(form, { type: 'submit', 'data-confirm': '确认删除？' }, action === 'discard' ? '删除预估并清理' : '清理远端文档');
+    row.appendChild(form);
+    h.document.activeElement = trigger;
+    const fresh = el('section', { id: 'deep-review', class: 'panel' });
+    const freshHeading = el('h2', { tabindex: '-1' }, { textContent: 'Google Deep Review' });
+    fresh.appendChild(freshHeading);
+    let freshResult = null;
+    if (withResult) {
+      const freshFeedback = el('div', { class: 'deep-review-feedback', 'data-deep-review-feedback': '' });
+      freshResult = el('div', { class: 'flash ok deep-review-result', 'data-deep-review-result': '', tabindex: '-1', role: 'status' }, { textContent: '已删除预估记录并清理远端文档' });
+      freshFeedback.appendChild(freshResult);
+      fresh.appendChild(freshFeedback);
+    }
+    h.parsed.set(responseHtml, fresh);
+    h.run();
+    h.fireClick(trigger);
+    const secondClick = h.fireClick(trigger);
+    assert.equal(secondClick.defaultPrevented, false);
+    h.fireSubmit(form, trigger);
+    await deepReviewSettle();
+    return { h, freshHeading, freshResult };
+  }
+
+  for (const action of ['discard', 'clean']) {
+    const opened = await runRemoveFocus({ action, withResult: true });
+    assert.equal(opened.h.document.activeElement, opened.freshResult, `${action} 移除按钮后焦点落到结果区`);
+    assert.equal(opened.freshResult.lastFocusOptions.preventScroll, true);
+  }
+  const fallback = await runRemoveFocus({ action: 'discard', withResult: false });
+  assert.equal(fallback.h.document.activeElement, fallback.freshHeading, '无结果区时焦点落到面板标题');
 });

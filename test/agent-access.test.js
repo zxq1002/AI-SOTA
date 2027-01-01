@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { openDb } from '../src/db.js';
 import { buildApp, markdownGap } from '../src/app.js';
-import { prefersMarkdown, linkHeader } from '../src/lib/negotiate.js';
+import { prefersMarkdown, prefersJson, linkHeader } from '../src/lib/negotiate.js';
 import { config as viewConfig } from '../src/config.js';
 
 const MD = { accept: 'text/markdown' };
@@ -83,6 +83,30 @@ test('协商规则：只有显式要求且不低于 HTML 偏好时才返回 Mark
   const titled = linkHeader([{ href: '/x', rel: 'alternate', title: "John's (Draft)* 报告" }]);
   assert.equal(titled, "</x>; rel=\"alternate\"; title*=UTF-8''John%27s%20%28Draft%29%2A%20%E6%8A%A5%E5%91%8A");
   assert.match(titled.split("UTF-8''")[1], /^[A-Za-z0-9!#$&+\-.^_`|~%]+$/, '只含 attr-char 与百分号编码');
+});
+
+test('协商规则：仅显式要求且不低于 HTML 偏好时才为后台操作返回 JSON', () => {
+  for (const [accept, expected] of [
+    ['application/json', true],
+    ['application/json, text/html;q=0.9', true],
+    ['text/html;q=0.5, application/json', true],
+    ['application/json;q=0.8, */*;q=0.8', true],
+    ['APPLICATION/JSON', true],
+    ['application/json; charset=utf-8', true],
+    ['application/json;q=0.001', true],
+    [BROWSER.accept, false],
+    ['*/*', false],
+    ['text/*', false],
+    ['application/*', false],
+    ['text/html', false],
+    ['', false],
+    [undefined, false],
+    ['text/html, application/json;q=0.5', false],
+    ['application/json;q=0', false],
+    ['application/json;q=0.5, text/*', false],
+    ['application/json;q=abc', false],
+    ['application/json;q=1.5', false],
+  ]) assert.equal(prefersJson(accept), expected, String(accept));
 });
 
 test('报告页：Markdown 请求内联返回原文，浏览器仍得 HTML；两种表示互相以 Link 声明', async (t) => {
