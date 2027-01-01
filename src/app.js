@@ -36,7 +36,7 @@ import { createSubscriptionStore } from './services/subscriptions.js';
 import { createSubscriptionRoutes } from './routes/subscriptions.js';
 import { trustedSiteOrigin, canonicalUrl } from './lib/site-url.js';
 import { robotsTxt } from './lib/robots.js';
-import { prefersMarkdown, linkHeader } from './lib/negotiate.js';
+import { prefersMarkdown, prefersJson, linkHeader } from './lib/negotiate.js';
 import {
   PRIVATE_NO_STORE, NO_STORE, appendVary, sendPublicCacheable,
 } from './lib/http-cache.js';
@@ -444,7 +444,9 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   }
 
   function setFlash(reply, type, text, target = null) {
-    const payload = target ? { type, text, scope: target.scope, reportId: target.reportId } : { type, text };
+    const payload = target
+      ? { type, text, scope: target.scope, reportId: target.reportId, ...(target.action !== undefined ? { action: target.action } : {}) }
+      : { type, text };
     reply.setCookie(FLASH_COOKIE, Buffer.from(JSON.stringify(payload)).toString('base64url'), cookieOpts(60));
   }
 
@@ -558,6 +560,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   app.decorateRequest('negotiated', false);
   app.decorateRequest('alternate', null);
   app.decorateRequest('canonical', null);
+  app.decorateRequest('deepReviewCsrfOk', false);
 
   app.addHook('onRequest', async (req, reply) => {
     const url = req.url;
@@ -594,6 +597,26 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     }
     if (req.admin && isBriefingAdminPath(req.url) && status < 500) {
       return sendHtml(reply, pub.messagePage({ title: '简报操作未完成', message, assetVer, isAdmin: true }), status);
+    }
+    const deepReviewRequest = req.admin ? parseDeepReviewActionPath(req) : null;
+    if (deepReviewRequest) {
+      // Deep Review 异步提交：统一 JSON 响应，不写 rs_flash、不返回 303；安全校验未通过或面板不可用时 html 降级为 null。
+      if (prefersJson(req.headers.accept)) {
+        req.negotiated = true;
+        const html = renderDeepReviewPanelSafe(req, deepReviewRequest.reportId, {
+          type: 'error', text: message, action: deepReviewRequest.action,
+        });
+        return reply.code(status).type('application/json; charset=utf-8').send({
+          ok: false, action: deepReviewRequest.action, type: 'error', message, html,
+        });
+      }
+      // 原生表单（无 JS）路径：仅同源且报告编号有效时写作用域 Flash，回到报告页面板内消费。
+      if (status < 500 && status !== 429 && sameOrigin(req) && deepReviewRequest.reportId) {
+        setFlash(reply, 'error', message, {
+          scope: 'deep-review', reportId: deepReviewRequest.reportId, action: deepReviewRequest.action,
+        });
+        return reply.redirect(`/admin/reports/${deepReviewRequest.reportId}#deep-review`, 303);
+      }
     }
     if (req.admin && req.url.startsWith('/admin') && req.method === 'POST' && status < 500 && status !== 429) {
       setFlash(reply, 'error', message);
@@ -671,6 +694,61 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   const reportPendingNotifier = createReportMcpPendingNotifier({ db, config, pusher, mailer, log: app.log });
   // 议题：前台申请与查看、后台审批与上架、执行器内部接口
   const deepReviews = createDeepReviews(db, config.deepReview, deepReviewFetch, store.audit.bind(store));
+
+  function parsePositiveReportId(value) {
+    const text = typeof value === 'number' ? String(value) : value;
+    if (typeof text !== 'string' || !/^\d+$/.test(text)) return null;
+    const n = Number(text);
+    return Number.isSafeInteger(n) && n > 0 ? n : null;
+  }
+
+  // 解析后台 Deep Review 动作 POST 路径（错误处理器与路由守卫共用）。
+  function parseDeepReviewActionPath(req) {
+    if (!req || req.method !== 'POST') return null;
+    const match = pathOnly(req.url).match(/^\/admin\/reports\/([^/]+)\/deep-review\/([^/]+)$/);
+    if (!match) return null;
+    let rawId;
+    let action;
+    try {
+      rawId = decodeURIComponent(match[1]);
+      action = decodeURIComponent(match[2]);
+    } catch {
+      return null;
+    }
+    return { reportId: parsePositiveReportId(rawId), action };
+  }
+
+  function isDeepReviewActionPost(req) {
+    return Boolean(parseDeepReviewActionPath(req));
+  }
+
+  // Deep Review 异步响应需同时满足已认证、同源与 CSRF 校验；解析期错误以 X-CSRF-Token 请求头核验会话绑定令牌。
+  function hasVerifiedDeepReviewSecurity(req) {
+    if (!req || !req.admin) return false;
+    if (!sameOrigin(req)) return false;
+    if (req.deepReviewCsrfOk === true) return true;
+    const header = req.headers && req.headers['x-csrf-token'];
+    const token = Array.isArray(header) ? header[0] : header;
+    return safeEqual(String(token || ''), req.admin.csrf);
+  }
+
+  // 以服务端 deepReviewPanel() 为唯一渲染源生成最新面板片段；任何安全校验/读取/渲染异常均保守返回 null。
+  function renderDeepReviewPanelSafe(req, reportId, feedback) {
+    try {
+      if (!hasVerifiedDeepReviewSecurity(req)) return null;
+      const id = parsePositiveReportId(reportId);
+      if (!id) return null;
+      const report = store.getReport(id);
+      if (!report) return null;
+      const rows = deepReviews.list(report.id);
+      if (!rows) return null;
+      const versions = store.listVersions(report.id);
+      const html = String(adm.deepReviewPanel(report, versions, rows, deepReviews.paidKey, req.admin.csrf, feedback) || '').trim();
+      return html || null;
+    } catch {
+      return null;
+    }
+  }
   const topicRoutes = createTopicRoutes({
     deepReviews,
     config, store, topics, discussionModels, workerPreflight, signer, mailer, pusher, sendHtml, sameOrigin, setFlash, baseUrl, cookieOpts, ctx,
@@ -1017,8 +1095,11 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
       if (req.method === 'POST') {
         if (!sameOrigin(req)) return reply.code(403).type('text/plain; charset=utf-8').send('来源校验失败');
         const token = (req.body && req.body._csrf) || req.headers['x-csrf-token'];
-        if (!req.isMultipart() && !safeEqual(String(token || ''), req.admin.csrf)) {
-          return reply.code(403).type('text/plain; charset=utf-8').send('表单已过期，请刷新页面后重试');
+        if (!req.isMultipart()) {
+          if (!safeEqual(String(token || ''), req.admin.csrf)) {
+            return reply.code(403).type('text/plain; charset=utf-8').send('表单已过期，请刷新页面后重试');
+          }
+          req.deepReviewCsrfOk = true;
         }
       }
     });
@@ -1065,20 +1146,49 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
       return sendHtml(reply, adm.dashboardPage({ list, stats: store.stats(), filter: status, q, ...ctx(req, reply) }));
     });
 
-    admin.post('/admin/reports/:id/deep-review/:action', { bodyLimit: 16384, preHandler: rejectMultipart }, async (req, reply) => {
+    async function rejectDeepReviewMultipart(req, reply) {
+      if (!req.isMultipart()) return;
+      if (!prefersJson(req.headers.accept)) return rejectMultipart(req, reply);
+      req.negotiated = true;
+      const action = String(req.params.action || '');
+      const reportId = parsePositiveReportId(req.params.id);
+      const message = '该操作仅接受普通表单提交，不支持文件上传';
+      const html = renderDeepReviewPanelSafe(req, reportId, { type: 'error', text: message, action });
+      return reply.code(415).type('application/json; charset=utf-8').send({
+        ok: false, action, type: 'error', message, html,
+      });
+    }
+
+    admin.post('/admin/reports/:id/deep-review/:action', { bodyLimit: 16384, preHandler: rejectDeepReviewMultipart }, async (req, reply) => {
+      const action = String(req.params.action || '');
+      const reportId = parsePositiveReportId(req.params.id);
       const back = `/admin/reports/${Number(req.params.id)}#deep-review`;
-      // 额度结果只绑定当前报告面板；面板未渲染或跨报告/跨页消费时由视图回退到顶部全局 Flash。
-      const quotaTarget = req.params.action === 'quota'
-        ? { scope: 'deep-review-quota', reportId: Number(req.params.id) } : null;
+      const ajax = prefersJson(req.headers.accept);
+      if (ajax) req.negotiated = true;
+      // 结果只绑定当前报告面板；面板未渲染、跨报告/跨页消费时由视图回退到顶部全局 Flash。
+      const target = reportId ? { scope: 'deep-review', reportId, action } : null;
       try {
-        const message = await deepReviews.run(req.params.id, req.params.action, req.body || {}, actor(req));
-        setFlash(reply, 'ok', message, quotaTarget);
+        const message = await deepReviews.run(req.params.id, action, req.body || {}, actor(req));
+        if (ajax) {
+          // 异步响应永不写 rs_flash/不返回 303；复用同一面板渲染源并刷新 requestId。
+          const html = renderDeepReviewPanelSafe(req, reportId, { type: 'ok', text: message, action });
+          return reply.code(200).type('application/json; charset=utf-8').send({
+            ok: true, action, type: 'ok', message, html,
+          });
+        }
+        setFlash(reply, 'ok', message, target);
         return reply.redirect(back, 303);
       } catch (error) {
         if (!(error instanceof UserError)) throw error;
-        // 后台表单错误走 Flash 回跳到报告页，重新渲染带新 requestId 的外审表单，避免返回旧表单重提。
+        if (ajax) {
+          const html = renderDeepReviewPanelSafe(req, reportId, { type: 'error', text: error.message, action });
+          return reply.code(error.status || 500).type('application/json; charset=utf-8').send({
+            ok: false, action, type: 'error', message: error.message, html,
+          });
+        }
+        // 后台表单错误走作用域 Flash 回跳到报告页面板内，重新渲染带新 requestId 的外审表单，避免返回旧表单重提。
         // 登录、CSRF 与 multipart 校验在路由前直接返回 401/403/415。
-        setFlash(reply, 'error', error.message, quotaTarget);
+        setFlash(reply, 'error', error.message, target);
         return reply.redirect(back, 303);
       }
     });

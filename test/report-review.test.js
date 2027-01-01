@@ -15,8 +15,9 @@ import { PRE_RESEARCH_MAX_BYTES } from '../src/lib/pre-research.js';
 const worker = { authorization: 'Bearer review-worker' };
 const form = { 'content-type': 'application/x-www-form-urlencoded' };
 
-async function setup(t, extra = {}, deepReviewFetch) {
-  const db = openDb(':memory:');
+async function setup(t, extra = {}, deepReviewFetch, wrapDb = null) {
+  const rawDb = openDb(':memory:');
+  const db = wrapDb ? wrapDb(rawDb) : rawDb;
   const sent = [];
   const app = buildApp({ db, deepReviewFetch, mailer: { send: async (m) => sent.push(m) }, config: {
     siteTitle: '测试站点', publicUrl: 'https://reports.test', adminUser: 'admin', adminPassword: 'review-pass',
@@ -635,6 +636,22 @@ function mockGoogle(responses) {
   return { calls, fetcher };
 }
 
+function ajaxPost(s, url, data = {}, headers = {}) {
+  return s.app.inject({
+    method: 'POST', url, cookies: s.cookies,
+    headers: { ...form, accept: 'application/json', ...headers },
+    payload: new URLSearchParams({ _csrf: s.csrf, ...data }).toString(),
+  });
+}
+
+function requestIdOf(html) {
+  return hiddenFieldValue(String(html || ''), 'requestId');
+}
+
+function assertNoFlashCookie(res) {
+  assert.equal(res.cookies.find((c) => c.name === 'rs_flash'), undefined, '异步响应不得写入 rs_flash Cookie');
+}
+
 test('外审默认关闭，后台认证、CSRF、multipart 和体积限制先于外发', async t => {
   assert.equal(deepReviewConfig({ DEEP_REVIEW_ENABLED: '1', CLOUDSDK_CONFIG: '/nonexistent/adc' }), null);
   const off = await setup(t);
@@ -643,8 +660,9 @@ test('外审默认关闭，后台认证、CSRF、multipart 和体积限制先于
   assert.equal(disabled.statusCode, 303);
   assert.equal(disabled.headers.location, `/admin/reports/${a.id}#deep-review`);
   assert.match(flashOf(disabled).text, /未启用或凭据不完整/);
-  assert.equal(flashOf(disabled).scope, 'deep-review-quota');
+  assert.equal(flashOf(disabled).scope, 'deep-review');
   assert.equal(flashOf(disabled).reportId, a.id);
+  assert.equal(flashOf(disabled).action, 'quota');
   const disabledPage = await followFlash(off, disabled);
   assert.equal(disabledPage.statusCode, 200);
   assert.doesNotMatch(disabledPage.body, /id="deep-review"/);
@@ -770,8 +788,9 @@ test('外审上游失败不回显凭据，超时恢复复用提交 UUID，任务
     assert.equal(res.headers.location, `/admin/reports/${r.id}#deep-review`);
     const flash = flashOf(res);
     assert.equal(flash.type, 'error');
-    assert.equal(flash.scope, 'deep-review-quota');
+    assert.equal(flash.scope, 'deep-review');
     assert.equal(flash.reportId, r.id);
+    assert.equal(flash.action, 'quota');
     assert.match(flash.text, /Deep Review 上游请求失败/);
     assert.match(flash.text, new RegExp(`HTTP ${code}`));
     assert.doesNotMatch(JSON.stringify(flash), /private-access/);
@@ -779,7 +798,7 @@ test('外审上游失败不回显凭据，超时恢复复用提交 UUID，任务
     assert.equal(page.statusCode, 200);
     const panel = deepReviewPanelOf(page.body);
     assert.match(panel, new RegExp(
-      `<div class="flash error deep-review-quota-result" role="alert">Deep Review 上游请求失败（HTTP ${code}）</div>`));
+      `<div class="flash error deep-review-quota-result" data-deep-review-result tabindex="-1" role="alert">Deep Review 上游请求失败（HTTP ${code}）</div>`));
     const quotaFormAt = panel.indexOf(`action="/admin/reports/${r.id}/deep-review/quota"`);
     const quotaFormEnd = panel.indexOf('</form>', quotaFormAt);
     const resultAt = panel.indexOf('deep-review-quota-result');
@@ -884,8 +903,9 @@ test('ADC 走固定 OAuth 地址，额度区分奖励，免费模式不向外审
   assert.equal(quota.headers.location, `/admin/reports/${r.id}#deep-review`);
   const flash = flashOf(quota);
   assert.equal(flash.type, 'ok');
-  assert.equal(flash.scope, 'deep-review-quota');
+  assert.equal(flash.scope, 'deep-review');
   assert.equal(flash.reportId, r.id);
+  assert.equal(flash.action, 'quota');
   assert.match(flash.text, /滚动 7 天额度 1，已用 1，免费可用共 3 次（含奖励 3 次）/);
   const quotaAudit = JSON.parse(s.db.get("SELECT detail FROM audit WHERE action = 'deepReview.quota' ORDER BY id DESC LIMIT 1").detail);
   assert.equal(quotaAudit.outcome, 'ok');
@@ -894,7 +914,7 @@ test('ADC 走固定 OAuth 地址，额度区分奖励，免费模式不向外审
   assert.equal(quotaPage.statusCode, 200);
   const quotaText = '滚动 7 天额度 1，已用 1，免费可用共 3 次（含奖励 3 次）';
   const panel = deepReviewPanelOf(quotaPage.body);
-  assert.match(panel, /<div class="flash ok deep-review-quota-result" role="status">滚动 7 天额度 1，已用 1，免费可用共 3 次（含奖励 3 次）<\/div>/);
+  assert.match(panel, /<div class="flash ok deep-review-quota-result" data-deep-review-result tabindex="-1" role="status">滚动 7 天额度 1，已用 1，免费可用共 3 次（含奖励 3 次）<\/div>/);
   const quotaFormAt = panel.indexOf(`action="/admin/reports/${r.id}/deep-review/quota"`);
   const quotaFormEnd = panel.indexOf('</form>', quotaFormAt);
   const resultAt = panel.indexOf('deep-review-quota-result');
@@ -919,14 +939,15 @@ test('额度查询超时在 Deep Review 面板内以错误语义展示且不回�
   assert.equal(res.headers.location, `/admin/reports/${r.id}#deep-review`);
   const flash = flashOf(res);
   assert.equal(flash.type, 'error');
-  assert.equal(flash.scope, 'deep-review-quota');
+  assert.equal(flash.scope, 'deep-review');
   assert.equal(flash.reportId, r.id);
+  assert.equal(flash.action, 'quota');
   assert.match(flash.text, /Deep Review 请求超时/);
   assert.doesNotMatch(JSON.stringify(flash), /private-access/);
   const page = await followFlash(s, res);
   assert.equal(page.statusCode, 200);
   const panel = deepReviewPanelOf(page.body);
-  assert.match(panel, /<div class="flash error deep-review-quota-result" role="alert">Deep Review 请求超时<\/div>/);
+  assert.match(panel, /<div class="flash error deep-review-quota-result" data-deep-review-result tabindex="-1" role="alert">Deep Review 请求超时<\/div>/);
   const formAt = panel.indexOf(`action="/admin/reports/${r.id}/deep-review/quota"`);
   const formEnd = panel.indexOf('</form>', formAt);
   assert.ok(formAt >= 0 && formEnd > formAt && panel.indexOf('deep-review-quota-result') > formEnd, '超时错误紧随额度表单之后');
@@ -973,24 +994,52 @@ test('额度结果跨报告或跨页消费时回退顶部全局 Flash，不误�
   assert.ok(dashboard.cookies.some((c) => c.name === 'rs_flash' && c.value === ''));
 });
 
-test('其他 Deep Review 动作、普通后台保存与旧版无作用域 Flash 仍在顶部全局展示', async t => {
+test('Deep Review 动作结果在面板内展示且顶部不重复，普通后台保存与旧版全局 Flash 不变', async t => {
   const { fetcher } = mockGoogle([{ name: 'documents/reg' }, { pastReviewCount: 0 }]);
   const s = await setup(t, { deepReview }, fetcher);
-  const r = s.seed('全局提示报告');
+  const r = s.seed('面板提示报告');
   const estimate = await s.post(`/admin/reports/${r.id}/deep-review/estimate`, params(r));
   assert.equal(estimate.statusCode, 303);
+  assert.equal(estimate.headers.location, `/admin/reports/${r.id}#deep-review`);
   const estimateFlash = flashOf(estimate);
   assert.equal(estimateFlash.type, 'ok');
-  assert.equal(estimateFlash.scope, undefined);
-  assert.equal(estimateFlash.reportId, undefined);
+  assert.equal(estimateFlash.scope, 'deep-review');
+  assert.equal(estimateFlash.reportId, r.id);
+  assert.equal(estimateFlash.action, 'estimate');
   assert.equal(estimateFlash.text, '暂无历史参考样本');
   const estimatePage = await followFlash(s, estimate);
-  assert.match(topFlashOf(estimatePage.body), /<div class="flash ok" role="status">暂无历史参考样本<\/div>/);
+  assert.equal(topFlashOf(estimatePage.body), '', '顶部全局区域不重复展示 Deep Review 结果');
   const estimatePanel = deepReviewPanelOf(estimatePage.body);
-  assert.match(estimatePanel, /查询滑动窗口额度/);
-  assert.doesNotMatch(estimatePanel, /deep-review-quota-result/);
-  assert.doesNotMatch(estimatePanel, /class="flash/, '其他动作提示不进入额度结果容器');
+  assert.match(estimatePanel, /<div class="deep-review-feedback" data-deep-review-feedback><div class="flash ok deep-review-result" data-deep-review-result tabindex="-1" role="status">暂无历史参考样本<\/div><\/div>/);
+  assert.match(estimatePanel, new RegExp(`data-deep-review-row="\\d+"`));
+  assert.match(estimatePanel, /删除预估并清理/);
+  const formEnd = estimatePanel.indexOf('</form>');
+  const feedbackAt = estimatePanel.indexOf('data-deep-review-feedback');
+  assert.ok(formEnd >= 0 && feedbackAt > formEnd, '面板结果区位于预估/提交表单之后');
+  assert.equal((estimatePanel.match(/data-deep-review-result/g) || []).length, 1);
+  assert.ok(estimatePage.cookies.some((c) => c.name === 'rs_flash' && c.value === ''), 'GET 消费并清除 Flash Cookie');
 
+  // 旧版 quota 作用域 Cookie 仍兼容在额度区消费
+  const legacyQuotaFlash = Buffer.from(JSON.stringify({
+    type: 'ok', text: '旧版额度提示', scope: 'deep-review-quota', reportId: r.id,
+  })).toString('base64url');
+  const legacyQuotaPage = await s.app.inject({
+    url: `/admin/reports/${r.id}`, cookies: { ...s.cookies, rs_flash: legacyQuotaFlash },
+  });
+  assert.match(deepReviewPanelOf(legacyQuotaPage.body),
+    /<div class="flash ok deep-review-quota-result" data-deep-review-result tabindex="-1" role="status">旧版额度提示<\/div>/);
+  assert.equal(topFlashOf(legacyQuotaPage.body), '');
+  assert.equal((legacyQuotaPage.body.match(/旧版额度提示/g) || []).length, 1);
+
+  // 旧版无作用域全局 Flash 仍展示在顶部
+  const legacy = Buffer.from(JSON.stringify({ type: 'ok', text: '旧版全局提示' })).toString('base64url');
+  const legacyPage = await s.app.inject({ url: '/admin', cookies: { ...s.cookies, rs_flash: legacy } });
+  assert.equal(legacyPage.statusCode, 200);
+  assert.match(topFlashOf(legacyPage.body), /<div class="flash ok" role="status">旧版全局提示<\/div>/);
+  assert.equal((legacyPage.body.match(/旧版全局提示/g) || []).length, 1);
+  assert.ok(legacyPage.cookies.some((c) => c.name === 'rs_flash' && c.value === ''));
+
+  // 普通后台保存仍走顶部全局 Flash
   const save = await s.post(`/admin/reports/${r.id}`, {
     title: r.title, summary: r.summary, category: r.category, tags: r.tags, visibility: r.visibility,
   });
@@ -1003,13 +1052,793 @@ test('其他 Deep Review 动作、普通后台保存与旧版无作用域 Flash 
   assert.match(topFlashOf(savePage.body), /<div class="flash ok" role="status">已保存<\/div>/);
   assert.doesNotMatch(deepReviewPanelOf(savePage.body), /deep-review-quota-result|已保存/);
   assert.equal((savePage.body.match(/>已保存</g) || []).length, 1);
+});
 
-  const legacy = Buffer.from(JSON.stringify({ type: 'ok', text: '旧版全局提示' })).toString('base64url');
-  const legacyPage = await s.app.inject({ url: '/admin', cookies: { ...s.cookies, rs_flash: legacy } });
-  assert.equal(legacyPage.statusCode, 200);
-  assert.match(topFlashOf(legacyPage.body), /<div class="flash ok" role="status">旧版全局提示<\/div>/);
-  assert.equal((legacyPage.body.match(/旧版全局提示/g) || []).length, 1);
-  assert.ok(legacyPage.cookies.some((c) => c.name === 'rs_flash' && c.value === ''));
+test('全部 Deep Review 动作成功与失败均在面板内展示且顶部不重复', async t => {
+  const { calls, fetcher } = mockGoogle([
+    { name: 'documents/d1' }, { pastReviewCount: 0 },
+    { name: 'operations/documents/d1/reviews/op1' },
+    {},
+    { done: true, response: { name: 'documents/d1/reviews/op1' } },
+    { state: 'SUCCEEDED', result: { reviewMarkdown: '<script>外审原文</script>' } },
+    {},
+    { name: 'documents/d2' }, { pastReviewCount: 0 },
+    {},
+    { name: 'documents/d3' }, 500,
+    {},
+  ]);
+  const s = await setup(t, { deepReview }, fetcher);
+  const r = s.seed('全动作提示报告');
+  const base = `/admin/reports/${r.id}/deep-review/`;
+  const checkFlash = async (res, action, type, text) => {
+    assert.equal(res.statusCode, 303);
+    assert.equal(res.headers.location, `/admin/reports/${r.id}#deep-review`);
+    const flash = flashOf(res);
+    assert.equal(flash.type, type);
+    assert.equal(flash.scope, 'deep-review');
+    assert.equal(flash.reportId, r.id);
+    assert.equal(flash.action, action);
+    assert.equal(flash.text, text);
+    const page = await followFlash(s, res);
+    assert.equal(page.statusCode, 200);
+    assert.equal(topFlashOf(page.body), '', `${action}/${type} 顶部不重复`);
+    const panel = deepReviewPanelOf(page.body);
+    const role = type === 'error' ? 'alert' : 'status';
+    if (action === 'quota') {
+      assert.ok(panel.includes(`<div class="flash ${type} deep-review-quota-result" data-deep-review-result tabindex="-1" role="${role}">${text}</div>`));
+    } else {
+      assert.ok(panel.includes(`<div class="deep-review-feedback" data-deep-review-feedback><div class="flash ${type} deep-review-result" data-deep-review-result tabindex="-1" role="${role}">${text}</div></div>`), `${action} 结果位于面板反馈区`);
+    }
+    assert.equal((panel.match(new RegExp(`>${text}<`, 'g')) || []).length, 1, '面板内同一结果节点仅渲染一次');
+    return page;
+  };
+
+  let res = await s.post(base + 'estimate', params(r));
+  let page = await checkFlash(res, 'estimate', 'ok', '暂无历史参考样本');
+  let panel = deepReviewPanelOf(page.body);
+  const id1 = s.db.get('SELECT id FROM deep_reviews ORDER BY id DESC LIMIT 1').id;
+  assert.match(panel, new RegExp(`data-deep-review-row="${id1}"`));
+
+  res = await s.post(base + 'estimate', { ...params(r), topology: 'BAD' });
+  await checkFlash(res, 'estimate', 'error', '档位或请求标识无效');
+
+  const submitData = params(r);
+  res = await s.post(base + 'submit', submitData);
+  page = await checkFlash(res, 'submit', 'ok', '已提交外审，请按需刷新进度');
+  const id2 = s.db.get('SELECT id FROM deep_reviews ORDER BY id DESC LIMIT 1').id;
+  assert.notEqual(id2, id1);
+  assert.equal(s.db.get('SELECT status FROM deep_reviews WHERE id=:id', { id: id2 }).status, 'pending');
+  assert.match(deepReviewPanelOf(page.body), /刷新进度/);
+
+  res = await s.post(base + 'submit', submitData);
+  await checkFlash(res, 'submit', 'error', '该请求已处理，请刷新查看');
+
+  res = await s.post(base + 'refresh', { id: 999999 });
+  await checkFlash(res, 'refresh', 'error', '未找到外审记录');
+
+  res = await s.post(base + 'refresh', { id: id2 });
+  await checkFlash(res, 'refresh', 'ok', '外审进行中');
+  assert.equal(s.db.get('SELECT status FROM deep_reviews WHERE id=:id', { id: id2 }).status, 'running');
+
+  res = await s.post(base + 'refresh', { id: id2 });
+  page = await checkFlash(res, 'refresh', 'ok', '外审已完成');
+  panel = deepReviewPanelOf(page.body);
+  assert.match(panel, new RegExp(`<details class="fold" data-deep-review-raw="${id2}">`));
+  assert.match(panel, /&lt;script&gt;外审原文&lt;\/script&gt;/);
+  assert.doesNotMatch(panel, /<script>外审原文/);
+  assert.match(panel, /清理远端文档/);
+
+  res = await s.post(base + 'clean', { id: id2 });
+  page = await checkFlash(res, 'clean', 'ok', '已清理远端文档，本地结果保留');
+  panel = deepReviewPanelOf(page.body);
+  assert.match(panel, /远端已清理/);
+  assert.ok(s.db.get('SELECT document_deleted_at FROM deep_reviews WHERE id=:id', { id: id2 }).document_deleted_at);
+
+  res = await s.post(base + 'clean', { id: 999999 });
+  await checkFlash(res, 'clean', 'error', '未找到外审记录');
+
+  res = await s.post(base + 'estimate', params(r));
+  await checkFlash(res, 'estimate', 'ok', '暂无历史参考样本');
+  const id3 = s.db.get('SELECT id FROM deep_reviews ORDER BY id DESC LIMIT 1').id;
+  assert.notEqual(id3, id2);
+
+  res = await s.post(base + 'discard', { id: id3 });
+  page = await checkFlash(res, 'discard', 'ok', '已删除预估记录并清理远端文档');
+  panel = deepReviewPanelOf(page.body);
+  assert.doesNotMatch(panel, new RegExp(`data-deep-review-row="${id3}"`));
+  assert.match(panel, new RegExp(`data-deep-review-row="${id2}"`));
+  assert.equal(s.db.get('SELECT COUNT(*) AS n FROM deep_reviews WHERE id=:id', { id: id3 }).n, 0);
+
+  res = await s.post(base + 'discard', { id: id2 });
+  await checkFlash(res, 'discard', 'error', '只能删除未提交外审的预估或失败记录');
+
+  res = await s.post(base + 'estimate', params(r));
+  page = await checkFlash(res, 'estimate', 'error', 'Deep Review 上游请求失败（HTTP 500）');
+  panel = deepReviewPanelOf(page.body);
+  const id4 = s.db.get('SELECT id FROM deep_reviews ORDER BY id DESC LIMIT 1').id;
+  assert.equal(s.db.get('SELECT status FROM deep_reviews WHERE id=:id', { id: id4 }).status, 'failed');
+  assert.match(panel, /删除失败记录并清理/);
+
+  res = await s.post(base + 'discard', { id: id4 });
+  page = await checkFlash(res, 'discard', 'ok', '已删除失败记录并清理远端文档');
+  panel = deepReviewPanelOf(page.body);
+  assert.doesNotMatch(panel, new RegExp(`data-deep-review-row="${id4}"`));
+  assert.equal(s.db.get('SELECT COUNT(*) AS n FROM deep_reviews WHERE id=:id', { id: id4 }).n, 0);
+  assert.equal(calls.length, 13);
+  const auditText = s.db.all("SELECT detail FROM audit WHERE action LIKE 'deepReview.%'").map((x) => x.detail).join('\n');
+  assert.doesNotMatch(auditText, /外审原文|private-(access|client|gemini|refresh)/);
+});
+
+test('Deep Review 恢复动作成功与失败均在面板内展示并沿用原请求恢复', async t => {
+  const { calls, fetcher } = mockGoogle([
+    { name: 'documents/r1' }, { pastReviewCount: 0 },
+    new DOMException('private-access', 'TimeoutError'),
+    { name: 'operations/documents/r1/reviews/op2' },
+  ]);
+  const s = await setup(t, { deepReview }, fetcher);
+  const r = s.seed('恢复提示报告');
+  const base = `/admin/reports/${r.id}/deep-review/`;
+  const estimate = await s.post(base + 'estimate', params(r));
+  assert.equal(estimate.statusCode, 303);
+  assert.equal(flashOf(estimate).action, 'estimate');
+  const id1 = s.db.get('SELECT id FROM deep_reviews ORDER BY id DESC LIMIT 1').id;
+  const submitting = await s.post(base + 'submit', params(r));
+  assert.equal(submitting.statusCode, 303);
+  assert.equal(flashOf(submitting).action, 'submit');
+  assert.equal(flashOf(submitting).type, 'error');
+  assert.equal(flashOf(submitting).text, 'Deep Review 请求超时');
+  const id2 = s.db.get('SELECT id FROM deep_reviews ORDER BY id DESC LIMIT 1').id;
+  assert.equal(s.db.get('SELECT status FROM deep_reviews WHERE id=:id', { id: id2 }).status, 'submitting');
+  const timeoutPage = await followFlash(s, submitting);
+  assert.equal(topFlashOf(timeoutPage.body), '');
+  assert.match(deepReviewPanelOf(timeoutPage.body), /用原请求恢复/);
+
+  const failed = await s.post(base + 'recover', { id: id1 });
+  assert.equal(failed.statusCode, 303);
+  assert.equal(flashOf(failed).scope, 'deep-review');
+  assert.equal(flashOf(failed).action, 'recover');
+  assert.equal(flashOf(failed).type, 'error');
+  assert.equal(flashOf(failed).text, '无需恢复');
+  const failedPage = await followFlash(s, failed);
+  assert.equal(topFlashOf(failedPage.body), '');
+  assert.match(deepReviewPanelOf(failedPage.body), /<div class="deep-review-feedback" data-deep-review-feedback><div class="flash error deep-review-result" data-deep-review-result tabindex="-1" role="alert">无需恢复<\/div><\/div>/);
+
+  const recovered = await s.post(base + 'recover', { id: id2 });
+  assert.equal(recovered.statusCode, 303);
+  assert.equal(flashOf(recovered).action, 'recover');
+  assert.equal(flashOf(recovered).type, 'ok');
+  assert.equal(flashOf(recovered).text, '已提交外审，请按需刷新进度');
+  const recoveredPage = await followFlash(s, recovered);
+  assert.equal(topFlashOf(recoveredPage.body), '');
+  const recoveredPanel = deepReviewPanelOf(recoveredPage.body);
+  assert.match(recoveredPanel, /data-deep-review-row="\d+"/);
+  assert.match(recoveredPanel, /刷新进度/);
+  assert.equal(s.db.get('SELECT status FROM deep_reviews WHERE id=:id', { id: id2 }).status, 'pending');
+  assert.equal(calls.length, 4);
+  const recoverAudits = s.db.all("SELECT detail FROM audit WHERE action = 'deepReview.recover'").map((row) => JSON.parse(row.detail));
+  assert.deepEqual(recoverAudits.map((x) => x.outcome), ['error', 'ok']);
+});
+
+test('Deep Review 异步 JSON：提交超时返回可恢复记录，恢复复用原请求并返回 409 业务错误', async t => {
+  const { calls, fetcher } = mockGoogle([
+    { name: 'documents/ar1' }, { pastReviewCount: 0 },
+    new DOMException('private-access', 'TimeoutError'),
+    { name: 'operations/documents/ar1/reviews/op1' },
+  ]);
+  const s = await setup(t, { deepReview }, fetcher);
+  const r = s.seed('异步恢复报告');
+  const base = `/admin/reports/${r.id}/deep-review/`;
+  const expectJson = (res, status) => {
+    assert.equal(res.statusCode, status, res.body);
+    assert.match(res.headers['content-type'], /^application\/json/);
+    assert.equal(res.headers.location, undefined);
+    assertNoFlashCookie(res);
+    return res.json();
+  };
+
+  let res = await ajaxPost(s, base + 'estimate', {
+    version: r.current_version_id, topology: 'HIGH', requestId: randomUUID(),
+  });
+  let data = expectJson(res, 200);
+  assert.equal(data.action, 'estimate');
+  assert.equal(data.type, 'ok');
+  const estimateId = requestIdOf(data.html);
+  assert.ok(estimateId);
+  const estimateRowId = s.db.get('SELECT id FROM deep_reviews ORDER BY id DESC LIMIT 1').id;
+  assert.equal(s.db.get('SELECT status FROM deep_reviews WHERE id=:id', { id: estimateRowId }).status, 'estimated');
+
+  // 提交上游超时：504 JSON 返回最新面板，包含待恢复行、恢复按钮与新 requestId。
+  const submitRequestId = randomUUID();
+  res = await ajaxPost(s, base + 'submit', {
+    version: r.current_version_id, topology: 'HIGH', requestId: submitRequestId,
+  });
+  data = expectJson(res, 504);
+  assert.equal(data.ok, false);
+  assert.equal(data.action, 'submit');
+  assert.equal(data.type, 'error');
+  assert.equal(data.message, 'Deep Review 请求超时');
+  const timeoutRequestId = requestIdOf(data.html);
+  assert.ok(timeoutRequestId);
+  assert.notEqual(timeoutRequestId, estimateId);
+  assert.match(data.html, new RegExp(`data-deep-review-row="${estimateRowId}"`));
+  assert.match(data.html, /用原请求恢复/);
+  assert.match(data.html, /提交结果未知，请用原请求恢复/);
+  assert.doesNotMatch(data.html, /private-access/);
+  assert.doesNotMatch(res.body, /private-(access|client|gemini|refresh)/);
+  const submittingRow = s.db.get('SELECT id, request_id, status FROM deep_reviews WHERE request_id=:requestId', {
+    requestId: submitRequestId,
+  });
+  assert.ok(submittingRow);
+  assert.equal(submittingRow.status, 'submitting');
+  const submittingId = submittingRow.id;
+  assert.match(data.html, new RegExp(`data-deep-review-row="${submittingId}"`));
+
+  // 同一 requestId 重复提交：在落库查重阶段返回 409 JSON，不再调用 Google，面板仍保留恢复入口。
+  res = await ajaxPost(s, base + 'submit', {
+    version: r.current_version_id, topology: 'HIGH', requestId: submitRequestId,
+  });
+  data = expectJson(res, 409);
+  assert.equal(data.ok, false);
+  assert.equal(data.action, 'submit');
+  assert.equal(data.type, 'error');
+  assert.equal(data.message, '该请求已处理，请刷新查看');
+  assert.match(data.html, /role="alert">该请求已处理，请刷新查看<\/div>/);
+  assert.match(data.html, /用原请求恢复/);
+  const conflictRequestId = requestIdOf(data.html);
+  assert.ok(conflictRequestId);
+  assert.notEqual(conflictRequestId, timeoutRequestId);
+  assert.equal(calls.length, 3, '重复请求不再次调用 Google');
+
+  // 用原请求恢复：200 JSON 变为 pending，复用数据库中的原 requestId，面板出现刷新进度按钮。
+  const callsBeforeRecover = calls.length;
+  res = await ajaxPost(s, base + 'recover', { id: submittingId });
+  data = expectJson(res, 200);
+  assert.equal(data.ok, true);
+  assert.equal(data.action, 'recover');
+  assert.equal(data.type, 'ok');
+  assert.equal(data.message, '已提交外审，请按需刷新进度');
+  assert.match(data.html, new RegExp(`data-deep-review-row="${submittingId}"`));
+  assert.match(data.html, /刷新进度/);
+  assert.doesNotMatch(data.html, /用原请求恢复/);
+  const recoveredRequestId = requestIdOf(data.html);
+  assert.ok(recoveredRequestId);
+  assert.notEqual(recoveredRequestId, conflictRequestId);
+  assert.equal(s.db.get('SELECT status FROM deep_reviews WHERE id=:id', { id: submittingId }).status, 'pending');
+  assert.equal(s.db.get('SELECT request_id FROM deep_reviews WHERE id=:id', { id: submittingId }).request_id, submitRequestId);
+  const recoverCalls = calls.slice(callsBeforeRecover);
+  assert.equal(recoverCalls.length, 1);
+  assert.match(recoverCalls[0].url, new RegExp(`/v1/documents/ar1/reviews\\?requestId=${submitRequestId}$`));
+  assert.equal(JSON.parse(recoverCalls[0].body).runConfig.topology, 'HIGH');
+
+  // 非 submitting 行再次恢复：返回 409 JSON「无需恢复」，不调用 Google，面板保留 pending 状态。
+  const callsBeforeNoRecover = calls.length;
+  res = await ajaxPost(s, base + 'recover', { id: submittingId });
+  data = expectJson(res, 409);
+  assert.equal(data.ok, false);
+  assert.equal(data.action, 'recover');
+  assert.equal(data.type, 'error');
+  assert.equal(data.message, '无需恢复');
+  assert.match(data.html, /role="alert">无需恢复<\/div>/);
+  assert.match(data.html, /刷新进度/);
+  assert.ok(requestIdOf(data.html));
+  assert.equal(calls.length, callsBeforeNoRecover, '无需恢复在调用 Google 前拒绝');
+
+  // 同一版本已有 pending 外审时再次提交新请求：返回 409 JSON，面板仍显示当前进行中记录。
+  res = await ajaxPost(s, base + 'submit', {
+    version: r.current_version_id, topology: 'HIGH', requestId: randomUUID(),
+  });
+  data = expectJson(res, 409);
+  assert.equal(data.ok, false);
+  assert.equal(data.action, 'submit');
+  assert.equal(data.message, '该版本已有外审进行中，请先刷新或恢复原任务');
+  assert.match(data.html, /role="alert">该版本已有外审进行中，请先刷新或恢复原任务<\/div>/);
+  assert.match(data.html, /刷新进度/);
+  assert.match(data.html, new RegExp(`data-deep-review-row="${submittingId}"`));
+  assert.ok(requestIdOf(data.html));
+  assert.equal(calls.length, callsBeforeNoRecover, '已有进行中任务时不调用 Google');
+
+  assert.doesNotMatch(res.body, /private-(access|client|gemini|refresh)/);
+  assert.ok(!res.body.toLowerCase().includes('<script'), '响应不得包含 script 标签');
+  const auditRows = s.db.all("SELECT detail FROM audit WHERE action LIKE 'deepReview.%'").map((x) => JSON.parse(x.detail));
+  assert.ok(auditRows.some((x) => x.action === 'estimate' && x.outcome === 'ok'));
+  assert.ok(auditRows.some((x) => x.action === 'submit' && x.outcome === 'error' && x.httpStatus === 504));
+  assert.ok(auditRows.some((x) => x.action === 'submit' && x.outcome === 'error' && x.httpStatus === 409));
+  assert.ok(auditRows.some((x) => x.action === 'recover' && x.outcome === 'ok' && x.status === 'pending'));
+  assert.ok(auditRows.some((x) => x.action === 'recover' && x.outcome === 'error' && x.httpStatus === 409));
+  assert.ok(auditRows.every((x) => x.reportId === r.id));
+  const auditText = s.db.all("SELECT detail FROM audit WHERE action LIKE 'deepReview.%'").map((x) => x.detail).join('\n');
+  assert.doesNotMatch(auditText, /外审原文|提交结果未知|private-(access|client|gemini|refresh)/);
+});
+
+test('Deep Review 异步 JSON：连续动作返回最新面板与新 requestId，不写 Flash 不跳转', async t => {
+  const { calls, fetcher } = mockGoogle([
+    { maxReviewCountPerWeek: 5, usedReviewCount: 1, remainingReviewCount: 4 },
+    { name: 'documents/a1' }, { pastReviewCount: 0 },
+    { name: 'operations/documents/a1/reviews/op1' },
+    { done: true, response: { name: 'documents/a1/reviews/op1' } },
+    { state: 'SUCCEEDED', result: { reviewMarkdown: '<script>AJAX 外审</script>' } },
+    {},
+  ]);
+  const s = await setup(t, { deepReview }, fetcher);
+  const r = s.seed('异步面板报告');
+  const base = `/admin/reports/${r.id}/deep-review/`;
+  const expectJson = (res, status) => {
+    assert.equal(res.statusCode, status, res.body);
+    assert.match(res.headers['content-type'], /^application\/json/);
+    assert.equal(res.headers.location, undefined);
+    assertNoFlashCookie(res);
+    assert.match(String(res.headers.vary || ''), /Accept/i);
+    return res.json();
+  };
+
+  let res = await ajaxPost(s, base + 'quota');
+  let data = expectJson(res, 200);
+  assert.deepEqual({ ok: data.ok, action: data.action, type: data.type }, { ok: true, action: 'quota', type: 'ok' });
+  assert.match(data.message, /滚动 7 天额度 5，已用 1，免费可用共 4 次/);
+  assert.match(data.html, /<section class="panel" id="deep-review">/);
+  assert.match(data.html, /<div class="flash ok deep-review-quota-result" data-deep-review-result tabindex="-1" role="status">滚动 7 天额度 5/);
+  assert.doesNotMatch(data.html, /<html|admin-nav/);
+  const firstId = requestIdOf(data.html);
+  assert.ok(firstId);
+
+  res = await ajaxPost(s, base + 'estimate', { version: r.current_version_id, topology: 'HIGH', requestId: firstId });
+  data = expectJson(res, 200);
+  assert.equal(data.action, 'estimate');
+  assert.equal(data.type, 'ok');
+  assert.equal(data.message, '暂无历史参考样本');
+  assert.match(data.html, /data-deep-review-feedback/);
+  assert.match(data.html, /<div class="flash ok deep-review-result" data-deep-review-result tabindex="-1" role="status">暂无历史参考样本<\/div>/);
+  assert.match(data.html, /data-deep-review-row="\d+"/);
+  const secondId = requestIdOf(data.html);
+  assert.ok(secondId);
+  assert.notEqual(secondId, firstId);
+
+  res = await ajaxPost(s, base + 'submit', { version: r.current_version_id, topology: 'HIGH', requestId: secondId });
+  data = expectJson(res, 200);
+  assert.equal(data.action, 'submit');
+  assert.equal(data.message, '已提交外审，请按需刷新进度');
+  assert.match(data.html, /刷新进度/);
+  const submitId = s.db.get('SELECT id FROM deep_reviews ORDER BY id DESC LIMIT 1').id;
+  const thirdId = requestIdOf(data.html);
+  assert.ok(thirdId);
+  assert.notEqual(thirdId, secondId);
+
+  res = await ajaxPost(s, base + 'refresh', { id: submitId });
+  data = expectJson(res, 200);
+  assert.equal(data.action, 'refresh');
+  assert.equal(data.message, '外审已完成');
+  assert.match(data.html, new RegExp(`<details class="fold" data-deep-review-raw="${submitId}">`));
+  assert.match(data.html, /&lt;script&gt;AJAX 外审&lt;\/script&gt;/);
+  assert.doesNotMatch(data.html, /<script>AJAX 外审/);
+  assert.match(data.html, /清理远端文档/);
+  const fourthId = requestIdOf(data.html);
+  assert.ok(fourthId);
+  assert.notEqual(fourthId, thirdId);
+
+  res = await ajaxPost(s, base + 'clean', { id: submitId });
+  data = expectJson(res, 200);
+  assert.equal(data.action, 'clean');
+  assert.equal(data.message, '已清理远端文档，本地结果保留');
+  assert.match(data.html, /远端已清理/);
+  assert.doesNotMatch(data.html, /action="[^"]*\/deep-review\/clean"/);
+  const fifthId = requestIdOf(data.html);
+  assert.ok(fifthId);
+  assert.notEqual(fifthId, fourthId);
+  assert.doesNotMatch(res.body, /private-(access|client|gemini|refresh)|<script>AJAX 外审/);
+  assert.equal(calls.length, 7);
+  const audit = s.db.all("SELECT detail FROM audit WHERE action LIKE 'deepReview.%'").map((x) => JSON.parse(x.detail));
+  assert.ok(audit.length >= 5);
+  assert.ok(audit.every((x) => x.outcome === 'ok'));
+});
+
+test('Deep Review 异步 JSON：discard 移除记录后保留提示、空列表与脱敏错误', async t => {
+  const { fetcher } = mockGoogle([
+    { name: 'documents/d1' }, { pastReviewCount: 0 }, {},
+    { name: 'documents/d2' }, 500, {},
+  ]);
+  const s = await setup(t, { deepReview }, fetcher);
+  const r = s.seed('异步删除报告');
+  const base = `/admin/reports/${r.id}/deep-review/`;
+  let res = await ajaxPost(s, base + 'estimate', {
+    version: r.current_version_id, topology: 'HIGH', requestId: randomUUID(),
+  });
+  assert.equal(res.statusCode, 200, res.body);
+  let data = res.json();
+  const id1 = s.db.get('SELECT id FROM deep_reviews ORDER BY id DESC LIMIT 1').id;
+  const idBeforeDiscard = requestIdOf(data.html);
+  assert.ok(idBeforeDiscard);
+
+  res = await ajaxPost(s, base + 'discard', { id: id1 });
+  assert.equal(res.statusCode, 200, res.body);
+  assertNoFlashCookie(res);
+  data = res.json();
+  assert.equal(data.action, 'discard');
+  assert.equal(data.type, 'ok');
+  assert.equal(data.message, '已删除预估记录并清理远端文档');
+  assert.match(data.html, /<div class="flash ok deep-review-result" data-deep-review-result tabindex="-1" role="status">已删除预估记录并清理远端文档<\/div>/);
+  assert.match(data.html, /data-deep-review-empty/);
+  assert.match(data.html, /暂无外审记录/);
+  assert.doesNotMatch(data.html, /data-deep-review-row=/);
+  assert.doesNotMatch(data.html, /清理或删除预估会移除共享远端文档/);
+  const afterDiscardId = requestIdOf(data.html);
+  assert.ok(afterDiscardId);
+  assert.notEqual(afterDiscardId, idBeforeDiscard);
+
+  res = await ajaxPost(s, base + 'estimate', {
+    version: r.current_version_id, topology: 'HIGH', requestId: randomUUID(),
+  });
+  assert.equal(res.statusCode, 502, res.body);
+  assertNoFlashCookie(res);
+  assert.equal(res.headers.location, undefined);
+  data = res.json();
+  assert.equal(data.ok, false);
+  assert.equal(data.action, 'estimate');
+  assert.equal(data.type, 'error');
+  assert.equal(data.message, 'Deep Review 上游请求失败（HTTP 500）');
+  assert.match(data.html, /role="alert">Deep Review 上游请求失败（HTTP 500）<\/div>/);
+  assert.match(data.html, /删除失败记录并清理/);
+  assert.doesNotMatch(JSON.stringify(data), /private-access/);
+  const id2 = s.db.get('SELECT id FROM deep_reviews ORDER BY id DESC LIMIT 1').id;
+  const failedIdBefore = requestIdOf(data.html);
+  assert.ok(failedIdBefore);
+
+  res = await ajaxPost(s, base + 'discard', { id: id2 });
+  assert.equal(res.statusCode, 200, res.body);
+  assertNoFlashCookie(res);
+  data = res.json();
+  assert.equal(data.action, 'discard');
+  assert.equal(data.message, '已删除失败记录并清理远端文档');
+  assert.match(data.html, /role="status">已删除失败记录并清理远端文档<\/div>/);
+  assert.match(data.html, /data-deep-review-empty/);
+  assert.doesNotMatch(data.html, /data-deep-review-row=/);
+  assert.notEqual(requestIdOf(data.html), failedIdBefore);
+});
+
+test('Deep Review 异步 JSON 错误契约：400/404/429/502/503/504 状态码、脱敏与 html:null 边界', async t => {
+  const { fetcher } = mockGoogle([429, 500, new DOMException('private-access', 'TimeoutError')]);
+  const s = await setup(t, { deepReview }, fetcher);
+  const r = s.seed('异步错误报告');
+  const base = `/admin/reports/${r.id}/deep-review/`;
+  const sentId = randomUUID();
+  let res = await ajaxPost(s, base + 'estimate', {
+    version: r.current_version_id, topology: 'BAD', requestId: sentId,
+  });
+  assert.equal(res.statusCode, 400, res.body);
+  assertNoFlashCookie(res);
+  assert.equal(res.headers.location, undefined);
+  let data = res.json();
+  assert.equal(data.ok, false);
+  assert.equal(data.action, 'estimate');
+  assert.equal(data.type, 'error');
+  assert.equal(data.message, '档位或请求标识无效');
+  assert.match(data.html, /role="alert">档位或请求标识无效<\/div>/);
+  const firstId = requestIdOf(data.html);
+  assert.ok(firstId);
+  assert.notEqual(firstId, sentId);
+
+  res = await ajaxPost(s, '/admin/reports/999999/deep-review/quota');
+  assert.equal(res.statusCode, 404, res.body);
+  assertNoFlashCookie(res);
+  assert.equal(res.headers.location, undefined);
+  data = res.json();
+  assert.equal(data.ok, false);
+  assert.equal(data.action, 'quota');
+  assert.equal(data.message, '报告不存在');
+  assert.equal(data.html, null);
+
+  res = await ajaxPost(s, base + 'quota');
+  assert.equal(res.statusCode, 429, res.body);
+  assertNoFlashCookie(res);
+  data = res.json();
+  assert.equal(data.ok, false);
+  assert.equal(data.action, 'quota');
+  assert.equal(data.type, 'error');
+  assert.equal(data.message, 'Deep Review 上游请求失败（HTTP 429）');
+  assert.match(data.html, /role="alert">Deep Review 上游请求失败（HTTP 429）<\/div>/);
+  const secondId = requestIdOf(data.html);
+  assert.ok(secondId);
+  assert.notEqual(secondId, firstId);
+
+  res = await ajaxPost(s, base + 'quota');
+  assert.equal(res.statusCode, 502, res.body);
+  assertNoFlashCookie(res);
+  data = res.json();
+  assert.equal(data.message, 'Deep Review 上游请求失败（HTTP 500）');
+  assert.match(data.html, /Deep Review 上游请求失败（HTTP 500）/);
+  const thirdId = requestIdOf(data.html);
+  assert.ok(thirdId);
+  assert.notEqual(thirdId, secondId);
+
+  res = await ajaxPost(s, base + 'quota');
+  assert.equal(res.statusCode, 504, res.body);
+  assertNoFlashCookie(res);
+  data = res.json();
+  assert.equal(data.message, 'Deep Review 请求超时');
+  assert.match(data.html, /role="alert">Deep Review 请求超时<\/div>/);
+  assert.ok(requestIdOf(data.html));
+  assert.doesNotMatch(res.body, /private-(access|client|gemini|refresh)/);
+
+  const off = await setup(t);
+  const a = off.seed('禁用报告');
+  res = await ajaxPost(off, `/admin/reports/${a.id}/deep-review/quota`);
+  assert.equal(res.statusCode, 503, res.body);
+  assertNoFlashCookie(res);
+  assert.equal(res.headers.location, undefined);
+  data = res.json();
+  assert.equal(data.ok, false);
+  assert.equal(data.action, 'quota');
+  assert.match(data.message, /未启用或凭据不完整/);
+  assert.equal(data.html, null);
+});
+
+test('Deep Review 异步写库后意外 5xx 返回最新面板，渲染异常降级 html:null', async t => {
+  let failOnce = true;
+  const { fetcher } = mockGoogle([{ name: 'documents/w1' }, { pastReviewCount: 0 }]);
+  const s = await setup(t, { deepReview }, fetcher, (rawDb) => {
+    const wrapped = Object.create(rawDb);
+    wrapped.run = (sql, params) => {
+      if (failOnce && /SET estimate=/.test(sql)) {
+        failOnce = false;
+        throw new Error('simulated internal failure');
+      }
+      return rawDb.run(sql, params);
+    };
+    return wrapped;
+  });
+  const r = s.seed('写库后失败报告');
+  const base = `/admin/reports/${r.id}/deep-review/`;
+  const sentId = randomUUID();
+  let res = await ajaxPost(s, base + 'estimate', {
+    version: r.current_version_id, topology: 'HIGH', requestId: sentId,
+  });
+  assert.equal(res.statusCode, 500, res.body);
+  assertNoFlashCookie(res);
+  assert.equal(res.headers.location, undefined);
+  let data = res.json();
+  assert.equal(data.ok, false);
+  assert.equal(data.action, 'estimate');
+  assert.equal(data.type, 'error');
+  assert.equal(data.message, '服务器内部错误，请查看日志');
+  assert.ok(data.html && data.html.includes('id="deep-review"'));
+  assert.match(data.html, /失败/);
+  assert.match(data.html, /删除失败记录并清理/);
+  const freshId = requestIdOf(data.html);
+  assert.ok(freshId);
+  assert.notEqual(freshId, sentId);
+  assert.equal(s.db.get('SELECT status FROM deep_reviews ORDER BY id DESC LIMIT 1').status, 'failed');
+  assert.doesNotMatch(res.body, /simulated internal failure/);
+
+  s.db.run("UPDATE deep_reviews SET run_config='not-json'");
+  res = await ajaxPost(s, base + 'estimate', {
+    version: r.current_version_id, topology: 'BAD', requestId: randomUUID(),
+  });
+  assert.equal(res.statusCode, 400, res.body);
+  assertNoFlashCookie(res);
+  data = res.json();
+  assert.equal(data.ok, false);
+  assert.equal(data.action, 'estimate');
+  assert.equal(data.message, '档位或请求标识无效');
+  assert.equal(data.html, null);
+});
+
+test('Deep Review 异步安全边界：401/403 纯文本，415/413 按同源与 CSRF 降级，上游 429 保持 JSON', async t => {
+  const { calls, fetcher } = mockGoogle([
+    { name: 'documents/s1' }, { pastReviewCount: 0 }, 429,
+  ]);
+  const s = await setup(t, { deepReview, publicUrl: 'https://reports.test' }, fetcher);
+  const r = s.seed('安全边界报告');
+  const base = `/admin/reports/${r.id}/deep-review/`;
+  await s.post(base + 'estimate', params(r));
+  s.db.run("UPDATE deep_reviews SET raw_text='SECRET_RAW_TEXT'");
+  const origin = 'https://reports.test';
+  const multipartHeaders = (extra = {}) => ({
+    'content-type': 'multipart/form-data; boundary=q',
+    accept: 'application/json',
+    ...extra,
+  });
+  const assertNoLeak = (res) => {
+    assertNoFlashCookie(res);
+    assert.equal(res.headers.location, undefined);
+    assert.ok(!res.body.includes('SECRET_RAW_TEXT'));
+    assert.ok(!res.body.includes(s.csrf));
+    assert.ok(!res.body.includes('private-'));
+  };
+
+  let res = await s.app.inject({
+    method: 'POST', url: base + 'quota', headers: { ...form, accept: 'application/json' }, payload: 'a=b',
+  });
+  assert.equal(res.statusCode, 401);
+  assert.match(res.headers['content-type'], /^text\/plain/);
+  assert.match(res.body, /登录已过期/);
+  assertNoLeak(res);
+
+  res = await s.app.inject({
+    method: 'POST', url: base + 'quota', cookies: s.cookies,
+    headers: { ...form, accept: 'application/json', origin }, payload: 'a=b',
+  });
+  assert.equal(res.statusCode, 403);
+  assert.match(res.headers['content-type'], /^text\/plain/);
+  assert.match(res.body, /表单已过期/);
+  assertNoLeak(res);
+
+  res = await s.app.inject({
+    method: 'POST', url: base + 'quota', cookies: s.cookies,
+    headers: { ...form, accept: 'application/json', origin: 'https://evil.test' },
+    payload: '_csrf=' + s.csrf,
+  });
+  assert.equal(res.statusCode, 403);
+  assert.match(res.headers['content-type'], /^text\/plain/);
+  assert.match(res.body, /来源校验失败/);
+  assertNoLeak(res);
+
+  res = await s.app.inject({
+    method: 'POST', url: base + 'quota', cookies: s.cookies,
+    headers: multipartHeaders({ origin: 'https://evil.test', 'x-csrf-token': s.csrf }), payload: '--q--\r\n',
+  });
+  assert.equal(res.statusCode, 403);
+  assert.match(res.headers['content-type'], /^text\/plain/);
+  assert.match(res.body, /来源校验失败/);
+  assertNoLeak(res);
+
+  for (const token of [null, 'wrong-token']) {
+    res = await s.app.inject({
+      method: 'POST', url: base + 'quota', cookies: s.cookies,
+      headers: multipartHeaders({ origin, ...(token ? { 'x-csrf-token': token } : {}) }),
+      payload: '--q--\r\n',
+    });
+    assert.equal(res.statusCode, 415, res.body);
+    assert.match(res.headers['content-type'], /^application\/json/);
+    const data = res.json();
+    assert.equal(data.ok, false);
+    assert.equal(data.action, 'quota');
+    assert.equal(data.type, 'error');
+    assert.equal(data.message, '该操作仅接受普通表单提交，不支持文件上传');
+    assert.equal(data.html, null);
+    assertNoLeak(res);
+  }
+
+  res = await s.app.inject({
+    method: 'POST', url: base + 'quota', cookies: s.cookies,
+    headers: multipartHeaders({ origin, 'x-csrf-token': s.csrf }), payload: '--q--\r\n',
+  });
+  assert.equal(res.statusCode, 415);
+  assert.match(res.headers['content-type'], /^application\/json/);
+  let data = res.json();
+  assert.equal(data.action, 'quota');
+  assert.equal(data.message, '该操作仅接受普通表单提交，不支持文件上传');
+  assert.match(data.html, /id="deep-review"/);
+  assert.match(data.html, /SECRET_RAW_TEXT/);
+  assert.match(data.html, /role="alert">该操作仅接受普通表单提交，不支持文件上传<\/div>/);
+  assertNoFlashCookie(res);
+  assert.equal(res.headers.location, undefined);
+  const requestIdBefore413 = requestIdOf(data.html);
+
+  const big = 'padding=' + 'a'.repeat(17000);
+  res = await s.app.inject({
+    method: 'POST', url: base + 'estimate', cookies: s.cookies,
+    headers: { ...form, accept: 'application/json', origin, 'x-csrf-token': s.csrf }, payload: big,
+  });
+  assert.equal(res.statusCode, 413, res.body);
+  assert.match(res.headers['content-type'], /^application\/json/);
+  data = res.json();
+  assert.equal(data.ok, false);
+  assert.equal(data.action, 'estimate');
+  assert.equal(data.type, 'error');
+  assert.match(data.message, /large|limit|超过|大|限制/i);
+  assert.match(data.html, /id="deep-review"/);
+  assert.match(data.html, /SECRET_RAW_TEXT/);
+  assertNoFlashCookie(res);
+  assert.equal(res.headers.location, undefined);
+  const freshId = requestIdOf(data.html);
+  assert.ok(freshId);
+  assert.notEqual(freshId, requestIdBefore413);
+
+  res = await s.app.inject({
+    method: 'POST', url: base + 'estimate', cookies: s.cookies,
+    headers: { ...form, accept: 'application/json', origin }, payload: big,
+  });
+  assert.equal(res.statusCode, 413);
+  data = res.json();
+  assert.equal(data.action, 'estimate');
+  assert.equal(data.html, null);
+  assertNoLeak(res);
+
+  res = await s.app.inject({
+    method: 'POST', url: base + 'estimate', cookies: s.cookies,
+    headers: { ...form, accept: 'application/json', origin: 'https://evil.test', 'x-csrf-token': s.csrf },
+    payload: big,
+  });
+  assert.equal(res.statusCode, 413);
+  data = res.json();
+  assert.equal(data.html, null);
+  assertNoLeak(res);
+
+  res = await s.app.inject({
+    method: 'POST', url: base + 'estimate', cookies: s.cookies,
+    headers: { ...form, origin }, payload: big,
+  });
+  assert.equal(res.statusCode, 303);
+  assert.equal(res.headers.location, `/admin/reports/${r.id}#deep-review`);
+  const flash = flashOf(res);
+  assert.equal(flash.scope, 'deep-review');
+  assert.equal(flash.reportId, r.id);
+  assert.equal(flash.action, 'estimate');
+  assert.equal(flash.type, 'error');
+  const page = await followFlash(s, res);
+  assert.equal(topFlashOf(page.body), '');
+  assert.match(deepReviewPanelOf(page.body), /role="alert">[\s\S]*<\/div>/);
+
+  res = await s.app.inject({
+    method: 'POST', url: base + 'estimate', cookies: s.cookies,
+    headers: { ...form, origin: 'https://evil.test' }, payload: big,
+  });
+  assert.equal(res.statusCode, 303);
+  assert.notEqual(flashOf(res).scope, 'deep-review');
+
+  res = await ajaxPost(s, base + 'quota');
+  assert.equal(res.statusCode, 429, res.body);
+  data = res.json();
+  assert.equal(data.ok, false);
+  assert.equal(data.action, 'quota');
+  assert.equal(data.type, 'error');
+  assert.equal(data.message, 'Deep Review 上游请求失败（HTTP 429）');
+  assert.match(data.html, /id="deep-review"/);
+  assert.match(data.html, /Deep Review 上游请求失败（HTTP 429）/);
+  assertNoFlashCookie(res);
+  assert.equal(res.headers.location, undefined);
+  assert.doesNotMatch(res.body, /private-(access|client|gemini|refresh)/);
+  assert.equal(calls.length, 3);
+});
+
+test('Deep Review 全局限流 429 不写 Flash 不跳转：已认证 JSON 保守降级，未认证保持 HTML 错误页', async t => {
+  const { fetcher } = mockGoogle([]);
+  const s = await setup(t, { deepReview, globalRatePerMin: 4 }, fetcher);
+  const r = s.seed('全局限流报告');
+  const url = `/admin/reports/${r.id}/deep-review/estimate`;
+  const ip = '198.51.100.30';
+  for (let i = 0; i < 4; i += 1) {
+    const res = await s.app.inject({
+      method: 'POST', url, cookies: s.cookies, remoteAddress: ip,
+      headers: { ...form, accept: 'application/json', origin: 'https://reports.test' },
+      payload: new URLSearchParams({
+        _csrf: s.csrf, version: r.current_version_id, topology: 'BAD', requestId: randomUUID(),
+      }).toString(),
+    });
+    assert.equal(res.statusCode, 400, res.body);
+  }
+  const limited = await s.app.inject({
+    method: 'POST', url, cookies: s.cookies, remoteAddress: ip,
+    headers: { ...form, accept: 'application/json', origin: 'https://reports.test' },
+    payload: '_csrf=' + s.csrf,
+  });
+  assert.equal(limited.statusCode, 429);
+  assert.match(limited.headers['content-type'], /^application\/json/);
+  const limitedData = limited.json();
+  assert.equal(limitedData.ok, false);
+  assert.equal(limitedData.action, 'estimate');
+  assert.equal(limitedData.type, 'error');
+  assert.match(limitedData.message, /请求过于频繁/);
+  assert.equal(limitedData.html, null, '全局限流请求未通过 CSRF 头核验时保守降级 html:null');
+  assert.ok(!limited.body.includes('id="deep-review"'));
+  assertNoFlashCookie(limited);
+  assert.equal(limited.headers.location, undefined);
+
+  // 未登录会话无法进入后台面板渲染分支：全局限流保持 HTML 错误页，仍不写 Flash、不跳转
+  const anonymousIp = '198.51.100.31';
+  for (let i = 0; i < 4; i += 1) {
+    const ok = await s.app.inject({ url: '/healthz', remoteAddress: anonymousIp });
+    assert.equal(ok.statusCode, 200);
+  }
+  const anonymousLimited = await s.app.inject({
+    method: 'POST', url, remoteAddress: anonymousIp,
+    headers: { ...form, accept: 'application/json', origin: 'https://reports.test' },
+    payload: '_csrf=x',
+  });
+  assert.equal(anonymousLimited.statusCode, 429);
+  assert.match(anonymousLimited.headers['content-type'], /^text\/html/);
+  assert.ok(!anonymousLimited.body.includes('id="deep-review"'));
+  assertNoFlashCookie(anonymousLimited);
+  assert.equal(anonymousLimited.headers.location, undefined);
 });
 
 function hiddenFieldValue(body, name) {
