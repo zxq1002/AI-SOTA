@@ -2775,6 +2775,59 @@ test('第四轮自动续修：评估失败原子更新失败进度与错误阶�
   assert.equal(db.get("SELECT COUNT(*) AS n FROM topic_events WHERE topic_id=:id AND kind='review-blocked'", { id }).n, before.blocked + 1);
 });
 
+test('普通 fail 不把终审退回、续修隔离或空转中断误记为 r4 失败', async () => {
+  for (const [stage, status, r4] of [
+    ['final', 'running', 'done'], ['final', 'running', 'skipped'],
+    ['resume-r4', 'running', 'pending'], ['resume-r4', 'done', 'pending'],
+    ['resume-r4', 'done', 'done'], // 仅最近事件能区分历史 r4 与当前续修
+  ]) {
+    const { app, db, sent } = await makeApp();
+    const { pid } = await submitVerified(app, sent);
+    const id = app.topics.getByPublicId(pid).id;
+    app.topics.approve(id, 'test');
+    const claim = (await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker })).json();
+    const post = (endpoint, payload) => app.inject({
+      method: 'POST', url: `/internal/worker/topics/${id}/${endpoint}`, headers: worker,
+      payload: { ...payload, generation: claim.maintenanceGeneration, leaseToken: claim.leaseToken },
+    });
+    const final = stage === 'final';
+    const progress = {
+      current: status === 'running' ? stage : null,
+      stages: [
+        { key: 'r4', name: '第四轮复审', status: r4 },
+        { key: 'rev4', name: '第四轮修订', status: final ? r4 : 'pending' },
+        { key: stage, name: stage, status },
+      ],
+    };
+    const report = await post('report', { kind: 'stage', stage, message: '阶段状态', internal: true, progress });
+    assert.equal(report.statusCode, 200, report.body);
+    const before = db.get('SELECT progress FROM topics WHERE id=:id', { id }).progress;
+    if (status === 'done') {
+      const original = app.topics.report;
+      try {
+        app.topics.report = () => { throw new Error('模拟上报失败'); };
+        const lost = await post('report', { kind: 'error', stage, message: '材料未变化', internal: true });
+        assert.equal(lost.statusCode, 500);
+      } finally {
+        app.topics.report = original;
+      }
+    }
+    const res = await post('fail', {
+      message: final ? '终审要求全员复审' : '续修中断',
+      reviewFailure: { stage: 'r4', substantive: true, issues: ['补证'], ...(final ? { source: 'final-review' } : {}) },
+    });
+    assert.equal(res.statusCode, 200, res.body);
+    const failed = db.get('SELECT status, progress FROM topics WHERE id=:id', { id });
+    assert.equal(failed.status, 'failed');
+    assert.equal(failed.progress, before);
+    const last = (kind) => db.get('SELECT stage, message FROM topic_events WHERE topic_id=:id AND kind=:kind ORDER BY id DESC LIMIT 1', { id, kind });
+    assert.notEqual(last('error').stage, 'r4');
+    const blocked = JSON.parse(last('review-blocked').message);
+    assert.equal(blocked.stage, 'r4');
+    if (final) assert.equal(blocked.source, 'final-review');
+  }
+});
+
 test('普通 fail 在 /report 返回 5xx 后仍按合规 reviewFailure 补齐失败进度与错误阶段', async () => {
   const { app, db, sent } = await makeApp();
   const { pid } = await submitVerified(app, sent);

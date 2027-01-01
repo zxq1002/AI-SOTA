@@ -23135,9 +23135,13 @@ class Worker:
                                 return
                         self.stage = last
                         if last == "r4":
-                            # 确认本轮 r4 阻断时强制刷新基线，避免历史队列或旧轮次基线继续生效
-                            if self._save_r4_material_baseline(wd, strict=True) is None:
-                                raise RuntimeError("记录第四轮送审材料基线失败")
+                            # 刷新属于阻断写前准备。失败时保留采纳现场，同队列重领后重试门禁。
+                            try:
+                                if self._save_r4_material_baseline(wd, strict=True) is None:
+                                    raise RuntimeError("记录第四轮送审材料基线失败")
+                            except RuntimeError as exc:
+                                log(f"第四轮门禁基线刷新失败，等待重领：{type(exc).__name__}")
+                                return
                         queued_at = t.get("queuedAt")
                         record = {
                             "version": 1, "topicKey": _topic_key(t), "publicId": t.get("publicId"),

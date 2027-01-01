@@ -1862,6 +1862,29 @@ class Stages(unittest.TestCase):
                         "depth": "standard", "complete": True, "quorum_met": True, "collected_only": False,
                         "required_delivery_met": True, "strong_objections": [], "strong_unparsed": [],
                         "seat_verdicts": [], "approving_origins": 2}))
+                if last == "r4":
+                    # 已采纳的 r4 在门禁刷新基线时遇到磁盘错误，不得提前提交 /fail。
+                    adopted = worker.Worker()
+                    adopted.topic = t
+                    baseline = adopted._save_r4_material_baseline(wd, strict=True)
+                    path = adopted._r4_resume_materials_path()
+                    write_json = worker._write_private_json_atomic
+
+                    def fail_refresh(target, *args, **kwargs):
+                        if Path(target) == path:
+                            raise OSError("disk full")
+                        return write_json(target, *args, **kwargs)
+
+                    with patch.object(adopted, "report"), patch.object(worker, "api_retry") as api, \
+                            patch.object(worker, "_write_private_json_atomic", side_effect=fail_refresh) as writes:
+                        adopted.run_topic(t, generation=0, lease_token="lease-0")
+                    self.assertTrue(any(Path(call.args[0]) == path for call in writes.call_args_list))
+                    api.assert_not_called()
+                    self.assertEqual(json.loads(path.read_text()), baseline)
+                    self.assertNotIn("r4", worker.load_invalid_stages(t))
+                    self.assertIn("r4", worker.load_review_quorum(t))
+                    self.assertFalse(list((Path(tmp) / "state" / "blocked-replay").glob("*.json")))
+                # 同队列重领，恢复写入后才允许失效、提交失败和重放。
                 first_reports, second_reports, first_fail, second_fail = [], [], [], []
                 w = worker.Worker()
                 w.generation, w.lease_token = 1, "lease-1"
@@ -1909,6 +1932,17 @@ class Stages(unittest.TestCase):
                 self.assertFalse(records[0].exists(), "成功重报后清理私有阻断记录")
                 replay_error = next((a, k) for a, k in second_reports if a and a[0] == "error")
                 self.assertEqual(replay_error[1].get("stage"), last)
+
+                if last == "r4":
+                    # 管理员重排后必须进入前修，不能跳过已失效的 r4 再次命中旧门禁。
+                    manual = {**t, "queuedAt": "2026-12-31T02:00:00Z",
+                              "resumeGuidance": {"id": 10, "stage": "r4", "revise": True,
+                                                 "review": record["reviewFailure"]}}
+                    resumed = worker.Worker()
+                    with patch.object(resumed, "report"), patch.object(worker, "api_retry"), \
+                            patch.object(resumed, "run_stage", side_effect=worker.Cancelled()) as stage:
+                        resumed.run_topic(manual, generation=3, lease_token="lease-3")
+                    stage.assert_called_once_with(wd, worker.RESUME_REVISION)
 
     def test_gate_replay_progress_not_skipped_for_compat_r4_block(self):
         with tempfile.TemporaryDirectory() as tmp, \

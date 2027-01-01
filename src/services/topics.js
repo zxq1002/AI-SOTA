@@ -2753,17 +2753,21 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
     return failedReviewProgress(raw, 'r4', forIso);
   }
 
-  function storedFailureStage(raw) {
-    if (!raw) return null;
+  // 普通 /fail 可以携带历史复审意见。只有本轮进度与复审阶段相符时才补偿丢失的 /report。
+  function canRestoreReviewFailure(topic, stage) {
     let progress;
-    try { progress = JSON.parse(raw); } catch { return null; }
-    if (!isPlainObject(progress)) return null;
-    if (typeof progress.failed === 'string' && progress.failed) return progress.failed;
-    if (Array.isArray(progress.stages)) {
-      const failed = progress.stages.find((stage) => isPlainObject(stage) && stage.status === 'failed');
-      if (failed && typeof failed.key === 'string' && failed.key) return failed.key;
-    }
-    return null;
+    try { progress = JSON.parse(topic.progress || '{}'); } catch { return false; }
+    if (!isPlainObject(progress)) return false;
+    if ([progress.failed, progress.current].some((key) => key && key !== stage)) return false;
+    if (Array.isArray(progress.stages) && progress.stages.some((item) => isPlainObject(item)
+      && (item.key === stage ? item.status === 'pending'
+        : ['failed', 'running', 'waiting', 'paused'].includes(item.status)))) return false;
+
+    // 续修刚完成时 current 已清空，空转检查仍属于 resume-r4。
+    const latest = db.get(`SELECT stage FROM topic_events WHERE topic_id = :id AND id > :start
+      AND kind IN ('stage', 'error') AND stage IS NOT NULL AND stage <> ''
+      ORDER BY id DESC LIMIT 1`, { id: topic.id, start: latestStartEventId(topic.id) ?? 0 });
+    return latest?.stage !== 'resume-r4';
   }
 
   function fail(id, message, { generation, leaseToken, reviewFailure, r4Attempt, businessPayload } = {}) {
@@ -2807,12 +2811,9 @@ export function createTopicStore(db, { audit, discussionModels, autoR4Topics = [
         const failedAt = now();
         let failedProgress = null;
         let errorStage = null;
-        if (failureStage) {
-          const storedStage = storedFailureStage(cur.progress);
-          if (!storedStage || storedStage === failureStage) {
-            failedProgress = failedReviewProgress(cur.progress, failureStage, failedAt);
-            errorStage = failureStage;
-          }
+        if (failureStage && !reviewFailureFinalReview(reviewFailure) && canRestoreReviewFailure(cur, failureStage)) {
+          failedProgress = failedReviewProgress(cur.progress, failureStage, failedAt);
+          errorStage = failureStage;
         }
         const res = transition(cur.id, ['discussing'], 'failed', {
           finished_at: failedAt,
