@@ -200,7 +200,9 @@ test('test-image.yml 静态契约：仅 main push 触发、精确 SHA 检出、�
     ['.npmrc', 'package-lock.json', 'package.json', 'scripts/builder-test/Dockerfile', 'scripts/builder-test/fingerprint.py', 'scripts/vendor.mjs'],
   );
   assert.equal(wf.on.workflow_dispatch, undefined, '禁止保留 workflow_dispatch 绕过机制');
-  assert.deepEqual(wf.permissions, { contents: 'read', packages: 'write' });
+  assert.deepEqual(wf.permissions, {});
+  assert.deepEqual(wf.jobs['build-and-publish'].permissions, { contents: 'read', packages: 'write' });
+  assert.deepEqual(wf.jobs['open-lock-pr'].permissions, { contents: 'write', 'pull-requests': 'write', actions: 'write' });
   assert.equal(wf.concurrency['cancel-in-progress'], false);
 
   for (const m of raw.matchAll(/uses:\s*([^\s#]+)/g)) {
@@ -412,4 +414,97 @@ test('test-image.yml 动态步骤：未初始化跳过、版本跳过/候选恢�
   });
   assert.equal(freshDrift.res.status, 0, freshDrift.res.stderr);
   assert.equal(freshDrift.outputs.stale, 'true');
+});
+
+test('换锁 Job 仅消费可信 main 成功上传的非过期候选', () => {
+  const { wf } = loadWorkflowSteps();
+  const build = wf.jobs['build-and-publish'];
+  const job = wf.jobs['open-lock-pr'];
+  assert.equal(job.needs, 'build-and-publish');
+  assert.match(build.outputs.candidate_ready, /steps\.fresh\.outputs\.stale == 'false' && steps\.upload\.outcome == 'success'/);
+  assert.match(job.if, /github\.repository == 'zxq1002\/AI-SOTA' && github\.event_name == 'push'/);
+  assert.match(job.if, /github\.ref == 'refs\/heads\/main' && needs\.build-and-publish\.outputs\.candidate_ready == 'true'/);
+  const [download, checkout] = job.steps;
+  assert.match(download.uses, /^actions\/download-artifact@/);
+  assert.deepEqual(download.with, { name: build.steps.find(s => s.id === 'upload').with.name, path: '${{ runner.temp }}/lock-candidate' });
+  assert.match(checkout.uses, /^actions\/checkout@/);
+  assert.equal(checkout.with.ref, 'main');
+  assert.doesNotMatch(JSON.stringify(job), /secrets\.|pr merge|--auto-merge|git checkout/);
+});
+
+test('换锁脚本按最新 main 单提交创建、幂等跳过和原地刷新 PR，检查绑定实际推送的 SHA', t => {
+  const tmp = mkdtempSync(join(tmpdir(), 'lock-pr-'));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const { workDir, gitEnv, commitFiles } = initGitRepo(tmp);
+  const git = (...args) => execFileSync('git', args, { cwd: workDir, env: gitEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const lock = '.github/test-image.lock';
+  const branch = 'chore/update-test-image-lock';
+  const remoteHead = () => git('ls-remote', 'origin', 'refs/heads/' + branch).split('\t')[0];
+  const fp = 'scripts/builder-test/fingerprint.py';
+  const hash = () => execFileSync('python3', ['-I', fp, 'compute', '--root', '.'], { cwd: workDir, encoding: 'utf8' }).trim();
+  const files = ['package.json', 'package-lock.json', 'scripts/vendor.mjs', 'scripts/builder-test/Dockerfile', fp];
+  const source = commitFiles(Object.fromEntries(files.map(f => [f, readFileSync(join(ROOT, f), 'utf8')])), 'inputs');
+  const digest = 'ghcr.io/zxq1002/ai-sota-test@sha256:' + 'a'.repeat(64);
+  const content = h => 'IMAGE_DIGEST=' + digest + '\nDEPS_HASH=' + h + '\n';
+  const base = commitFiles({ [lock]: content('0'.repeat(64)) }, 'old lock');
+  const log = join(tmp, 'calls');
+  mkdirSync(join(tmp, 'lock-candidate'));
+  writeFileSync(join(tmp, 'gh'), `#!/usr/bin/env python3
+import json, os, sys
+with open(os.environ['GH_LOG'], 'a') as f:
+    print(json.dumps(sys.argv[1:]), file=f)
+if sys.argv[1:3] == ['pr', 'create']:
+    print('https://github.com/zxq1002/AI-SOTA/pull/45')
+elif sys.argv[1] == 'api' and sys.argv[2].startswith('repos/'):
+    print(os.environ['OPEN_PR'])
+`);
+  chmodSync(join(tmp, 'gh'), 0o755);
+  const script = loadWorkflowSteps().wf.jobs['open-lock-pr'].steps.at(-1).run;
+  function run(deps, pr = '', candidate = content(deps)) {
+    writeFileSync(log, '');
+    writeFileSync(join(tmp, 'lock-candidate/test-image.lock.candidate'), candidate);
+    git('switch', '--detach', 'origin/main');
+    const result = spawnSync('bash', ['-c', script], { cwd: workDir, encoding: 'utf8', env: {
+      ...gitEnv, PATH: tmp + ':' + process.env.PATH, GH_LOG: log, OPEN_PR: pr,
+      RUNNER_TEMP: tmp, DIGEST: digest, DEPS_HASH: deps, REUSED: String(Boolean(pr)),
+      GITHUB_REPOSITORY: 'zxq1002/AI-SOTA', GITHUB_SERVER_URL: 'https://github.com',
+      GITHUB_SHA: source, GITHUB_RUN_ID: '123',
+    } });
+    git('switch', 'main');
+    assert.equal(result.status, candidate === content(deps) ? 0 : 1, result.stdout + result.stderr);
+    return readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+  }
+  function verify(calls, parent, deps) {
+    const head = remoteHead();
+    assert.equal(git('rev-parse', head + '^'), parent);
+    assert.equal(git('diff', '--name-only', parent, head), lock);
+    assert.equal(git('show', head + ':' + lock), content(deps).trim());
+    assert.deepEqual(calls.slice(2), ['ci.yml', 'tri-agent-gate.yml'].map(file =>
+      ['workflow', 'run', file, '--ref', 'main', '-f', 'pr_number=45', '-f', 'head_sha=' + head]));
+    return head;
+  }
+  const first = hash();
+  assert.deepEqual(run(first, '', content(first).replace(digest, digest.replace(/a$/, 'b'))), []);
+  const created = run(first);
+  const head = verify(created, base, first);
+  assert.equal(created[0][1], 'repos/zxq1002/AI-SOTA/pulls?state=open&base=main&head=zxq1002:' + branch);
+  assert.deepEqual(created[1].slice(0, 6), ['pr', 'create', '--base', 'main', '--head', branch]);
+  assert.deepEqual(created[1].slice(-2), ['--assignee', 'zxq1002']);
+  for (const detail of [source, base, '/actions/runs/123', digest, first, '冒烟']) {
+    assert.ok(created[1][created[1].indexOf('--body') + 1].includes(detail));
+  }
+  assert.deepEqual(run(first, '45'), [created[0]]);
+  assert.equal(remoteHead(), head);
+  const latest = commitFiles({ 'scripts/vendor.mjs': '// updated' }, 'change deps');
+  assert.deepEqual(run(first, '45'), []);
+  assert.equal(remoteHead(), head);
+  const next = hash();
+  const updated = run(next, '45');
+  const refreshed = verify(updated, latest, next);
+  assert.deepEqual(updated[1].slice(0, 4), ['api', '--method', 'PATCH', 'repos/zxq1002/AI-SOTA/pulls/45']);
+  assert.ok(updated[1].some(arg => arg.startsWith('title=') && arg.includes(next.slice(0, 12))));
+  assert.ok(updated[1].some(arg => arg.startsWith('body=') && arg.includes(next) && arg.includes('复用')));
+  commitFiles({ [lock]: content(next) }, 'merge lock');
+  assert.deepEqual(run(next), []);
+  assert.equal(remoteHead(), refreshed);
 });

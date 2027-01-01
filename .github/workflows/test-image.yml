@@ -19,15 +19,21 @@ concurrency:
   group: test-image-main
   cancel-in-progress: false
 
-permissions:
-  contents: read
-  packages: write
+permissions: {}
 
 jobs:
   build-and-publish:
     name: build-and-publish
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      candidate_ready: ${{ steps.fresh.outputs.stale == 'false' && steps.upload.outcome == 'success' }}
+      deps_hash: ${{ steps.plan.outputs.deps_hash }}
+      digest: ${{ steps.push.outputs.digest || steps.reuse.outputs.digest }}
+      reused: ${{ steps.plan.outputs.reuse_remote }}
     steps:
       - name: 校验可信仓库与主干分支
         run: |
@@ -381,6 +387,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: 上传锁文件候选产物
+        id: upload
         if: steps.plan.outputs.emit_candidate == 'true' && steps.fresh.outputs.stale != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -389,3 +396,104 @@ jobs:
           if-no-files-found: error
           include-hidden-files: true
           retention-days: 30
+
+  open-lock-pr:
+    needs: build-and-publish
+    if: >-
+      github.repository == 'zxq1002/AI-SOTA' && github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' && needs.build-and-publish.outputs.candidate_ready == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v4.1.8
+        with:
+          name: test-image-lock-candidate
+          path: ${{ runner.temp }}/lock-candidate
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: true
+      - name: 核对最新主干并提交独立锁 PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPS_HASH: ${{ needs.build-and-publish.outputs.deps_hash }}
+          DIGEST: ${{ needs.build-and-publish.outputs.digest }}
+          REUSED: ${{ needs.build-and-publish.outputs.reused }}
+        run: |
+          set -euo pipefail
+          branch=chore/update-test-image-lock
+          ref="refs/heads/$branch"
+          lock=.github/test-image.lock
+          candidate="$RUNNER_TEMP/lock-candidate/test-image.lock.candidate"
+          fp=scripts/builder-test/fingerprint.py
+          python3 -I "$fp" validate-lock --lock-file "$candidate"
+          printf 'IMAGE_DIGEST=%s\nDEPS_HASH=%s\n' "$DIGEST" "$DEPS_HASH" | cmp - "$candidate"
+
+          base=$(git rev-parse HEAD)
+          current=$(python3 -I "$fp" compute --root .)
+          if [ "$current" != "$DEPS_HASH" ]; then
+            echo "主干指纹已变化，跳过过期候选"
+            exit 0
+          fi
+          if [ -f "$lock" ] && existing=$(python3 -I "$fp" validate-lock --lock-file "$lock"); then
+            if [ "$(jq -r .deps_hash <<< "$existing")" = "$current" ]; then
+              echo "主干锁已覆盖当前依赖指纹"
+              exit 0
+            fi
+          fi
+
+          # 只读取同仓固定分支的 Git 对象，不检出或执行 PR 内容。
+          pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&base=main&head=zxq1002:$branch" --jq '.[].number')
+          old=$(git ls-remote --refs origin "$ref" | cut -f1)
+          if [ -n "$pr" ]; then
+            [[ "$pr" =~ ^[1-9][0-9]*$ && "$old" =~ ^[0-9a-f]{40}$ ]]
+            git fetch --no-tags --depth=2 origin "$ref"
+            test "$(git rev-parse FETCH_HEAD)" = "$old"
+            if [ "$(git rev-parse "$old:$lock")" = "$(git hash-object "$candidate")" ]; then
+              echo "PR #${pr} 已包含相同锁，跳过推送与检查派发"
+              exit 0
+            fi
+          fi
+
+          title="Update Builder test image lock for ${DEPS_HASH:0:12}"
+          verification="镜像构建、平台与指纹核验、全量冒烟及推送通过"
+          if [ "$REUSED" = true ]; then
+            verification="复用已发布镜像，平台、依赖指纹和镜像内容核验通过"
+          fi
+          body=$(cat <<EOF
+          源 main 提交 \`$GITHUB_SHA\` · [test-image 运行]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)
+          本次基于 \`$base\`，仅更新 \`$lock\`。${verification}，候选格式和最新主干指纹一致。请人工审核合并。
+
+          - IMAGE_DIGEST \`$DIGEST\`
+          - DEPS_HASH \`$DEPS_HASH\`
+          EOF
+          )
+          install -m 0644 "$candidate" "$lock"
+          git add -- "$lock"
+          test "$(git diff --cached --name-only)" = "$lock"
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "$title"
+          head=$(git rev-parse HEAD)
+          test "$(git ls-remote --refs origin refs/heads/main | cut -f1)" = "$base" || {
+            echo "::error::推送前 main 再次变化，请重跑以复核候选"
+            exit 1
+          }
+          git push --force-with-lease="$ref:$old" origin "HEAD:$ref"
+
+          if [ -z "$pr" ]; then
+            url=$(gh pr create --base main --head "$branch" --title "$title" --body "$body" --assignee zxq1002)
+            pr=${url##*/}
+            [[ "$pr" =~ ^[1-9][0-9]*$ ]]
+          else
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/pulls/$pr" -f title="$title" -f body="$body" --silent
+          fi
+
+          # GITHUB_TOKEN 推送不依赖 pull_request 事件。两项检查都尝试派发。
+          failed=0
+          for workflow in ci.yml tri-agent-gate.yml; do
+            gh workflow run "$workflow" --ref main -f pr_number="$pr" -f head_sha="$head" || failed=1
+          done
+          exit "$failed"
