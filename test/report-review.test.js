@@ -1219,6 +1219,136 @@ test('Deep Review 恢复动作成功与失败均在面板内展示并沿用原�
   assert.deepEqual(recoverAudits.map((x) => x.outcome), ['error', 'ok']);
 });
 
+test('Deep Review 异步 JSON：提交超时返回可恢复记录，恢复复用原请求并返回 409 业务错误', async t => {
+  const { calls, fetcher } = mockGoogle([
+    { name: 'documents/ar1' }, { pastReviewCount: 0 },
+    new DOMException('private-access', 'TimeoutError'),
+    { name: 'operations/documents/ar1/reviews/op1' },
+  ]);
+  const s = await setup(t, { deepReview }, fetcher);
+  const r = s.seed('异步恢复报告');
+  const base = `/admin/reports/${r.id}/deep-review/`;
+  const expectJson = (res, status) => {
+    assert.equal(res.statusCode, status, res.body);
+    assert.match(res.headers['content-type'], /^application\/json/);
+    assert.equal(res.headers.location, undefined);
+    assertNoFlashCookie(res);
+    return res.json();
+  };
+
+  let res = await ajaxPost(s, base + 'estimate', {
+    version: r.current_version_id, topology: 'HIGH', requestId: randomUUID(),
+  });
+  let data = expectJson(res, 200);
+  assert.equal(data.action, 'estimate');
+  assert.equal(data.type, 'ok');
+  const estimateId = requestIdOf(data.html);
+  assert.ok(estimateId);
+  const estimateRowId = s.db.get('SELECT id FROM deep_reviews ORDER BY id DESC LIMIT 1').id;
+  assert.equal(s.db.get('SELECT status FROM deep_reviews WHERE id=:id', { id: estimateRowId }).status, 'estimated');
+
+  // 提交上游超时：504 JSON 返回最新面板，包含待恢复行、恢复按钮与新 requestId。
+  const submitRequestId = randomUUID();
+  res = await ajaxPost(s, base + 'submit', {
+    version: r.current_version_id, topology: 'HIGH', requestId: submitRequestId,
+  });
+  data = expectJson(res, 504);
+  assert.equal(data.ok, false);
+  assert.equal(data.action, 'submit');
+  assert.equal(data.type, 'error');
+  assert.equal(data.message, 'Deep Review 请求超时');
+  const timeoutRequestId = requestIdOf(data.html);
+  assert.ok(timeoutRequestId);
+  assert.notEqual(timeoutRequestId, estimateId);
+  assert.match(data.html, new RegExp(`data-deep-review-row="${estimateRowId}"`));
+  assert.match(data.html, /用原请求恢复/);
+  assert.match(data.html, /提交结果未知，请用原请求恢复/);
+  assert.doesNotMatch(data.html, /private-access/);
+  assert.doesNotMatch(res.body, /private-(access|client|gemini|refresh)/);
+  const submittingRow = s.db.get('SELECT id, request_id, status FROM deep_reviews WHERE request_id=:requestId', {
+    requestId: submitRequestId,
+  });
+  assert.ok(submittingRow);
+  assert.equal(submittingRow.status, 'submitting');
+  const submittingId = submittingRow.id;
+  assert.match(data.html, new RegExp(`data-deep-review-row="${submittingId}"`));
+
+  // 同一 requestId 重复提交：在落库查重阶段返回 409 JSON，不再调用 Google，面板仍保留恢复入口。
+  res = await ajaxPost(s, base + 'submit', {
+    version: r.current_version_id, topology: 'HIGH', requestId: submitRequestId,
+  });
+  data = expectJson(res, 409);
+  assert.equal(data.ok, false);
+  assert.equal(data.action, 'submit');
+  assert.equal(data.type, 'error');
+  assert.equal(data.message, '该请求已处理，请刷新查看');
+  assert.match(data.html, /role="alert">该请求已处理，请刷新查看<\/div>/);
+  assert.match(data.html, /用原请求恢复/);
+  const conflictRequestId = requestIdOf(data.html);
+  assert.ok(conflictRequestId);
+  assert.notEqual(conflictRequestId, timeoutRequestId);
+  assert.equal(calls.length, 3, '重复请求不再次调用 Google');
+
+  // 用原请求恢复：200 JSON 变为 pending，复用数据库中的原 requestId，面板出现刷新进度按钮。
+  const callsBeforeRecover = calls.length;
+  res = await ajaxPost(s, base + 'recover', { id: submittingId });
+  data = expectJson(res, 200);
+  assert.equal(data.ok, true);
+  assert.equal(data.action, 'recover');
+  assert.equal(data.type, 'ok');
+  assert.equal(data.message, '已提交外审，请按需刷新进度');
+  assert.match(data.html, new RegExp(`data-deep-review-row="${submittingId}"`));
+  assert.match(data.html, /刷新进度/);
+  assert.doesNotMatch(data.html, /用原请求恢复/);
+  const recoveredRequestId = requestIdOf(data.html);
+  assert.ok(recoveredRequestId);
+  assert.notEqual(recoveredRequestId, conflictRequestId);
+  assert.equal(s.db.get('SELECT status FROM deep_reviews WHERE id=:id', { id: submittingId }).status, 'pending');
+  assert.equal(s.db.get('SELECT request_id FROM deep_reviews WHERE id=:id', { id: submittingId }).request_id, submitRequestId);
+  const recoverCalls = calls.slice(callsBeforeRecover);
+  assert.equal(recoverCalls.length, 1);
+  assert.match(recoverCalls[0].url, new RegExp(`/v1/documents/ar1/reviews\\?requestId=${submitRequestId}$`));
+  assert.equal(JSON.parse(recoverCalls[0].body).runConfig.topology, 'HIGH');
+
+  // 非 submitting 行再次恢复：返回 409 JSON「无需恢复」，不调用 Google，面板保留 pending 状态。
+  const callsBeforeNoRecover = calls.length;
+  res = await ajaxPost(s, base + 'recover', { id: submittingId });
+  data = expectJson(res, 409);
+  assert.equal(data.ok, false);
+  assert.equal(data.action, 'recover');
+  assert.equal(data.type, 'error');
+  assert.equal(data.message, '无需恢复');
+  assert.match(data.html, /role="alert">无需恢复<\/div>/);
+  assert.match(data.html, /刷新进度/);
+  assert.ok(requestIdOf(data.html));
+  assert.equal(calls.length, callsBeforeNoRecover, '无需恢复在调用 Google 前拒绝');
+
+  // 同一版本已有 pending 外审时再次提交新请求：返回 409 JSON，面板仍显示当前进行中记录。
+  res = await ajaxPost(s, base + 'submit', {
+    version: r.current_version_id, topology: 'HIGH', requestId: randomUUID(),
+  });
+  data = expectJson(res, 409);
+  assert.equal(data.ok, false);
+  assert.equal(data.action, 'submit');
+  assert.equal(data.message, '该版本已有外审进行中，请先刷新或恢复原任务');
+  assert.match(data.html, /role="alert">该版本已有外审进行中，请先刷新或恢复原任务<\/div>/);
+  assert.match(data.html, /刷新进度/);
+  assert.match(data.html, new RegExp(`data-deep-review-row="${submittingId}"`));
+  assert.ok(requestIdOf(data.html));
+  assert.equal(calls.length, callsBeforeNoRecover, '已有进行中任务时不调用 Google');
+
+  assert.doesNotMatch(res.body, /private-(access|client|gemini|refresh)|<script>/);
+  const auditRows = s.db.all("SELECT detail FROM audit WHERE action LIKE 'deepReview.%'").map((x) => JSON.parse(x.detail));
+  assert.ok(auditRows.some((x) => x.action === 'estimate' && x.outcome === 'ok'));
+  assert.ok(auditRows.some((x) => x.action === 'submit' && x.outcome === 'error' && x.httpStatus === 504));
+  assert.ok(auditRows.some((x) => x.action === 'submit' && x.outcome === 'error' && x.httpStatus === 409));
+  assert.ok(auditRows.some((x) => x.action === 'recover' && x.outcome === 'ok' && x.status === 'pending'));
+  assert.ok(auditRows.some((x) => x.action === 'recover' && x.outcome === 'error' && x.httpStatus === 409));
+  assert.ok(auditRows.every((x) => x.reportId === r.id));
+  const auditText = s.db.all("SELECT detail FROM audit WHERE action LIKE 'deepReview.%'").map((x) => x.detail).join('\n');
+  assert.doesNotMatch(auditText, /外审原文|提交结果未知|private-(access|client|gemini|refresh)/);
+});
+
 test('Deep Review 异步 JSON：连续动作返回最新面板与新 requestId，不写 Flash 不跳转', async t => {
   const { calls, fetcher } = mockGoogle([
     { maxReviewCountPerWeek: 5, usedReviewCount: 1, remainingReviewCount: 4 },

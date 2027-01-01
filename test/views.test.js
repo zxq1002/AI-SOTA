@@ -2724,8 +2724,21 @@ function deepReviewVmHarness(fetchImpl, options = {}) {
     DOMParser: function DOMParser() {
       this.parseFromString = (html) => ({
         querySelector(selector) {
-          if (selector === 'section#deep-review') return parsed.get(html) || null;
-          return null;
+          if (selector !== 'section#deep-review') return null;
+          if (parsed.has(html)) return parsed.get(html);
+          // 对未预注册的片段按实际 HTML 生成对应的模拟 section，确保结构校验被真实执行。
+          const text = String(html || '');
+          const match = text.match(/<section\b[^>]*\bid\s*=\s*["']deep-review["'][^>]*>([\s\S]*?)<\/section>/i);
+          if (!match) return null;
+          const section = createNode('section');
+          section.setAttribute('id', 'deep-review');
+          const inner = match[1] || '';
+          if (inner.trim()) {
+            const p = createNode('p');
+            p.textContent = inner.replace(/<[^>]*>/g, '').trim();
+            section.appendChild(p);
+          }
+          return section;
         },
       });
     },
@@ -2766,6 +2779,39 @@ function deepReviewScenarioPanel(h) {
   row.appendChild(rowForm);
   panel.appendChild(row);
   return { heading, quotaForm, quotaBtn, estimateForm, csrfInput, requestIdInput, versionSelect, topologySelect, estimateBtn, submitBtn, feedback, row, rowForm, rowBtn };
+}
+
+function deepReviewServerPanel(h, { headingText = 'Google Deep Review', requestId = 'req-new', csrf = 'csrf-new', result = null } = {}) {
+  const { el, input, select, button } = h;
+  const section = el('section', { id: 'deep-review', class: 'panel' });
+  const heading = el('h2', { tabindex: '-1' }, { textContent: headingText });
+  section.appendChild(heading);
+  const quotaForm = el('form', { method: 'post', action: '/admin/reports/7/deep-review/quota' });
+  input(quotaForm, { name: '_csrf', value: csrf });
+  const quotaBtn = button(quotaForm, { class: 'btn sm' }, '查询滑动窗口额度');
+  section.appendChild(quotaForm);
+  const estimateForm = el('form', { method: 'post', action: '/admin/reports/7/deep-review/estimate' });
+  const csrfInput = input(estimateForm, { name: '_csrf', value: csrf });
+  const requestIdInput = input(estimateForm, { name: 'requestId', value: requestId });
+  const versionSelect = select(estimateForm, 'version', [{ value: '10', text: 'r1 当前' }, { value: '11', text: 'r2 归档' }], '10');
+  const topologySelect = select(estimateForm, 'topology', [{ value: 'MID', text: 'MID' }, { value: 'HIGH', text: 'HIGH' }], 'MID');
+  const estimateBtn = button(estimateForm, { type: 'submit' }, '预估费用');
+  const submitBtn = button(estimateForm, { type: 'submit', formaction: '/admin/reports/7/deep-review/submit', 'data-confirm': '确认外发并提交？' }, '提交外审');
+  section.appendChild(estimateForm);
+  const feedback = el('div', { class: 'deep-review-feedback', 'data-deep-review-feedback': '' });
+  let resultNode = null;
+  if (result) {
+    resultNode = el('div', {
+      class: 'flash ' + (result.type || 'ok') + ' deep-review-result',
+      'data-deep-review-result': '', tabindex: '-1', role: result.type === 'error' ? 'alert' : 'status',
+    }, { textContent: result.text });
+    feedback.appendChild(resultNode);
+  }
+  section.appendChild(feedback);
+  return {
+    section, heading, quotaForm, quotaBtn, estimateForm, csrfInput, requestIdInput,
+    versionSelect, topologySelect, estimateBtn, submitBtn, feedback, result: resultNode,
+  };
 }
 
 function fakeDeepReviewResponse({ status = 200, body = '', contentType = 'application/json; charset=utf-8', redirected = false, text } = {}) {
@@ -2936,11 +2982,15 @@ test('admin.js Deep Review 异步容错：401/403/404/503 html null/非 JSON/429
     assert.ok(results[0].textContent.includes(text), `期望包含提示：${text}，实际：${results[0].textContent}`);
     assert.equal(results[0].getAttribute('role'), role);
     assert.equal(nodes.row.parentNode, h.panel, '失败时保留原有记录行');
+    assert.equal(nodes.estimateForm.parentNode, h.panel, '失败时保留原有预估表单');
     assert.equal(nodes.requestIdInput.value, 'req-1', '不清空或替换当前面板');
+    assert.equal(nodes.rowForm.parentNode, nodes.row, '失败时保留原有行内表单');
+    assert.equal(nodes.rowBtn.parentNode, nodes.rowForm, '失败时保留原有行内按钮');
     assert.equal(nodes.estimateBtn.disabled, false);
     assert.equal(nodes.quotaBtn.disabled, false);
     assert.equal(nodes.rowBtn.disabled, false);
     assert.equal(h.panel.getAttribute('aria-busy'), null);
+    assert.equal(h.panel.querySelector('h2').textContent, 'Google Deep Review', '失败时不替换面板标题');
   };
 
   let event = h.fireSubmit(nodes.estimateForm, nodes.estimateBtn);
@@ -2991,18 +3041,106 @@ test('admin.js Deep Review 异步容错：401/403/404/503 html null/非 JSON/429
   await deepReviewSettle();
   assertSingleResult('请求失败（HTTP 500）');
 
-  responder = () => fakeDeepReviewResponse({
-    status: 200, body: { ok: true, action: 'estimate', type: 'ok', message: 'ok', html: '<section id="deep-review"><p>bad</p></section>' },
-  });
-  h.fireSubmit(nodes.estimateForm, nodes.estimateBtn);
-  await deepReviewSettle();
-  assertSingleResult('响应内容异常，请刷新页面后重试。');
-  assert.equal(h.panel.querySelector('section#deep-review'), null, '缺少合法 panel 片段时不注入任意 HTML');
+  // 缺少必要结构的片段由 VM 生成真实模拟 section，而非依赖未注册返回 null。
+  const invalidHtmls = [
+    '<section id="deep-review"><p>bad</p></section>',
+    '<section id="deep-review"></section>',
+  ];
+  for (const html of invalidHtmls) {
+    responder = () => fakeDeepReviewResponse({
+      status: 200, body: { ok: true, action: 'estimate', type: 'ok', message: 'ok', html },
+    });
+    h.fireSubmit(nodes.estimateForm, nodes.estimateBtn);
+    await deepReviewSettle();
+    assertSingleResult('响应内容异常，请刷新页面后重试。');
+    assert.equal(h.panel.querySelector('section#deep-review'), null, '缺少合法 panel 片段时不注入任意 HTML');
+  }
+
+  const invalidCases = [
+    ['missing-estimate-form', (fresh) => fresh.section.removeChild(fresh.estimateForm)],
+    ['missing-request-id', (fresh) => fresh.estimateForm.removeChild(fresh.requestIdInput)],
+    ['missing-csrf', (fresh) => fresh.estimateForm.removeChild(fresh.csrfInput)],
+    ['missing-feedback', (fresh) => fresh.section.removeChild(fresh.feedback)],
+    ['empty-request-id', (fresh) => { fresh.requestIdInput.value = ''; }],
+    ['empty-csrf', (fresh) => { fresh.csrfInput.value = ''; }],
+  ];
+  for (const [label, mutate] of invalidCases) {
+    const fresh = deepReviewServerPanel(h);
+    mutate(fresh);
+    const html = `<section id="deep-review">${label}</section>`;
+    h.parsed.set(html, fresh.section);
+    responder = () => fakeDeepReviewResponse({
+      status: 200, body: { ok: true, action: 'estimate', type: 'ok', message: 'ok', html },
+    });
+    h.fireSubmit(nodes.estimateForm, nodes.estimateBtn);
+    await deepReviewSettle();
+    assertSingleResult('响应内容异常，请刷新页面后重试。');
+    assert.notEqual(nodes.estimateForm.parentNode, fresh.section, `${label} 不得替换现有面板`);
+    assert.equal(h.panel.querySelector('h2').textContent, 'Google Deep Review', `${label} 保留原面板`);
+  }
 
   responder = () => Promise.reject(new Error('offline'));
   h.fireSubmit(nodes.estimateForm, nodes.estimateBtn);
   await deepReviewSettle();
   assertSingleResult('网络异常，请求未能完成，请检查连接后重试。');
+});
+
+test('admin.js Deep Review 面板替换失败时回滚并保留现有表单、记录与按钮可用', async () => {
+  const responseHtml = '<section class="panel" id="deep-review">server panel</section>';
+  let fetchCount = 0;
+  const h = deepReviewVmHarness(() => {
+    fetchCount += 1;
+    return Promise.resolve(fakeDeepReviewResponse({
+      body: { ok: true, action: 'estimate', type: 'ok', message: '预估完成', html: responseHtml },
+    }));
+  });
+  const nodes = deepReviewScenarioPanel(h);
+  const fresh = deepReviewServerPanel(h, { result: { text: '新预估结果' } });
+  h.parsed.set(responseHtml, fresh.section);
+  h.document.activeElement = nodes.estimateBtn;
+
+  const originalReplaceChildren = h.panel.replaceChildren;
+  let failed = false;
+  h.panel.replaceChildren = function (...items) {
+    if (!failed) {
+      failed = true;
+      // 模拟替换中途失败：旧子节点已被移除后抛错，验证回滚恢复原内容。
+      for (const child of [...this.children]) this.removeChild(child);
+      throw new Error('simulated replacement failure');
+    }
+    return originalReplaceChildren.apply(this, items);
+  };
+
+  h.run();
+  h.fireSubmit(nodes.estimateForm, nodes.estimateBtn);
+  await deepReviewSettle();
+
+  assert.equal(failed, true);
+  assert.equal(fetchCount, 1);
+  assert.equal(nodes.estimateForm.parentNode, h.panel, '回滚后预估表单仍挂载');
+  assert.equal(nodes.row.parentNode, h.panel, '回滚后记录行仍保留');
+  assert.equal(nodes.rowForm.parentNode, nodes.row, '回滚后行内表单仍保留');
+  assert.equal(nodes.rowBtn.parentNode, nodes.rowForm, '回滚后行内按钮仍保留');
+  assert.equal(nodes.requestIdInput.value, 'req-1', '回滚后原 requestId 仍可用');
+  assert.equal(nodes.estimateBtn.disabled, false);
+  assert.equal(nodes.quotaBtn.disabled, false);
+  assert.equal(nodes.rowBtn.disabled, false);
+  assert.equal(nodes.rowBtn.textContent, '刷新进度');
+  assert.equal(h.document.activeElement, nodes.estimateBtn, '触发按钮仍存在时焦点回到原按钮');
+  assert.equal(h.panel.querySelector('h2').textContent, 'Google Deep Review');
+  assert.equal(h.panel.children.includes(fresh.section), false, '失败片段未成为面板子节点');
+  const results = h.panel.querySelectorAll('[data-deep-review-result]');
+  assert.equal(results.length, 1);
+  assert.match(results[0].textContent, /更新面板失败/);
+  assert.equal(results[0].getAttribute('role'), 'alert');
+
+  // 原表单仍可继续提交，不被在途互斥残留阻塞。
+  const retry = h.fireSubmit(nodes.estimateForm, nodes.estimateBtn);
+  assert.equal(retry.defaultPrevented, true);
+  await deepReviewSettle();
+  assert.equal(fetchCount, 2);
+  assert.equal(h.panel.querySelector('[data-deep-review-result]').textContent, '新预估结果');
+  assert.ok(h.panel.children.includes(fresh.heading), '恢复后可正常应用有效新面板');
 });
 
 test('admin.js Deep Review 超时与乱序：响应体挂起、无 AbortController 迟到响应、重试后旧响应不改状态', async () => {
@@ -3040,10 +3178,9 @@ test('admin.js Deep Review 超时与乱序：响应体挂起、无 AbortControll
     const late = deepReviewDeferred();
     const h = deepReviewVmHarness(() => late.promise, { AbortController: null });
     const nodes = deepReviewScenarioPanel(h);
-    const newPanel = h.el('section', { id: 'deep-review', class: 'panel' });
-    newPanel.appendChild(h.el('h2', {}, { textContent: '迟到的续页' }));
+    const latePanel = deepReviewServerPanel(h, { headingText: '迟到的续页' });
     const lateHtml = '<section id="deep-review">late</section>';
-    h.parsed.set(lateHtml, newPanel);
+    h.parsed.set(lateHtml, latePanel.section);
     h.run();
     h.fireSubmit(nodes.estimateForm, nodes.estimateBtn);
     const timeout = h.timersOf(125000).at(-1);
@@ -3071,17 +3208,10 @@ test('admin.js Deep Review 超时与乱序：响应体挂起、无 AbortControll
     const nodes = deepReviewScenarioPanel(h);
     const oldHtml = '<section id="deep-review">old</section>';
     const newHtml = '<section id="deep-review">new</section>';
-    const oldPanel = h.el('section', { id: 'deep-review', class: 'panel' });
-    oldPanel.appendChild(h.el('h2', {}, { textContent: '旧面板不应出现' }));
-    const goodPanel = h.el('section', { id: 'deep-review', class: 'panel' });
-    const goodHeading = h.el('h2', {}, { textContent: '新面板' });
-    goodPanel.appendChild(goodHeading);
-    const goodFeedback = h.el('div', { class: 'deep-review-feedback', 'data-deep-review-feedback': '' });
-    const goodResult = h.el('div', { class: 'flash ok deep-review-result', 'data-deep-review-result': '', role: 'status' }, { textContent: '重试成功' });
-    goodFeedback.appendChild(goodResult);
-    goodPanel.appendChild(goodFeedback);
-    h.parsed.set(oldHtml, oldPanel);
-    h.parsed.set(newHtml, goodPanel);
+    const oldPanel = deepReviewServerPanel(h, { headingText: '旧面板不应出现' });
+    const goodPanel = deepReviewServerPanel(h, { headingText: '新面板', result: { text: '重试成功' } });
+    h.parsed.set(oldHtml, oldPanel.section);
+    h.parsed.set(newHtml, goodPanel.section);
     h.run();
 
     h.fireSubmit(nodes.estimateForm, nodes.estimateBtn);
@@ -3133,17 +3263,12 @@ test('admin.js Deep Review 删除行移除按钮后焦点回落到结果区或�
     const trigger = button(form, { type: 'submit', 'data-confirm': '确认删除？' }, action === 'discard' ? '删除预估并清理' : '清理远端文档');
     row.appendChild(form);
     h.document.activeElement = trigger;
-    const fresh = el('section', { id: 'deep-review', class: 'panel' });
-    const freshHeading = el('h2', { tabindex: '-1' }, { textContent: 'Google Deep Review' });
-    fresh.appendChild(freshHeading);
-    let freshResult = null;
-    if (withResult) {
-      const freshFeedback = el('div', { class: 'deep-review-feedback', 'data-deep-review-feedback': '' });
-      freshResult = el('div', { class: 'flash ok deep-review-result', 'data-deep-review-result': '', tabindex: '-1', role: 'status' }, { textContent: '已删除预估记录并清理远端文档' });
-      freshFeedback.appendChild(freshResult);
-      fresh.appendChild(freshFeedback);
-    }
-    h.parsed.set(responseHtml, fresh);
+    const fresh = deepReviewServerPanel(h, {
+      result: withResult ? { text: '已删除预估记录并清理远端文档' } : null,
+    });
+    const freshHeading = fresh.heading;
+    const freshResult = fresh.result;
+    h.parsed.set(responseHtml, fresh.section);
     h.run();
     h.fireClick(trigger);
     const secondClick = h.fireClick(trigger);

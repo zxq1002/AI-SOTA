@@ -1193,14 +1193,53 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
     }
   }
 
+  function findNamedInput(root, name) {
+    if (!root || typeof root.querySelectorAll !== 'function') return null;
+    var inputs = root.querySelectorAll('input');
+    for (var i = 0; i < inputs.length; i++) {
+      var el = inputs[i];
+      var fieldName = el && el.name !== undefined && el.name !== null && el.name !== ''
+        ? el.name
+        : (el && el.getAttribute ? el.getAttribute('name') : null);
+      if (fieldName === name) return el;
+    }
+    return null;
+  }
+
+  function inputValue(el) {
+    if (!el) return '';
+    if (el.value !== undefined && el.value !== null) return String(el.value);
+    return el.getAttribute ? String(el.getAttribute('value') || '') : '';
+  }
+
+  // 仅接受包含完整可用结构的服务端面板片段，避免异常或截断响应清空现有表单与记录。
+  function isValidPanelFragment(section) {
+    if (!section) return false;
+    if (section.id && String(section.id) !== 'deep-review') return false;
+    var tag = String(section.tagName || '').toUpperCase();
+    if (tag && tag !== 'SECTION') return false;
+    if (!findNode(section, '[data-deep-review-feedback]')) return false;
+    var forms = typeof section.querySelectorAll === 'function' ? section.querySelectorAll('form') : [];
+    var estimateForm = null;
+    for (var i = 0; i < forms.length; i++) {
+      var form = forms[i];
+      var action = form && form.getAttribute ? String(form.getAttribute('action') || '') : '';
+      if (/\/deep-review\/estimate$/.test(action)) { estimateForm = form; break; }
+    }
+    if (!estimateForm) return false;
+    var csrfInput = findNamedInput(estimateForm, '_csrf');
+    var requestIdInput = findNamedInput(estimateForm, 'requestId');
+    if (!csrfInput || !requestIdInput) return false;
+    return inputValue(csrfInput) !== '' && inputValue(requestIdInput) !== '';
+  }
+
   function parsePanelFragment(html) {
     var source = String(html);
     if (typeof DOMParser === 'function') {
       try {
         var parsed = new DOMParser().parseFromString(source, 'text/html');
         var section = parsed && typeof parsed.querySelector === 'function' ? parsed.querySelector('section#deep-review') : null;
-        if (section && (!section.id || section.id === 'deep-review')
-          && (!section.tagName || String(section.tagName).toUpperCase() === 'SECTION')) return section;
+        if (isValidPanelFragment(section)) return section;
       } catch (e) { /* 回退 template 解析 */ }
     }
     if (typeof document.createElement === 'function') {
@@ -1210,19 +1249,40 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
           template.innerHTML = source;
           var root = template.content || template;
           var found = root && typeof root.querySelector === 'function' ? root.querySelector('section#deep-review') : null;
-          if (found && (!found.id || found.id === 'deep-review')
-            && (!found.tagName || String(found.tagName).toUpperCase() === 'SECTION')) return found;
+          if (isValidPanelFragment(found)) return found;
         }
       } catch (e) { /* 忽略解析异常 */ }
     }
     return null;
   }
 
-  function replacePanelChildren(root, children) {
+  // 局部替换失败时回滚到旧子节点，保证原记录、表单与按钮仍可继续使用。
+  function replacePanelChildren(root, children, snapshot) {
     var oldChildren = childList(root);
-    for (var i = 0; i < oldChildren.length; i++) removeNode(oldChildren[i]);
-    for (var j = 0; j < children.length; j++) {
-      if (typeof root.appendChild === 'function') root.appendChild(children[j]);
+    try {
+      if (typeof root.replaceChildren === 'function') {
+        root.replaceChildren.apply(root, children);
+      } else {
+        for (var i = 0; i < oldChildren.length; i++) removeNode(oldChildren[i]);
+        for (var j = 0; j < children.length; j++) {
+          if (typeof root.appendChild === 'function') root.appendChild(children[j]);
+        }
+      }
+      restoreOpenRaw(root, snapshot.openRawIds);
+      restoreSelections(root, snapshot.selections);
+    } catch (e) {
+      try {
+        if (typeof root.replaceChildren === 'function') {
+          root.replaceChildren.apply(root, oldChildren);
+        } else {
+          var current = childList(root);
+          for (var k = 0; k < current.length; k++) removeNode(current[k]);
+          for (var m = 0; m < oldChildren.length; m++) {
+            if (typeof root.appendChild === 'function') root.appendChild(oldChildren[m]);
+          }
+        }
+      } catch (e2) { /* 回滚异常不影响向上报告失败 */ }
+      throw e;
     }
   }
 
@@ -1339,9 +1399,7 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
           applyClientFeedback(panel, target.action, '响应内容异常，请刷新页面后重试。', 'error');
           return;
         }
-        replacePanelChildren(panel, childList(fresh));
-        restoreOpenRaw(panel, snapshot.openRawIds);
-        restoreSelections(panel, snapshot.selections);
+        replacePanelChildren(panel, childList(fresh), snapshot);
         return;
       }
       if (typeof data.html === 'string' || data.html === null || data.html === undefined) {
