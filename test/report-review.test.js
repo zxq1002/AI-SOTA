@@ -1337,7 +1337,8 @@ test('Deep Review 异步 JSON：提交超时返回可恢复记录，恢复复用
   assert.ok(requestIdOf(data.html));
   assert.equal(calls.length, callsBeforeNoRecover, '已有进行中任务时不调用 Google');
 
-  assert.doesNotMatch(res.body, /private-(access|client|gemini|refresh)|<script>/);
+  assert.doesNotMatch(res.body, /private-(access|client|gemini|refresh)/);
+  assert.ok(!res.body.toLowerCase().includes('<script'), '响应不得包含 script 标签');
   const auditRows = s.db.all("SELECT detail FROM audit WHERE action LIKE 'deepReview.%'").map((x) => JSON.parse(x.detail));
   assert.ok(auditRows.some((x) => x.action === 'estimate' && x.outcome === 'ok'));
   assert.ok(auditRows.some((x) => x.action === 'submit' && x.outcome === 'error' && x.httpStatus === 504));

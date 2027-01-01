@@ -2735,7 +2735,14 @@ function deepReviewVmHarness(fetchImpl, options = {}) {
           const inner = match[1] || '';
           if (inner.trim()) {
             const p = createNode('p');
-            p.textContent = inner.replace(/<[^>]*>/g, '').trim();
+            let stripped = '';
+            let inTag = false;
+            for (const ch of inner) {
+              if (ch === '<') inTag = true;
+              else if (ch === '>') inTag = false;
+              else if (!inTag) stripped += ch;
+            }
+            p.textContent = stripped.trim();
             section.appendChild(p);
           }
           return section;
