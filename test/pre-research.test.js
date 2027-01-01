@@ -11,6 +11,7 @@ import { openDb } from '../src/db.js';
 import { buildApp } from '../src/app.js';
 import { UserError } from '../src/services/store.js';
 import { undoV32, undoV31 } from './helpers/undo-migrations.js';
+import { preResearchSummaryPanel } from '../src/views/admin-topics.js';
 import {
   PRE_RESEARCH_MAX_BYTES,
   PRE_RESEARCH_PREVIEW_CHARS,
@@ -285,7 +286,9 @@ test('后台详情页与审批：互斥预研设置、真实 128 KiB 表单、�
   assert.equal(afterPage.statusCode, 200);
   assert.match(afterPage.body, /模式：人工预研材料（manual）/);
   assert.match(afterPage.body, new RegExp(`UTF-8 字节数：${PRE_RESEARCH_MAX_BYTES}`));
+  assert.ok(afterPage.body.includes(`SHA-256：<code class="inline">${exact.sha256}</code>`), '摘要区须完整渲染 64 位 SHA-256');
   assert.ok(afterPage.body.includes(exact.sha256));
+  assert.ok(!afterPage.body.includes(`${exact.sha256.slice(0, 8)}…`), '不得以省略号截断 SHA-256');
   assert.match(afterPage.body, /<details class="fold pre-research-raw"><summary>展开查看原文/);
   assert.ok(!/<details class="fold pre-research-raw" open/.test(afterPage.body));
   assert.ok(afterPage.body.includes('PRERESEARCH_BOUNDARY_334'));
@@ -1302,6 +1305,42 @@ test('隐私边界：管理员安全展示、最小审计、公开页面/邮件/
   const finalDetail = await app.inject({ url: `/admin/topics/${id}`, cookies });
   assert.equal(finalDetail.statusCode, 200);
   assert.ok(finalDetail.body.includes(marker));
+});
+
+test('预研材料摘要完整渲染 64 位 SHA-256，长连续标识样式可折行且不裁切', () => {
+  const sha = createHash('sha256').update('预研摘要样式回归', 'utf8').digest('hex');
+  assert.equal(sha.length, 64);
+  const page = String(preResearchSummaryPanel(
+    { kind: 'discussion', pre_research_mode: 'manual' },
+    { bytes: 75398, sha256: sha, preview: '脱敏预览正文', content: '# 原文\n\n完整正文。' },
+  ));
+  assert.match(page, /<section class="panel pre-research-summary" data-pre-research-summary>/);
+  assert.ok(page.includes(`SHA-256：<code class="inline">${sha}</code>`), '使用既有 code.inline 完整展示 64 位十六进制摘要');
+  assert.equal((page.match(new RegExp(sha, 'g')) || []).length, 1);
+  assert.doesNotMatch(page, /<code class="inline">[0-9a-f]{8}…<\/code>/);
+  assert.match(page, /模式：人工预研材料（manual） · UTF-8 字节数：75398 · SHA-256：/);
+  assert.match(page, /<pre class="pre-research-preview">脱敏预览正文<\/pre>/);
+  assert.match(page, /<details class="fold pre-research-raw"><summary>展开查看原文（纯文本）<\/summary>\s*<pre class="pre-research-raw"># 原文\n\n完整正文。<\/pre>/);
+
+  const css = readFileSync(join(ROOT, 'public/css/admin.css'), 'utf8');
+  const codeRule = css.match(/(?:^|\n)code\.inline\s*\{[^}]*\}/)?.[0] || '';
+  assert.match(codeRule, /overflow-wrap: break-word;/, '旧浏览器回退规则');
+  assert.match(codeRule, /overflow-wrap: anywhere;/, 'code.inline 允许在长标识字符间断行');
+  assert.doesNotMatch(codeRule, /white-space:\s*nowrap|text-overflow:\s*ellipsis|overflow:\s*hidden/);
+  const panelDescRule = css.match(/\.panel > \.desc\s*\{[^}]*\}/)?.[0] || '';
+  assert.match(panelDescRule, /overflow-wrap: anywhere;/);
+  const descRule = css.match(/(?:^|\n)\.desc\s*\{[^}]*\}/)?.[0] || '';
+  assert.match(descRule, /overflow-wrap: anywhere;/);
+  const flashRule = css.match(/(?:^|\n)\.flash\s*\{[^}]*\}/)?.[0] || '';
+  assert.match(flashRule, /overflow-wrap: anywhere;/);
+  assert.doesNotMatch(flashRule, /white-space:\s*nowrap|text-overflow:\s*ellipsis/);
+  const panelRule = css.match(/(?:^|\n)\.panel\s*\{[^}]*\}/)?.[0] || '';
+  assert.match(panelRule, /min-width: 0;/);
+  const gridPanelRule = css.match(/\.grid-2 > \.panel\s*\{[^}]*\}/)?.[0] || '';
+  assert.match(gridPanelRule, /min-width: 0;/, 'Grid 子面板随可用列宽收缩，不被长标识撑破');
+  const gridRule = css.match(/(?:^|\n)\.grid-2\s*\{[^}]*\}/)?.[0] || '';
+  assert.match(gridRule, /minmax\(min\(260px, 100%\), 1fr\)/, '窄屏 320px 下网格列宽不超过容器');
+  assert.match(css, /@media \(max-width: 720px\) \{[\s\S]*?\.tbl td \{[^}]*overflow-wrap: anywhere;/);
 });
 
 test('后台交互静态契约：本地 UTF-8 读入、规范化字节计数与互斥模式切换', () => {
