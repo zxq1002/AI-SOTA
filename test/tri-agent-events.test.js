@@ -376,6 +376,11 @@ spec = importlib.util.spec_from_file_location("bts", ${JSON.stringify(join(REPO_
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
+assert mod.BRIDGE_CALL_TIMEOUT_SEC == 1680
+assert mod.TEST_LIMIT_SEC == {"test-file": 180, "test-all": 1500}
+summary = os.path.join(${JSON.stringify(dir)}, "step.md")
+os.environ["GITHUB_STEP_SUMMARY"] = summary
+
 def serve(sock_path, deny=False):
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(sock_path)
@@ -402,6 +407,9 @@ def serve(sock_path, deny=False):
                     op = msg["op"]
                     if msg["request_id"] == "bad":
                         resp = {"type": "run", "ok": False, "category": "INVALID_REQUEST", "started": False}
+                    elif msg["request_id"] in ("slow", "below", "full"):
+                        ms = {"slow": 144000, "below": 143999, "full": 1200000}[msg["request_id"]]
+                        resp = {"type": "run", "ok": True, "category": "PASS", "started": True, "duration_ms": ms, "summary": "private-output"}
                     elif msg["request_id"] in ("r4", "r5"):
                         passed = msg["request_id"] == "r5"
                         resp = {"type": "run", "ok": passed, "category": "PASS" if passed else "TIMEOUT", "duration_ms": 10}
@@ -436,6 +444,20 @@ def run_multi(bsock, tok_file, py_exec, set_proc):
     return 0
 rc1 = mod._run_with_session(stage="build", phase="code", run_id=10, run_attempt=1, workdir=${JSON.stringify(dir)}, out_file=os.path.join(${JSON.stringify(dir)}, "o1"), log_file=os.path.join(${JSON.stringify(dir)}, "l1"), runner_temp=None, control_socket=s1, mcp_script=${JSON.stringify(mcpPath)}, python_bin=None, plain_run=lambda: 9, custom_run=run_multi, stats_out=${JSON.stringify(statsOk)})
 assert rc1 == 0
+with open(summary) as f:
+    initial = f.read()
+assert "test-file test/worker.test.js (TIMEOUT) 1.000s / 180s (0.5%)" in initial
+assert "慢测试" not in initial and "test-all" not in initial
+
+def run_budget(bsock, tok_file, *_):
+    tok = open(tok_file).read().strip()
+    for rid, path in [("slow", "discuss/test_worker.py"), ("below", "test/other.test.js"), ("full", None)]:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+            c.connect(bsock)
+            payload = {"token": tok, "type": "run", "request_id": rid, "op": "test-file" if path else "test-all", "path": path}
+            c.sendall((json.dumps(payload) + "\\n").encode())
+            assert json.loads(c.recv(4096))["ok"]
+    return 0
 
 # 2. 零调用
 s2 = os.path.join(${JSON.stringify(dir)}, "s2.sock")
@@ -452,8 +474,17 @@ assert rc3 == 0
 # 4. 不可写 stats_out 降级不影响退出码
 s4 = os.path.join(${JSON.stringify(dir)}, "s4.sock")
 serve(s4)
-rc4 = mod._run_with_session(stage="build", phase="code", run_id=13, run_attempt=1, workdir=${JSON.stringify(dir)}, out_file=os.path.join(${JSON.stringify(dir)}, "o4"), log_file=os.path.join(${JSON.stringify(dir)}, "l4"), runner_temp=None, control_socket=s4, mcp_script=${JSON.stringify(mcpPath)}, python_bin=None, plain_run=lambda: 9, custom_run=lambda *_: 0, stats_out=${JSON.stringify(dir)})
+rc4 = mod._run_with_session(stage="build", phase="code", run_id=13, run_attempt=1, workdir=${JSON.stringify(dir)}, out_file=os.path.join(${JSON.stringify(dir)}, "o4"), log_file=os.path.join(${JSON.stringify(dir)}, "l4"), runner_temp=None, control_socket=s4, mcp_script=${JSON.stringify(mcpPath)}, python_bin=None, plain_run=lambda: 9, custom_run=run_budget, stats_out=${JSON.stringify(dir)})
 assert rc4 == 0
+mod._report_slowest_tests({"test-file": (143999, "/private/secret.test.js", "secret-category")})
+with open(summary) as f:
+    report = f.read()
+assert report.startswith(initial) and report.count("慢测试") == 2, report
+assert "test-file discuss/test_worker.py (PASS) 144.000s / 180s (80.0%)" in report
+assert "test-all (PASS) 1200.000s / 1500s (80.0%)" in report
+assert "143.999s / 180s (79.9%)" in report
+assert all(x not in report for x in ("private", "secret", "other.test.js"))
+os.environ["GITHUB_STEP_SUMMARY"] = ${JSON.stringify(dir)}
 
 # 5. 校正无效路径后只保留真实超时。异常退出也必须输出对应注解。
 s5 = os.path.join(${JSON.stringify(dir)}, "s5.sock")
@@ -480,6 +511,9 @@ assert stats["pending_count"] == 1 and stats["calls"] == 3 and stats["verify_sna
 `;
   const run = spawnSync('python3', ['-B', '-c', pyCode], { encoding: 'utf8', timeout: 15000 });
   assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stderr, /慢测试.*test-all .*80[.]0%/);
+  assert.doesNotMatch(run.stderr, /secret-category|private-output|secret[.]test[.]js/);
+  assert.match(run.stderr, /无法写入自测耗时摘要/);
   assert.match(run.stderr, /自测统计写入失败（已降级忽略）/);
 
   const evOk = buildSelftestEventFromFile(statsOk, { stage: 'build', issue: 304, builder: 'opencode', run_id: 10, run_attempt: 1 }, { expected: true });

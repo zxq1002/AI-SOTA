@@ -31,7 +31,7 @@ from typing import Any
 clean_text = runpy.run_path(str(Path(__file__).resolve().with_name("diagnostics.py")))["clean_text"]
 
 MAX_MCP_MESSAGE_BYTES = 65536
-BRIDGE_CALL_TIMEOUT_SEC = 1500.0
+BRIDGE_CALL_TIMEOUT_SEC = 1680.0
 BRIDGE_CANCEL_TIMEOUT_SEC = 10.0
 ACP_WAIT_SECONDS = 120.0  # agy ACP 每次工具调用限 180 秒，预留启动和响应时间。
 

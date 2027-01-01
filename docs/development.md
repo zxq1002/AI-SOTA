@@ -1,6 +1,6 @@
 # 本地开发
 
-> 版本 v1.89.0 · 更新日期 2026-12-29 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.94.6 · 更新日期 2027-01-01 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 本地运行、测试与代码结构。提交前的敏感信息检查见[安全与敏感信息 §3](security.md#3-代码仓库与敏感信息)。
 
@@ -75,7 +75,8 @@ deploy/                  deploy.sh、discuss-setup.sh（执行器安装）、age
 scripts/                 vendor.mjs（拷贝 mermaid）、check-sensitive.mjs（提交前检查）、check-public-url.mjs（部署时校验 PUBLIC_URL）、
                          check-claude-hook.py（Claude Code hook 真实兼容性自检）、og-image.mjs（用本机 Chrome 生成分享图）、
                          builder-test/（Dockerfile、fingerprint.py、ai-sota-test、ai-sota-test.socket、ai-sota-test@.service、diagnostics.py、mcp.py：Builder 隔离自测共享测试镜像、宿主受控入口与 stdio MCP）
-test/                    node:test 测试；worker.test.js 驱动执行器全流程；discuss-isolation.sh 为 UID 隔离集成测试；
+test/                    node:test 测试；worker.test.js 覆盖阶段推进、终审与翻译，worker-quota.test.js 覆盖额度、预检与冻结宿主，
+                         worker-research.test.js 覆盖报告再审议、站内检索与预研；discuss-isolation.sh 为 UID 隔离集成测试；
                          report-mcp-read.test.js 覆盖 `/mcp/reports` 只读检索工具、公开隔离、私有读 scope 与 `visibility` DTO、当前版本归属、章节读取、图片策略、分类限流与 schema；
                          topics.test.js 另覆盖 `/internal/worker/reports/*` 鉴权、公开隔离、隐藏历史搜索隔离、参数白名单、截断上限、按稳定报告 ID 排除自引与真实重提代次透传；
                          check-sensitive.test.js 校验项目文档白名单与 .gitignore 一致；

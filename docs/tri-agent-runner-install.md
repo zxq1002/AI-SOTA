@@ -1,7 +1,7 @@
 # AI-SOTA 自托管 Runner 安装与操作手册
 
-> 适用项目版本 v1.85.1 · 更新日期 2026-12-28 · 见 [研发工作流](tri-agent-dev-workflow.md)
-> 手册版本 v1.4.1 · 修订日期 2026-12-28
+> 适用项目版本 v1.94.6 · 更新日期 2027-01-01 · 见 [研发工作流](tri-agent-dev-workflow.md)
+> 手册版本 v1.4.2 · 修订日期 2027-01-01
 
 ## 1. 准备主机和仓库
 
@@ -155,7 +155,9 @@ ora2 的真实试跑中，冷安装和三家订阅短调用通过；实际流水
 
 仅当维护者完成审批与实机前置核验后，方可在专用非生产主机（如 `ora2`）安装隔离自测入口；生产同机 Runner 严禁接入。该入口保留原 Runner 服务 `NoNewPrivileges=yes` 与零 `sudo` 边界，通过 systemd `Accept=yes` 按连接激活 root 模板服务，仅由包装器隔离调用系统 Docker。
 
-自测串行执行，优先检查语法（30 秒）和相关单文件（180 秒；支持 `test/` 直属 `*.test.js` 与本仓 `discuss/` 直属 `test_*.py`，后者走 `python3 -B -s -m unittest`，`discuss/test_discussion_compat.py` 仅运行本地 fixture 并显式提示跳过真实跨仓 `DISCUSSION_GROUP_DIR` 校验），按需运行全量（1,200 秒，仅枚举 `test/*.test.js`）。会话桥接层 `builder-test-session.py` 仅对轻量快检（`js-check`/`py-check`）提供 ≤15 秒有界 FIFO 串行排队，超时或取消中止返回 `BUSY` 并记入 `queue_wait_ms`；宿主机 `ai-sota-test` 保持 `LOCK_NB` 单活跃文件锁，`test-file`/`test-all` 与 `--cleanup-if-idle` 并发仍立即返回 `BUSY`，不阻塞 `ai-sota-test.socket` 连接槽位。同一快照全量超时后记录结果并交正式 CI，不原样重跑。MCP 与桥接调用上限为 1,500 秒，取消仍限 10 秒，会话期限不变。Dockerfile 变动后，须待主干 `test-image.yml` 构建并产出候选锁、再经独立 PR 审入与新指纹匹配的 `.github/test-image.lock` 后才更新 `ora2` 启用，禁止将旧 digest 配上新指纹。
+自测串行执行，优先检查语法（30 秒）和相关单文件（180 秒；支持 `test/` 直属 `*.test.js` 与本仓 `discuss/` 直属 `test_*.py`，后者走 `python3 -B -s -m unittest`，`discuss/test_discussion_compat.py` 仅运行本地 fixture 并显式提示跳过真实跨仓 `DISCUSSION_GROUP_DIR` 校验），按需运行全量（1,500 秒，仅枚举 `test/*.test.js`）。会话桥接层 `builder-test-session.py` 仅对轻量快检（`js-check`/`py-check`）提供 ≤15 秒有界 FIFO 串行排队，超时或取消中止返回 `BUSY` 并记入 `queue_wait_ms`；宿主机 `ai-sota-test` 保持 `LOCK_NB` 单活跃文件锁，`test-file`/`test-all` 与 `--cleanup-if-idle` 并发仍立即返回 `BUSY`，不阻塞 `ai-sota-test.socket` 连接槽位。同一快照全量超时后记录结果并交正式 CI，不原样重跑。MCP、桥接与 Codex 工具调用上限为 1,680 秒，取消仍限 10 秒，会话期限不变。Dockerfile 变动后，须待主干 `test-image.yml` 构建并产出候选锁、再经独立 PR 审入与新指纹匹配的 `.github/test-image.lock` 后才更新 `ora2` 启用，禁止将旧 digest 配上新指纹。
+
+执行器端到端按主题选择：阶段推进、终审与翻译用 `test/worker.test.js`，额度、预检与冻结宿主用 `test/worker-quota.test.js`，报告再审议、站内检索与预研用 `test/worker-research.test.js`。换锁后按上文同步宿主入口 `/usr/local/bin/ai-sota-test` 和 `/usr/local/lib/ai-sota-test/mcp.py`，核对权限及摘要并拉取锁定镜像。在空载 ora2 用受控夹具串行抽检至少一个拆分文件与一次全量，确认回执为 PASS、耗时分别 ≤144 秒和 ≤1200 秒，结束后容器与账本归零。日志与 Step Summary 在达到硬限 80% 时标注慢测试。
 
 合入 #305 且主干换锁 PR 完成后，维护者在 `ora2` 同步更新 `/usr/local/bin/ai-sota-test` 与 `/usr/local/lib/ai-sota-test/mcp.py`（核对 `sha256sum`、`root:root` `0755` 与 `NoNewPrivileges=yes` 状态不变），并拉取新锁定的测试镜像（核对 digest 与 `.github/test-image.lock` 一致）；随后使用受控夹具完成一次 `discuss/test_*.py` 断网只读执行与一次同会话双并发 `js-check` 有界排队回收核验，确认任务结束后容器与账本归零。
 
@@ -189,6 +191,7 @@ Antigravity ACP 1.5.32 的单次工具调用限时 180 秒。同步安装新版 
 
 | 版本 | 日期 | 概要 |
 | --- | --- | --- |
+| v1.4.2 | 2027-01-01 | 更新自测入口、耗时预警和换锁后抽检步骤。 |
 | v1.4.1 | 2026-12-28 | 补充 CI 自修步骤准入与必测回执要求。 |
 | v1.4.0 | 2026-12-23 | 同步 Issue #305：说明 `test-file` 扩展支持本仓 `discuss/test_*.py`（`test_discussion_compat.py` 仅跑本地 fixture 并提示跳过跨仓校验）、会话层 `js-check`/`py-check` ≤15 秒有界串行排队与宿主机 `LOCK_NB` 隔离边界，补充主干重建换锁后的 `ora2` 更新与夹具核验步骤。 |
 | v1.3.9 | 2026-12-20 | 同步 #233 v1.12 的最小核验与后续观察范围。 |

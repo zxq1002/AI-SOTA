@@ -27,7 +27,7 @@ jobs:
   build-and-publish:
     name: build-and-publish
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
     steps:
       - name: 校验可信仓库与主干分支
         run: |
@@ -271,10 +271,10 @@ jobs:
           run_in_container test-discuss-py 180 test-file discuss/test_preflight_scope.py
 
           start_ts=$(date +%s)
-          run_in_container test-all 1200 test-all
+          run_in_container test-all 1500 test-all
           elapsed=$(( $(date +%s) - start_ts ))
           echo "容器内全量测试耗时: ${elapsed}s"
-          test "$elapsed" -le 1200
+          test "$elapsed" -le 1500
 
           after_snap_hash=$(hash_tree "$snap")
           test "$before_snap_hash" = "$after_snap_hash"

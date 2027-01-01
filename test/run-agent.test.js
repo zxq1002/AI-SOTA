@@ -1131,7 +1131,7 @@ assert overrides["model_reasoning_effort"] == '"high"'
 assert json.loads(overrides[prefix + "command"]) == sys.executable
 assert json.loads(overrides[prefix + "args"]) == ["-I", os.environ["TEST_CODEX_MCP"]]
 assert overrides[prefix + "startup_timeout_sec"] == "10"
-assert overrides[prefix + "tool_timeout_sec"] == "1500"
+assert overrides[prefix + "tool_timeout_sec"] == "1680"
 env_val = overrides[prefix + "env"]
 def extract_env(key, text):
     marker = key + "="

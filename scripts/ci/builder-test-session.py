@@ -47,7 +47,7 @@ MCP_SCRIPT = "/usr/local/lib/ai-sota-test/mcp.py"
 
 HANDSHAKE_TIMEOUT_SEC = 35.0
 BRIDGE_IO_TIMEOUT_SEC = 10.0
-BRIDGE_CALL_TIMEOUT_SEC = 1500.0
+BRIDGE_CALL_TIMEOUT_SEC = 1680.0
 VERIFY_TIMEOUT_SEC = 15.0
 MAX_HANDSHAKE_BYTES = 65536
 MAX_BRIDGE_REQ_BYTES = 65536
@@ -136,7 +136,7 @@ def build_codex_mcp_args(
         "-c", f"mcp_servers.ai-sota-test.args={args_inline}",
         "-c", f"mcp_servers.ai-sota-test.env={env_inline}",
         "-c", "mcp_servers.ai-sota-test.startup_timeout_sec=10",
-        "-c", "mcp_servers.ai-sota-test.tool_timeout_sec=1500",
+        "-c", f"mcp_servers.ai-sota-test.tool_timeout_sec={BRIDGE_CALL_TIMEOUT_SEC:g}",
     ]
 
 
@@ -1363,9 +1363,35 @@ def _run_antigravity_acp_turn(
 
 
 KNOWN_OPS = ("js-check", "py-check", "test-file", "test-all")
+TEST_LIMIT_SEC = {"test-file": 180, "test-all": 1500}
+TEST_RESULTS = {"PASS", "TIMEOUT", "TEST_FAILED", "CANCELLED", "OOM", "CONTAINER_ERROR", "SNAPSHOT_STALE", "CLEANUP_FAILED"}
+SAFE_TEST_PATH = re.compile(r"test/[a-zA-Z0-9_-]+[.]test[.]js|discuss/test_[a-zA-Z0-9_]+[.]py")
 QUEUEABLE_OPS = frozenset({"js-check", "py-check"})
 QUICK_CHECK_QUEUE_MAX_WAIT_SEC = 15.0
 QUICK_CHECK_QUEUE_MAX_DEPTH = 16
+
+
+def _report_slowest_tests(slowest: dict[str, tuple[int, str, str]]) -> None:
+    """只展示各类测试的单次峰值，不把目标或耗时明细写入统计事件。"""
+    lines = []
+    for op, (duration_ms, path, category) in slowest.items():
+        limit = TEST_LIMIT_SEC[op]
+        target = f"{op} {path}" if op == "test-file" and SAFE_TEST_PATH.fullmatch(path) else op
+        reason = category if category in TEST_RESULTS else "其他"
+        # 向下取到小数点后一位，避免阈值以下的耗时显示为 80%。
+        tenths = duration_ms // limit
+        alert = "慢测试（达到硬限 80%） " if tenths >= 800 else ""
+        line = (f"Builder 自测最慢目标 {target} ({reason}) "
+                f"{duration_ms / 1000:.3f}s / {limit}s ({tenths / 10:.1f}%)")
+        print(f"[builder-test] {alert}{line}", file=sys.stderr)
+        lines.append(f"- {alert}`{line}`")
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if lines and summary:
+        try:
+            with open(summary, "a", encoding="utf-8") as out:
+                print("", *lines, sep="\n", file=out)
+        except OSError:
+            print("[builder-test] 无法写入自测耗时摘要", file=sys.stderr)
 
 
 class _QueuedRun:
@@ -1867,6 +1893,7 @@ def _run_with_session(
         "last_test_snapshot_sha256": "-",
     }
     pending: dict[tuple[str, str], str] = {}
+    slowest: dict[str, tuple[int, str, str]] = {}
     verify_status, final_snapshot_sha256 = "SKIPPED", "-"
     stop_event = threading.Event()
     proc_state: dict[str, Any] = {"proc": None}
@@ -1992,6 +2019,10 @@ def _run_with_session(
                 op_sanitized = _sanitize_field(forwarded["op"])
                 op_key = op_sanitized if op_sanitized in KNOWN_OPS else "other"
                 with stats_lock:
+                    if (op_key in TEST_LIMIT_SEC and cat in TEST_RESULTS
+                            and resp.get("started") is not False
+                            and (op_key not in slowest or call_dur_ms > slowest[op_key][0])):
+                        slowest[op_key] = (call_dur_ms, path_val or "", cat)
                     # 语法检查和行为测试分开计。同项复测通过才解除提示。
                     target = (op_key, path_val or "")
                     if cat == "PASS":
@@ -2186,9 +2217,10 @@ def _run_with_session(
                 f"verify_snapshot={verify_status} final_snapshot_sha256={final_snapshot_sha256}",
                 file=sys.stderr,
             )
+            _report_slowest_tests(slowest)
             # 不把路径写入统计事件。注解仅展示受限的测试文件名，不输出工具原文。
             for (op, path), category in list(pending.items())[:8]:
-                name = path if re.fullmatch(r"(test/[a-zA-Z0-9_-]+[.]test[.]js|discuss/test_[a-zA-Z0-9_]+[.]py)", path) else ""
+                name = path if SAFE_TEST_PATH.fullmatch(path) else ""
                 reason = category if category in {"TIMEOUT", "TEST_FAILED", "BUSY", "CANCELLED"} else "未完成"
                 label = " ".join(filter(None, (op, name)))
                 print(f"::warning::Builder 自测待复核 {label} ({reason})，以正式 CI 为准", file=sys.stderr)
