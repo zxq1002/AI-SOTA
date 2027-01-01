@@ -453,25 +453,35 @@ test('换锁脚本按最新 main 单提交创建、幂等跳过和原地刷新 P
 import json, os, sys
 with open(os.environ['GH_LOG'], 'a') as f:
     print(json.dumps(sys.argv[1:]), file=f)
-if sys.argv[1:3] == ['pr', 'create']:
+from pathlib import Path
+title = Path(os.environ['GH_LOG'] + '.title')
+fail = os.environ['FAIL_STEP']
+if sys.argv[1:3] == ['workflow', 'run'] and sys.argv[3] == fail:
+    sys.exit(1)
+if sys.argv[1:3] == ['api', '--method']:
+    if fail == 'metadata' and any(a.startswith('body=') for a in sys.argv):
+        sys.exit(1)
+    title.write_text(next(a[6:] for a in sys.argv if a.startswith('title=')))
+elif sys.argv[1:3] == ['pr', 'create']:
+    title.write_text(sys.argv[sys.argv.index('--title') + 1])
     print('https://github.com/zxq1002/AI-SOTA/pull/45')
 elif sys.argv[1] == 'api' and sys.argv[2].startswith('repos/'):
-    print(os.environ['OPEN_PR'])
+    print(title.read_text() if sys.argv[-1] == '.title' else os.environ['OPEN_PR'])
 `);
   chmodSync(join(tmp, 'gh'), 0o755);
   const script = loadWorkflowSteps().wf.jobs['open-lock-pr'].steps.at(-1).run;
-  function run(deps, pr = '', candidate = content(deps)) {
+  function run(deps, pr = '', candidate = content(deps), fail = '') {
     writeFileSync(log, '');
     writeFileSync(join(tmp, 'lock-candidate/test-image.lock.candidate'), candidate);
     git('switch', '--detach', 'origin/main');
     const result = spawnSync('bash', ['-c', script], { cwd: workDir, encoding: 'utf8', env: {
-      ...gitEnv, PATH: tmp + ':' + process.env.PATH, GH_LOG: log, OPEN_PR: pr,
+      ...gitEnv, PATH: tmp + ':' + process.env.PATH, GH_LOG: log, OPEN_PR: pr, FAIL_STEP: fail,
       RUNNER_TEMP: tmp, DIGEST: digest, DEPS_HASH: deps, REUSED: String(Boolean(pr)),
       GITHUB_REPOSITORY: 'zxq1002/AI-SOTA', GITHUB_SERVER_URL: 'https://github.com',
       GITHUB_SHA: source, GITHUB_RUN_ID: '123',
     } });
     git('switch', 'main');
-    assert.equal(result.status, candidate === content(deps) ? 0 : 1, result.stdout + result.stderr);
+    assert.equal(result.status, !fail && candidate === content(deps) ? 0 : 1, result.stdout + result.stderr);
     return readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
   }
   function verify(calls, parent, deps) {
@@ -479,13 +489,13 @@ elif sys.argv[1] == 'api' and sys.argv[2].startswith('repos/'):
     assert.equal(git('rev-parse', head + '^'), parent);
     assert.equal(git('diff', '--name-only', parent, head), lock);
     assert.equal(git('show', head + ':' + lock), content(deps).trim());
-    assert.deepEqual(calls.slice(2), ['ci.yml', 'tri-agent-gate.yml'].map(file =>
+    assert.deepEqual(calls.filter(c => c[0] === 'workflow'), ['ci.yml', 'tri-agent-gate.yml'].map(file =>
       ['workflow', 'run', file, '--ref', 'main', '-f', 'pr_number=45', '-f', 'head_sha=' + head]));
     return head;
   }
   const first = hash();
   assert.deepEqual(run(first, '', content(first).replace(digest, digest.replace(/a$/, 'b'))), []);
-  const created = run(first);
+  const created = run(first, '', content(first), 'ci.yml');
   const head = verify(created, base, first);
   assert.equal(created[0][1], 'repos/zxq1002/AI-SOTA/pulls?state=open&base=main&head=zxq1002:' + branch);
   assert.deepEqual(created[1].slice(0, 6), ['pr', 'create', '--base', 'main', '--head', branch]);
@@ -493,17 +503,25 @@ elif sys.argv[1] == 'api' and sys.argv[2].startswith('repos/'):
   for (const detail of [source, base, '/actions/runs/123', digest, first, '冒烟']) {
     assert.ok(created[1][created[1].indexOf('--body') + 1].includes(detail));
   }
-  assert.deepEqual(run(first, '45'), [created[0]]);
+  const retried = run(first, '45');
+  assert.deepEqual(retried.filter(c => c[0] === 'workflow'), [created[2]]);
+  const reads = [created[0], ['api', 'repos/zxq1002/AI-SOTA/pulls/45', '--jq', '.title']];
+  assert.deepEqual(run(first, '45'), reads);
   assert.equal(remoteHead(), head);
   const latest = commitFiles({ 'scripts/vendor.mjs': '// updated' }, 'change deps');
   assert.deepEqual(run(first, '45'), []);
   assert.equal(remoteHead(), head);
   const next = hash();
+  const failed = run(next, '45', content(next), 'metadata');
+  assert.equal(failed.length, 2);
+  const pushed = remoteHead();
   const updated = run(next, '45');
   const refreshed = verify(updated, latest, next);
-  assert.deepEqual(updated[1].slice(0, 4), ['api', '--method', 'PATCH', 'repos/zxq1002/AI-SOTA/pulls/45']);
-  assert.ok(updated[1].some(arg => arg.startsWith('title=') && arg.includes(next.slice(0, 12))));
-  assert.ok(updated[1].some(arg => arg.startsWith('body=') && arg.includes(next) && arg.includes('复用')));
+  assert.deepEqual(updated[2].slice(0, 4), ['api', '--method', 'PATCH', 'repos/zxq1002/AI-SOTA/pulls/45']);
+  assert.ok(updated[2].some(arg => arg.startsWith('title=') && arg.includes(next.slice(0, 12))));
+  assert.ok(updated[2].some(arg => arg.startsWith('body=') && arg.includes(next) && arg.includes('复用')));
+  assert.equal(refreshed, pushed);
+  assert.deepEqual(run(next, '45'), reads);
   commitFiles({ [lock]: content(next) }, 'merge lock');
   assert.deepEqual(run(next), []);
   assert.equal(remoteHead(), refreshed);

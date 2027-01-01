@@ -449,13 +449,15 @@ jobs:
           # 只读取同仓固定分支的 Git 对象，不检出或执行 PR 内容。
           pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&base=main&head=zxq1002:$branch" --jq '.[].number')
           old=$(git ls-remote --refs origin "$ref" | cut -f1)
+          head=
           if [ -n "$pr" ]; then
             [[ "$pr" =~ ^[1-9][0-9]*$ && "$old" =~ ^[0-9a-f]{40}$ ]]
             git fetch --no-tags --depth=2 origin "$ref"
             test "$(git rev-parse FETCH_HEAD)" = "$old"
             if [ "$(git rev-parse "$old:$lock")" = "$(git hash-object "$candidate")" ]; then
-              echo "PR #${pr} 已包含相同锁，跳过推送与检查派发"
-              exit 0
+              head=$old
+              base=$(git rev-parse "$head^")
+              test "$(git diff --name-only "$base" "$head")" = "$lock"
             fi
           fi
 
@@ -472,28 +474,53 @@ jobs:
           - DEPS_HASH \`$DEPS_HASH\`
           EOF
           )
-          install -m 0644 "$candidate" "$lock"
-          git add -- "$lock"
-          test "$(git diff --cached --name-only)" = "$lock"
-          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "$title"
-          head=$(git rev-parse HEAD)
-          test "$(git ls-remote --refs origin refs/heads/main | cut -f1)" = "$base" || {
-            echo "::error::推送前 main 再次变化，请重跑以复核候选"
-            exit 1
-          }
-          git push --force-with-lease="$ref:$old" origin "HEAD:$ref"
+          if [ -z "$head" ]; then
+            install -m 0644 "$candidate" "$lock"
+            git add -- "$lock"
+            test "$(git diff --cached --name-only)" = "$lock"
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "$title"
+            head=$(git rev-parse HEAD)
+            test "$(git ls-remote --refs origin refs/heads/main | cut -f1)" = "$base" || {
+              echo "::error::推送前 main 再次变化，请重跑以复核候选"
+              exit 1
+            }
+            git push --force-with-lease="$ref:$old" origin "HEAD:$ref"
+          fi
 
+          # 标题按提交记录尚未派发的检查。重跑时不重推同锁，也不依赖额外的 statuses 权限。
+          title="$title (${head:0:12})"
+          previous=
+          pending="ci tri-agent-gate"
+          if [ -n "$pr" ] && [ "$head" = "$old" ]; then
+            previous=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr" --jq .title)
+            case "$previous" in
+              "$title") exit 0 ;;
+              "$title [pending: ci]") pending=ci ;;
+              "$title [pending: tri-agent-gate]") pending=tri-agent-gate ;;
+            esac
+          fi
+          draft_title="$title [pending: $pending]"
           if [ -z "$pr" ]; then
-            url=$(gh pr create --base main --head "$branch" --title "$title" --body "$body" --assignee zxq1002)
+            url=$(gh pr create --base main --head "$branch" --title "$draft_title" --body "$body" --assignee zxq1002)
             pr=${url##*/}
             [[ "$pr" =~ ^[1-9][0-9]*$ ]]
-          else
-            gh api --method PATCH "repos/$GITHUB_REPOSITORY/pulls/$pr" -f title="$title" -f body="$body" --silent
+          elif [ "$previous" != "$draft_title" ]; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/pulls/$pr" -f title="$draft_title" -f body="$body" --silent
           fi
 
           # GITHUB_TOKEN 推送不依赖 pull_request 事件。两项检查都尝试派发。
-          failed=0
-          for workflow in ci.yml tri-agent-gate.yml; do
-            gh workflow run "$workflow" --ref main -f pr_number="$pr" -f head_sha="$head" || failed=1
+          missing=()
+          for check in $pending; do
+            gh workflow run "$check.yml" --ref main -f pr_number="$pr" -f head_sha="$head" || missing+=("$check")
           done
-          exit "$failed"
+          if (( ${#missing[@]} )); then
+            title="$title [pending: ${missing[*]}]"
+          fi
+          # 只重试幂等的标题写入，避免短暂网络故障丢失派发结果。
+          for delay in 0 2 5; do
+            sleep "$delay"
+            if gh api --method PATCH "repos/$GITHUB_REPOSITORY/pulls/$pr" -f title="$title" --silent; then
+              exit "${#missing[@]}"
+            fi
+          done
+          exit 1
