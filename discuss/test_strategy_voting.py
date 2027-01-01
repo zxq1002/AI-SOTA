@@ -1,5 +1,7 @@
 """务虚表决的任务身份、条文冻结与实际送审材料。"""
+import hashlib
 import json
+import shlex
 import sys
 import tempfile
 import threading
@@ -10,6 +12,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import worker
+
+FAKE_COUNCIL_RESULT_DIR = Path(__file__).resolve().parent / "fixtures" / "fake-council-result"
 
 
 class StrategyVotingTests(unittest.TestCase):
@@ -37,13 +41,43 @@ class StrategyVotingTests(unittest.TestCase):
         worker.record_locked_clauses(self.topic, 0, "admin", self.rows)
         return worker.freeze_locked_clauses(self.topic)
 
-    def controller(self, record):
+    def controller(self, record, stage="r4"):
         w = SimpleNamespace(topic=self.topic, generation=1, lease_token="lease", model_config={},
                             cancel=threading.Event(), locked_clauses=record)
         with patch.object(worker, "configured_seats", return_value={"seats": []}), \
              patch.object(worker, "compatible_council_seats", return_value=[]), \
              patch.object(worker, "safe_read", side_effect=FileNotFoundError()):
-            return worker.CouncilDispatch(w, self.wd, "r4", 1)
+            return worker.CouncilDispatch(w, self.wd, stage, 1)
+
+    def prepare_stage_context(self, stage, total, record):
+        block = worker.render_locked_clause(self.rows[0])
+        report_path = "report/work.md"
+        self.write(report_path, "# 决策\n\n" + block + "\n")
+        for name in ("draft", "rev2", "rev3"):
+            self.write(f"sota/stages/{name}.json", json.dumps({"status": "done", "report_file": report_path}))
+        clause = f"sota/{stage}-" + ("evidence.md" if stage == "r1" else "body.md")
+        self.write(clause, block + "\n")
+        paths = [clause]
+        if stage == "r4":
+            self.write("sota/r4-brief.md", "简报\n")
+            self.write("sota/r4-evidence.md", "证据\n")
+            paths = ["sota/r4-body.md", "sota/r4-brief.md", "sota/r4-evidence.md"]
+        else:
+            self.write("sota/r4-body.md", "正文占位\n")
+            paths.append("sota/r4-body.md")
+        args = ["务虚研判"]
+        for rel in paths:
+            args.extend(["--context-file", str(self.wd / rel)])
+        base = len(shlex.join(args).encode("utf-8")) + sum((self.wd / rel).stat().st_size for rel in paths)
+        remaining = total - base
+        self.assertGreaterEqual(remaining, 0)
+        with (self.wd / paths[-1]).open("ab") as f:
+            f.write("证".encode("utf-8") * (remaining // 3))
+            f.write(b"x" * (remaining % 3))
+        actual = len(shlex.join(args).encode("utf-8")) + sum((self.wd / rel).stat().st_size for rel in paths)
+        self.assertEqual(actual, total)
+        self.write(f"runs/{stage}-1/plan/args.json", json.dumps(args, ensure_ascii=False))
+        return {"archive": str(self.wd / "runs" / f"{stage}-1"), "args": args}
 
     def stage_files(self):
         block = worker.render_locked_clause(self.rows[0])
@@ -58,6 +92,30 @@ class StrategyVotingTests(unittest.TestCase):
             args.extend(["--context-file", str(self.wd / f"sota/r4-{part}.md")])
         self.write("runs/r4-1/plan/args.json", json.dumps(args))
         return block, {"archive": str(self.archive), "args": args}
+
+    def write_summary(self, stage="r4", subdir="actual"):
+        path = self.wd / "runs" / f"{stage}-1" / "result" / subdir / "summary.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"status": "completed", "depth": "standard", "collect": False}), encoding="utf-8")
+        return str(path)
+
+    def verify_payload(self, stage, payload, **overrides):
+        return {**payload, "voting_mode": "strategy", "summary": self.write_summary(stage),
+                "depth": "standard", "exitCode": 0, "collect": False, **overrides}
+
+    def verify_with_stub(self, control, payload):
+        with patch.object(worker, "REVIEW_SCRIPTS_DIR", FAKE_COUNCIL_RESULT_DIR):
+            return json.loads(control.request("verify", payload))
+
+    def assert_verify_binding(self, result, record):
+        self.assertEqual(result["voting_mode"], "strategy")
+        self.assertEqual(result["_source"], "runs/r4-1/verdict.json")
+        self.assertEqual(result["summary"], "runs/r4-1/result/actual/summary.json")
+        self.assertEqual(result["locked_clauses_sha256"], record["sha256"])
+        self.assertEqual(result["depth"], "standard")
+        self.assertEqual(result["plugin_exit"], 0)
+        self.assertIs(result["collected_only"], False)
+        self.assertEqual(result["summary_status"], "completed")
 
     def test_private_confirmed_revision_remains_frozen_until_next_queue(self):
         first = self.register()
@@ -129,6 +187,105 @@ class StrategyVotingTests(unittest.TestCase):
         self.write("report/work.md", block.replace("高风险", "部分高风险"))
         with self.assertRaisesRegex(RuntimeError, "E21-16 内容与确认版本不一致"):
             w.review_materials(self.wd, result)
+
+    def test_trusted_context_stage_limits_and_boundaries(self):
+        record = self.register()
+        for stage in ("r1", "r2", "r3"):
+            with self.subTest(stage=stage, total=32768):
+                payload = self.prepare_stage_context(stage, 32768, record)
+                control = self.controller(record, stage)
+                self.assertEqual(json.loads(control.request("context", payload)), {"voting_mode": "strategy"})
+            with self.subTest(stage=stage, total=32769):
+                payload = self.prepare_stage_context(stage, 32769, record)
+                control = self.controller(record, stage)
+                with self.assertRaisesRegex(RuntimeError, "超过 32 KiB"):
+                    control.request("context", payload)
+                self.assertIsNone(control.archive)
+                self.assertIsNone(control.voting_context)
+        for total in (32769, 65535, 65536):
+            with self.subTest(stage="r4", total=total):
+                payload = self.prepare_stage_context("r4", total, record)
+                control = self.controller(record, "r4")
+                self.assertEqual(json.loads(control.request("context", payload)), {"voting_mode": "strategy"})
+                verified = self.verify_with_stub(control, self.verify_payload("r4", payload))
+                self.assert_verify_binding(verified, record)
+                self.assertEqual(control.verdict, verified)
+        payload = self.prepare_stage_context("r4", 65537, record)
+        control = self.controller(record, "r4")
+        with self.assertRaisesRegex(RuntimeError, "超过 64 KiB"):
+            control.request("context", payload)
+        self.assertIsNone(control.archive)
+        self.assertIsNone(control.voting_context)
+        # 单文件超过 64 KiB 按受限读取失败，不产生绑定
+        payload = self.prepare_stage_context("r4", 2000, record)
+        (self.wd / "sota/r4-body.md").write_text(
+            worker.render_locked_clause(self.rows[0]) + "\n" + "汉" * 22000, encoding="utf-8")
+        self.assertGreater((self.wd / "sota/r4-body.md").stat().st_size, 65536)
+        control = self.controller(record, "r4")
+        with self.assertRaisesRegex(OSError, "文件过大"):
+            control.request("context", payload)
+        self.assertIsNone(control.archive)
+        self.assertIsNone(control.voting_context)
+
+    def test_trusted_r4_large_args_archive_and_drift_rejection(self):
+        record = self.register()
+        payload = self.prepare_stage_context("r4", 33000, record)
+        args_path = self.wd / "runs/r4-1/plan/args.json"
+        args_path.write_text(json.dumps(payload["args"], ensure_ascii=False) + " " * 33000, encoding="utf-8")
+        self.assertGreater(args_path.stat().st_size, 32768)
+        self.assertLessEqual(args_path.stat().st_size, 65536)
+        body_path = self.wd / "sota/r4-body.md"
+        original_body = body_path.read_bytes()
+        control = self.controller(record, "r4")
+        self.assertEqual(json.loads(control.request("context", payload)), {"voting_mode": "strategy"})
+        verified = self.verify_with_stub(control, self.verify_payload("r4", payload))
+        self.assert_verify_binding(verified, record)
+        # 材料漂移使用独立控制会话，避免已成功复核的会话直接因会话结束拒绝。
+        control_body = self.controller(record, "r4")
+        self.assertEqual(json.loads(control_body.request("context", payload)), {"voting_mode": "strategy"})
+        body_path.write_bytes(original_body + b"x")
+        with self.assertRaisesRegex(RuntimeError, "送审材料在派发后发生变化"):
+            self.verify_with_stub(control_body, self.verify_payload("r4", payload))
+        body_path.write_bytes(original_body)
+        # 参数漂移同样使用独立控制会话。
+        control_args = self.controller(record, "r4")
+        self.assertEqual(json.loads(control_args.request("context", payload)), {"voting_mode": "strategy"})
+        args_path.write_text(json.dumps(payload["args"], ensure_ascii=False) + " " * 33001, encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "送审材料在派发后发生变化"):
+            self.verify_with_stub(control_args, self.verify_payload("r4", payload))
+
+    def test_trusted_r4_long_work_binds_full_digests(self):
+        record = self.register()
+        block = worker.render_locked_clause(self.rows[0])
+        report_path = "report/work.md"
+        self.write(report_path, "# 决策\n\n" + block + "\n")
+        for name in ("draft", "rev2", "rev3"):
+            self.write(f"sota/stages/{name}.json", json.dumps({"status": "done", "report_file": report_path}))
+        body_text = block + "\n" + ("正文段落。\n" * 2950) + "UNIQUE_CLAUSE_AFTER_32K\n尾行\n"
+        evidence_text = "证" * 1650
+        brief_text = "简" * 1150
+        self.write("sota/r4-body.md", body_text)
+        self.write("sota/r4-evidence.md", evidence_text)
+        self.write("sota/r4-brief.md", brief_text)
+        self.assertGreater(len(body_text.encode("utf-8")), 32768)
+        args = ["务虚研判"]
+        for rel in ("sota/r4-body.md", "sota/r4-evidence.md", "sota/r4-brief.md"):
+            args.extend(["--context-file", str(self.wd / rel)])
+        total = len(shlex.join(args).encode("utf-8")) + len(body_text.encode("utf-8")) + len(
+            evidence_text.encode("utf-8")) + len(brief_text.encode("utf-8"))
+        self.assertGreater(total, 32768)
+        self.assertLessEqual(total, 65536)
+        self.write("runs/r4-1/plan/args.json", json.dumps(args, ensure_ascii=False))
+        payload = {"archive": str(self.archive), "args": args}
+        control = self.controller(record, "r4")
+        self.assertEqual(json.loads(control.request("context", payload)), {"voting_mode": "strategy"})
+        context = control.voting_context["context"]
+        self.assertEqual(context["sota/r4-body.md"], hashlib.sha256(body_text.encode("utf-8")).hexdigest())
+        self.assertEqual(context["sota/r4-evidence.md"], hashlib.sha256(evidence_text.encode("utf-8")).hexdigest())
+        self.assertEqual(context["sota/r4-brief.md"], hashlib.sha256(brief_text.encode("utf-8")).hexdigest())
+        verified = self.verify_with_stub(control, self.verify_payload("r4", payload))
+        self.assert_verify_binding(verified, record)
+        self.assertEqual(control.verdict, verified)
 
     def test_research_only_context_does_not_replace_locked_r1_evidence(self):
         record = self.register()
