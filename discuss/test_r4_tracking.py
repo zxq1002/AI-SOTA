@@ -500,11 +500,27 @@ class TrackingRoundTests(TrackingBase):
         self.assertIn("new_evidence|post_fix_regression", closed_prompt)
 
     def test_large_r4_body_inline_snapshot_requires_tail_and_binds_real_digest(self):
-        body_text = "# 报告\n\n" + ("正文段落。\n" * 2950) + "UNIQUE_CLAUSE_AFTER_32K\n尾行\n"
+        original_text = "# 报告\n\n" + ("正文段落。\n" * 2950) + "UNIQUE_CLAUSE_AFTER_32K\n尾行\n"
+        unique_original_line = original_text.splitlines().index("UNIQUE_CLAUSE_AFTER_32K") + 1
+        body_text = f"【受审稿 report/work.md:1–{unique_original_line + 1}】\n" + original_text
+        unique_body_line = body_text.splitlines().index("UNIQUE_CLAUSE_AFTER_32K") + 1
+        self.assertEqual(body_text.splitlines()[unique_body_line - 1], "UNIQUE_CLAUSE_AFTER_32K")
+        self.assertEqual(body_text.splitlines()[1], "# 报告")
         evidence_text = "证据：sota/sources/" + "a" * 64 + ".md:11\n"
-        brief_text = "送审覆盖声明：完整内联全部实质章节与尾部条款。\n"
+        brief_text = (
+            "送审覆盖声明：完整内联 report/work.md 第 1 行至尾部，仅省略不影响结论的纯附录。\n"
+            "章节起始行索引：\n"
+            "- report/work.md:1 → r4-body.md:2（正文起点）\n"
+            f"- report/work.md:{unique_original_line} → r4-body.md:{unique_body_line}（UNIQUE_CLAUSE_AFTER_32K）\n"
+            f"节选起始行：r4-body.md 第 1 行为受审稿范围标注，正文自第 2 行对应原稿第 1 行；"
+            f"尾部唯一条款位于 r4-body.md:{unique_body_line}（原稿:{unique_original_line}）。\n"
+        )
         self.assertGreater(len(body_text.encode("utf-8")), 32768)
         self.assertIn("UNIQUE_CLAUSE_AFTER_32K\n尾行", body_text)
+        self.assertIn(f"r4-body.md:{unique_body_line}", brief_text)
+        self.assertIn(f"原稿:{unique_original_line}", brief_text)
+        self.assertIn("章节起始行索引", brief_text)
+        self.assertIn("节选起始行", brief_text)
         for rel, text in (("sota/r4-body.md", body_text),
                           ("sota/r4-evidence.md", evidence_text),
                           ("sota/r4-brief.md", brief_text)):
@@ -516,6 +532,8 @@ class TrackingRoundTests(TrackingBase):
         (archive / "plan").mkdir(parents=True, exist_ok=True)
         (archive / "plan" / "args.json").write_text(json.dumps(args, ensure_ascii=False), encoding="utf-8")
         full_prompt = "核对第四轮长稿\n" + body_text + "\n" + evidence_text + "\n" + brief_text
+        self.assertIn(f"r4-body.md:{unique_body_line}", full_prompt)
+        self.assertIn(f"原稿:{unique_original_line}", full_prompt)
         worker.record_dispatch_material_snapshot(
             self.wd, self.topic, "r4", "long-run", ("runs", "r4-1"), "skeptic", full_prompt)
         snapshot = worker.load_material_snapshot(

@@ -13,6 +13,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import worker
 
+FAKE_COUNCIL_RESULT_DIR = Path(__file__).resolve().parent / "fixtures" / "fake-council-result"
+
 
 class StrategyVotingTests(unittest.TestCase):
     def setUp(self):
@@ -90,6 +92,30 @@ class StrategyVotingTests(unittest.TestCase):
             args.extend(["--context-file", str(self.wd / f"sota/r4-{part}.md")])
         self.write("runs/r4-1/plan/args.json", json.dumps(args))
         return block, {"archive": str(self.archive), "args": args}
+
+    def write_summary(self, stage="r4", subdir="actual"):
+        path = self.wd / "runs" / f"{stage}-1" / "result" / subdir / "summary.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"status": "completed", "depth": "standard", "collect": False}), encoding="utf-8")
+        return str(path)
+
+    def verify_payload(self, stage, payload, **overrides):
+        return {**payload, "voting_mode": "strategy", "summary": self.write_summary(stage),
+                "depth": "standard", "exitCode": 0, "collect": False, **overrides}
+
+    def verify_with_stub(self, control, payload):
+        with patch.object(worker, "REVIEW_SCRIPTS_DIR", FAKE_COUNCIL_RESULT_DIR):
+            return json.loads(control.request("verify", payload))
+
+    def assert_verify_binding(self, result, record):
+        self.assertEqual(result["voting_mode"], "strategy")
+        self.assertEqual(result["_source"], "runs/r4-1/verdict.json")
+        self.assertEqual(result["summary"], "runs/r4-1/result/actual/summary.json")
+        self.assertEqual(result["locked_clauses_sha256"], record["sha256"])
+        self.assertEqual(result["depth"], "standard")
+        self.assertEqual(result["plugin_exit"], 0)
+        self.assertIs(result["collected_only"], False)
+        self.assertEqual(result["summary_status"], "completed")
 
     def test_private_confirmed_revision_remains_frozen_until_next_queue(self):
         first = self.register()
@@ -181,8 +207,9 @@ class StrategyVotingTests(unittest.TestCase):
                 payload = self.prepare_stage_context("r4", total, record)
                 control = self.controller(record, "r4")
                 self.assertEqual(json.loads(control.request("context", payload)), {"voting_mode": "strategy"})
-                with self.assertRaisesRegex(ValueError, "缺少 Council summary"):
-                    control.request("verify", {**payload, "voting_mode": "strategy"})
+                verified = self.verify_with_stub(control, self.verify_payload("r4", payload))
+                self.assert_verify_binding(verified, record)
+                self.assertEqual(control.verdict, verified)
         payload = self.prepare_stage_context("r4", 65537, record)
         control = self.controller(record, "r4")
         with self.assertRaisesRegex(RuntimeError, "超过 64 KiB"):
@@ -211,15 +238,21 @@ class StrategyVotingTests(unittest.TestCase):
         original_body = body_path.read_bytes()
         control = self.controller(record, "r4")
         self.assertEqual(json.loads(control.request("context", payload)), {"voting_mode": "strategy"})
-        with self.assertRaisesRegex(ValueError, "缺少 Council summary"):
-            control.request("verify", {**payload, "voting_mode": "strategy"})
+        verified = self.verify_with_stub(control, self.verify_payload("r4", payload))
+        self.assert_verify_binding(verified, record)
+        # 材料漂移使用独立控制会话，避免已成功复核的会话直接因会话结束拒绝。
+        control_body = self.controller(record, "r4")
+        self.assertEqual(json.loads(control_body.request("context", payload)), {"voting_mode": "strategy"})
         body_path.write_bytes(original_body + b"x")
         with self.assertRaisesRegex(RuntimeError, "送审材料在派发后发生变化"):
-            control.request("verify", {**payload, "voting_mode": "strategy"})
+            self.verify_with_stub(control_body, self.verify_payload("r4", payload))
         body_path.write_bytes(original_body)
+        # 参数漂移同样使用独立控制会话。
+        control_args = self.controller(record, "r4")
+        self.assertEqual(json.loads(control_args.request("context", payload)), {"voting_mode": "strategy"})
         args_path.write_text(json.dumps(payload["args"], ensure_ascii=False) + " " * 33001, encoding="utf-8")
         with self.assertRaisesRegex(RuntimeError, "送审材料在派发后发生变化"):
-            control.request("verify", {**payload, "voting_mode": "strategy"})
+            self.verify_with_stub(control_args, self.verify_payload("r4", payload))
 
     def test_trusted_r4_long_work_binds_full_digests(self):
         record = self.register()
@@ -250,8 +283,9 @@ class StrategyVotingTests(unittest.TestCase):
         self.assertEqual(context["sota/r4-body.md"], hashlib.sha256(body_text.encode("utf-8")).hexdigest())
         self.assertEqual(context["sota/r4-evidence.md"], hashlib.sha256(evidence_text.encode("utf-8")).hexdigest())
         self.assertEqual(context["sota/r4-brief.md"], hashlib.sha256(brief_text.encode("utf-8")).hexdigest())
-        with self.assertRaisesRegex(ValueError, "缺少 Council summary"):
-            control.request("verify", {**payload, "voting_mode": "strategy"})
+        verified = self.verify_with_stub(control, self.verify_payload("r4", payload))
+        self.assert_verify_binding(verified, record)
+        self.assertEqual(control.verdict, verified)
 
     def test_research_only_context_does_not_replace_locked_r1_evidence(self):
         record = self.register()

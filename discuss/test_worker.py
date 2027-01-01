@@ -2227,7 +2227,8 @@ class PromptsAndParsing(unittest.TestCase):
             "仅返回封面、目次或摘要", "不得据此写标准未规定", "WebFetch", "pdftotext",
             "sota/sources/<sha256>.md:行号", "未配置受控检索且未生成快照", "不虚构快照路径",
             "原始 URL", "实际来源", "提取方式", "宿主补取", "页数或可见范围", "截断状态",
-            "无解析器/待核", "256 KiB", "1 行标题 + 1 空行 + 不超过 7 行元数据 + 1 空行",
+            "无解析器/待核", "无可提取文件", "扫描件无文字层", "文件加密或损坏", "安全校验拒绝",
+            "不得绕过 URL/域名/重定向/内容类型安全校验", "256 KiB", "1 行标题 + 1 空行 + 不超过 7 行元数据 + 1 空行",
             "不覆盖旧摘要快照", "历史议题缺少覆盖表", "不要求离线迁移", "纯本地或明确限定离线范围",
         )
         for exa in (False, True):
@@ -2242,8 +2243,14 @@ class PromptsAndParsing(unittest.TestCase):
                 else:
                     for needle in ("先读取", "换查询词", "标准全称", "官方域名", "实际回访",
                                    "不能只照抄上轮失败记录", "本轮新尝试", "失败环节", "仍缺章节", "下轮计划",
-                                   "预算先耗尽", "search/fetch 各 4 次逻辑调用、各 6 次外部尝试"):
+                                   "预算先耗尽"):
                         self.assertIn(needle, prompt, (stage, exa, needle))
+                    if exa:
+                        self.assertIn("search/fetch 各 4 次逻辑调用、各 6 次外部尝试", prompt, (stage, exa))
+                    else:
+                        self.assertIn("当前未启用受控检索入口", prompt, (stage, exa))
+                        self.assertIn("沿用已有只读工具和证据记录方式", prompt, (stage, exa))
+                        self.assertNotIn("search/fetch 各 4 次逻辑调用、各 6 次外部尝试", prompt, (stage, exa))
             final = worker.build_prompt(wd, "final", exa_research=exa)
             for needle in common:
                 self.assertIn(needle, final, (False, needle))
@@ -2817,6 +2824,8 @@ class CouncilContextDelivery(unittest.TestCase):
         self.assertNotIn("32 KiB", r4, "第四轮不得同时出现冲突的 32 KiB 当前预算")
         for needle in ("截尾", "不输出 DSML", "完整原稿", "送审覆盖声明", "本次修订涉及的全部实质章节"):
             self.assertIn(needle, r4)
+        self.assertEqual(r4.count("送审覆盖声明"), 1, "第四轮材料职责只应注入一份")
+        self.assertEqual(r4.count("本次修订涉及的全部实质章节"), 1, "第四轮正文覆盖要求不应重复")
 
 
 class LifecycleRegression(unittest.TestCase):
