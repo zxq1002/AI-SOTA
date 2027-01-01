@@ -576,7 +576,9 @@ test('workflow 触发路径与 fingerprint 输入集合严格相等且遵循受�
   assert.deepEqual(wfPaths, fpPaths, 'workflow 触发路径集合必须与 fingerprint 输入集合完全一致');
   assert.ok(!wfPaths.includes('.github/test-image.lock'), '单改锁文件不得触发再次构建');
 
-  assert.deepEqual(wf.permissions, { contents: 'read', packages: 'write' });
+  assert.deepEqual(wf.permissions, {});
+  assert.deepEqual(wf.jobs['build-and-publish'].permissions, { contents: 'read', packages: 'write' });
+  assert.deepEqual(wf.jobs['open-lock-pr'].permissions, { contents: 'write', 'pull-requests': 'write', actions: 'write' });
   assert.equal(wf.concurrency.cancel_in_progress ?? wf.concurrency['cancel-in-progress'], false);
 
   for (const match of workflowRaw.matchAll(/uses:\s*([^\s#]+)/g)) {
