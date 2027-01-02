@@ -44,9 +44,10 @@
   - 提示摘要测量（`_measure_draft_length_for_summary()`）：捕获技术异常与读盘错误，标注“当前实测字数未取得”，允许继续起草。
   - 强制验收（`rev3` 进入 `r4`、`resume-r4` 及恢复路径）：`ReportLengthCheckError` **直接上抛**，既不放行进入 `r4`，也不被 `check_resume_revision()` 通用捕获或转换为模型改稿重试。
   - 非强制提示（`rev2`/`rev4`/`rev3` 跳过 `r4`）：捕获 `ReportLengthCheckError` 并记录信息事件，不误报超限也不阻断后续阶段。
-- **恢复路径防绕过**：
-  - `prepare_r4_resume()` 的 `already_prepared` 分支调用 `_enforce_saved_r4_draft_length(wd, RESUME_REVISION, prepared_result)`；
-  - `run_topic()` 进入 `r4` 派发前调用 `_enforce_saved_r4_draft_length(wd, "rev3", load_result(wd, "rev3") or {})`（命中当前运行已校验的 `_verified_r4_report_sha256` 时跳过重复请求，否则强制复测）。
+- **恢复路径防绕过与失效持久化**：
+  - `prepare_r4_resume()` 的 `already_prepared` 分支调用 `_enforce_saved_r4_draft_length(wd, RESUME_REVISION, prepared_result, resume_marker=marker, final_review=final_review)`；确认超限时持久化 `stages_from("r4")` 失效，对普通续修清除 `r4-resume-*.json` 及 sidecar、对终审退回将 `final_council["prepared"]` 复位为 `False`（保留终审绑定、既有异议与 `reviewFailure`），使下次重排进入 `resume-r4` 修订。
+  - `run_topic()` 进入 `r4` 派发前调用 `_enforce_saved_r4_draft_length(wd, "rev3", load_result(wd, "rev3") or {})`；确认超限时持久化 `stages_from("rev3")` 失效并清理同范围 `quorum`（保留既有异议与 `r1`–`r3` `quorum`），使下次重排重新进入 `rev3` 修订。
+  - 技术异常（`ReportLengthCheckError`）不修改任何失效标记或准备状态；确认超限时 `ReportLengthExceededError` 携带精确 `words` 与 `excess`。
 
 ---
 
@@ -55,7 +56,7 @@
 新增纯辅助函数 `build_revision_summary_header()`，置于 `rev3`、`rev4`、`resume-r4` 提示词前部，严格复用既有数据：
 
 1. **当前字数与余量**：仅在任务设有 `reportBodyMaxWords` 时展示；成功时列出实测字数、上限与 `余量 N 字` / `超出 N 字`；计数失败时标注“未取得”；若本轮为超限退修重试，附加明确的退修提示。
-2. **未闭环可信强阻塞 ID**（复用 `#326` `read_strong_blocker_ledger()`）：仅输出 `currentStatus in ("OPEN", "REOPENED")` 的 `blockerId` 列表，不包含私有账本原文、引文或凭据。
+2. **未闭环可信强阻塞 ID**（复用 `#326` `read_strong_blocker_ledger()`）：仅输出 `currentStatus in ("OPEN", "REOPENED")` 且 `verdictTrust == "trusted_dispatch"`、`needsVerification is False`、`evidenceQuality == "verified"`、`origin != "worker_supplemented"` 的 `blockerId` 列表（去重后最多展示 20 项，超限时注明总数与截断说明），不包含私有账本原文、引文或凭据。
 3. **当前有效终审驳回异议 ID**（复用 `#381`）：仅在 `final_council` 存在且 `consumed is False` 时输出 `rejectedIds` 与展示副本路径；已消费终审信息不再展示。
 4. **可读材料路径**：仅列出讨论目录相对路径（工作稿、`sota/research.md`、`objections.json` 及阶段对应 `review-rN/verdict.json`、`sota/stages/rN.json`、`r4-*.md`、`sota/final-review/<seq>/` 等），不泄露 `STATE_DIR`。
 
@@ -75,4 +76,4 @@
 
 | 版本 | 日期 | 内容 |
 | --- | --- | --- |
-| v1.96.0 | 2027-01-02 | 初版定稿，基于 v2.1 方案与 Issue #398。 |
+| v1.96.0 | 2027-01-02 | 初版定稿，基于 v2.1 方案与 Issue #398；同日按 PR #400 审查意见补充恢复拦截持久化失效/复位准备标记、可信强阻塞严格筛选与截断总数标注、尾斜杠目录校验与异常 `words`/`excess` 补齐。 |

@@ -1698,9 +1698,15 @@ class PreR4LengthGateTests(unittest.TestCase):
         worker.safe_write(wd, "sota", "final-review", "2", "review.md", data="rev")
         worker.safe_write(wd, "sota", "final-review", "2", "final.md", data="fin")
         fake_ledger = {"items": [
-            {"blockerId": "BLK-OPEN-1", "currentStatus": "OPEN", "quote": "SECRET_QUOTE"},
-            {"blockerId": "BLK-REOPEN-2", "currentStatus": "REOPENED", "quote": "SECRET_QUOTE_2"},
-            {"blockerId": "BLK-DONE-3", "currentStatus": "RESOLVED", "quote": "OLD"},
+            {"blockerId": "BLK-OPEN-1", "currentStatus": "OPEN",
+             "verdictTrust": "trusted_dispatch", "needsVerification": False,
+             "evidenceQuality": "verified", "quote": "SECRET_QUOTE"},
+            {"blockerId": "BLK-REOPEN-2", "currentStatus": "REOPENED",
+             "verdictTrust": "trusted_dispatch", "needsVerification": False,
+             "evidenceQuality": "verified", "quote": "SECRET_QUOTE_2"},
+            {"blockerId": "BLK-DONE-3", "currentStatus": "RESOLVED",
+             "verdictTrust": "trusted_dispatch", "needsVerification": False,
+             "evidenceQuality": "verified", "quote": "OLD"},
         ]}
         active_fc = {
             "seq": 2, "consumed": False, "rejectedIds": ["obj-rej-abc"],
@@ -1748,6 +1754,292 @@ class PreR4LengthGateTests(unittest.TestCase):
             w.run_stage(wd, worker.RESUME_REVISION)
             self.assertIsNone(w._measure_draft_length_for_summary(wd, "rev3"))
         api_mock.assert_not_called()
+
+    def test_rev3_saved_over_limit_persists_invalidation_and_requeues_to_rev3(self):
+        topic = self._make_topic(public_id="len-398-rev3-requeue", max_words=10000)
+        wd = worker.ensure_workdir(topic)
+        for st in ("r1", "draft", "r2", "rev2", "r3"):
+            worker.safe_write(wd, "sota", "stages", f"{st}.json", data=json.dumps({"status": "done"}))
+        self._seed_r4_materials(wd, content="超限rev3")
+        worker.save_review_quorum(topic, {"r2": True, "r3": False})
+
+        # 0) 直接校验异常携带精确 words 与 excess
+        w0 = self._new_worker(topic)
+        with patch.object(worker, "api_retry", return_value={"bodyWords": 10076, "maxWords": 10000}), \
+                patch.object(w0, "report"):
+            with self.assertRaises(worker.ReportLengthExceededError) as cm:
+                w0._enforce_saved_r4_draft_length(wd, "rev3", {"report_file": "report/report-v1.0-r3.md"})
+        self.assertEqual(cm.exception.words, 10076)
+        self.assertEqual(cm.exception.excess, 76)
+        self.assertEqual(worker.load_invalid_stages(topic), {"rev3", "r4", "rev4", "final"})
+        self.assertEqual(worker.load_review_quorum(topic), {"r2": True, "r3": False})
+
+        # 0.5) 复位后验证技术异常（503）绝不持久化失效
+        worker.save_invalid_stages(topic, set())
+        w_tech = self._new_worker(topic)
+        with patch.object(worker, "api_retry", side_effect=worker.ApiError("HTTP 503", status=503)), \
+                patch.object(w_tech, "report"):
+            with self.assertRaises(worker.ReportLengthCheckError):
+                w_tech._enforce_saved_r4_draft_length(wd, "rev3", {"report_file": "report/report-v1.0-r3.md"})
+        self.assertEqual(worker.load_invalid_stages(topic), set())
+
+        # 1) 第一次领取拦截并持久化失效，零 r4 / run_stage 调用
+        fail_calls = []
+        called_1 = []
+        w1 = self._new_worker(topic)
+
+        def fake_api_1(_m, path, body):
+            if path.endswith("/report-length"):
+                return {"bodyWords": 10076, "maxWords": 10000}
+            if path.endswith("/fail"):
+                fail_calls.append(body)
+            return {"active": True}
+
+        with patch.object(worker, "api_retry", side_effect=fake_api_1), \
+                patch.object(w1, "bind_model_config"), \
+                patch.object(w1, "update_topic_host_scope"), \
+                patch.object(w1, "report"), \
+                patch.object(w1, "run_stage", side_effect=lambda _wd, st: called_1.append(st)):
+            w1.run_topic({**topic, "queuedAt": "2027-01-02T10:00:00+00:00"})
+        self.assertEqual(called_1, [])
+        self.assertEqual(worker.load_invalid_stages(topic), {"rev3", "r4", "rev4", "final"})
+        self.assertTrue(any("超出 76 字" in b["message"] for b in fail_calls))
+
+        # 2) 第二次领取（管理员重排）不再跳过 rev3，修订达标后才派发 r4
+        called_2 = []
+        w2 = self._new_worker(topic)
+
+        def fake_stage(_wd, st):
+            called_2.append(st)
+            if st == "rev3":
+                worker.safe_write(wd, "report", "report-v1.0-r3.md", data="已压缩 rev3")
+                worker.safe_write(wd, "sota", "stages", "rev3.json",
+                                  data=json.dumps({"status": "done", "report_file": "report/report-v1.0-r3.md",
+                                                   "need_next_round": True}))
+                w2.invalid.discard("rev3")
+                worker.save_invalid_stages(topic, w2.invalid)
+            elif st == "r4":
+                raise worker.Cancelled()
+
+        with patch.object(worker, "api_retry", return_value={"bodyWords": 10000, "maxWords": 10000}), \
+                patch.object(w2, "bind_model_config"), \
+                patch.object(w2, "update_topic_host_scope"), \
+                patch.object(w2, "report"), \
+                patch.object(w2, "run_stage", side_effect=fake_stage):
+            w2.run_topic({**topic, "queuedAt": "2027-01-02T10:05:00+00:00"})
+        self.assertEqual(called_2, ["rev3", "r4"])
+
+    def test_already_prepared_normal_resume_r4_resets_marker_and_preserves_review_failure(self):
+        review_payload = {"stage": "r4", "substantive": True, "issues": ["强席阻塞 A"]}
+        topic = self._make_topic(
+            public_id="len-398-normal-prep", max_words=10000,
+            resumeGuidance={"id": 12, "stage": "r4", "revise": True, "review": review_payload},
+        )
+        wd = worker.ensure_workdir(topic)
+        for st in ("r1", "draft", "r2", "rev2", "r3"):
+            worker.safe_write(wd, "sota", "stages", f"{st}.json", data=json.dumps({"status": "done"}))
+        self._seed_r4_materials(wd, content="超限续修稿")
+        worker.safe_write(wd, "sota", "stages", "resume-r4.json",
+                          data=json.dumps({"status": "done", "report_file": "report/report-v1.0-r3.md"}))
+        identity = hashlib.sha256(worker._topic_key(topic).encode()).hexdigest()
+        marker = self.state / f"r4-resume-{identity}.json"
+        marker.write_text("12", encoding="utf-8")
+        sidecar = marker.with_name(marker.name[:-5] + ".execution.json")
+        sidecar.write_text("{}", encoding="utf-8")
+
+        # 写入既有异议账本，确认重置准备状态不清空异议
+        w_seed = self._new_worker(topic)
+        orig_items = [{"id": "a" * 64, "stage": "r4", "status": "OPEN"}]
+        w_seed.save_objections_ledger(wd, {"items": orig_items})
+
+        # 技术异常不得清除准备标记或持久化失效
+        w_tech = self._new_worker(topic)
+        with patch.object(worker, "api_retry", side_effect=worker.ApiError("HTTP 503", status=503)), \
+                patch.object(w_tech, "report"):
+            with self.assertRaises(worker.ReportLengthCheckError):
+                w_tech.prepare_r4_resume(wd, dict(topic["resumeGuidance"]))
+        self.assertTrue(marker.exists())
+        self.assertTrue(sidecar.exists())
+        self.assertEqual(worker.load_invalid_stages(topic), set())
+
+        # 第一次领取：确认超限 -> 清理 marker/sidecar、持久化 r4 失效、保留 reviewFailure 与异议
+        fail_bodies = []
+        w1 = self._new_worker(topic)
+
+        def fake_api_1(_m, path, body):
+            if path.endswith("/report-length"):
+                return {"bodyWords": 10076, "maxWords": 10000}
+            if path.endswith("/fail"):
+                fail_bodies.append(body)
+            return {"active": True}
+
+        with patch.object(worker, "api_retry", side_effect=fake_api_1), \
+                patch.object(w1, "bind_model_config"), \
+                patch.object(w1, "update_topic_host_scope"), \
+                patch.object(w1, "report"), \
+                patch.object(w1, "run_stage") as run_mock:
+            w1.run_topic({**topic, "queuedAt": "2027-01-02T10:00:00+00:00"})
+        run_mock.assert_not_called()
+        self.assertFalse(marker.exists())
+        self.assertFalse(sidecar.exists())
+        self.assertEqual(worker.load_invalid_stages(topic), {"r4", "rev4", "final"})
+        self.assertEqual(w_seed.load_objections_ledger(wd)["items"], orig_items)
+        self.assertEqual(fail_bodies[0]["reviewFailure"], review_payload)
+
+        # 第二次领取：重排后进入 resume-r4，修订达标后进入 r4
+        called = []
+        w2 = self._new_worker(topic)
+
+        def fake_stage(_wd, st):
+            called.append(st)
+            if st == worker.RESUME_REVISION:
+                worker.safe_write(wd, "report", "report-v1.0-r3.md", data="压缩后达标续修稿")
+                worker.safe_write(wd, "sota", "stages", "resume-r4.json",
+                                  data=json.dumps({"status": "done", "report_file": "report/report-v1.0-r3.md"}))
+            elif st == "r4":
+                raise worker.Cancelled()
+
+        with patch.object(worker, "api_retry", return_value={"bodyWords": 9900, "maxWords": 10000}), \
+                patch.object(w2, "bind_model_config"), \
+                patch.object(w2, "update_topic_host_scope"), \
+                patch.object(w2, "report"), \
+                patch.object(w2, "run_stage", side_effect=fake_stage):
+            w2.run_topic({**topic, "queuedAt": "2027-01-02T10:05:00+00:00"})
+        self.assertEqual(called, [worker.RESUME_REVISION, "r4"])
+
+    def test_already_prepared_final_council_resets_prepared_and_preserves_bindings(self):
+        topic = self._make_topic(
+            public_id="len-398-fc-prep", max_words=10000,
+            queuedAt="2027-01-02T10:05:00+00:00",
+            resumeGuidance={"id": 15, "stage": "r4", "revise": True, "finalReview": 2,
+                            "review": {"source": "final-review", "stage": "r4", "substantive": True}},
+        )
+        wd = worker.ensure_workdir(topic)
+        for st in ("r1", "draft", "r2", "rev2", "r3"):
+            worker.safe_write(wd, "sota", "stages", f"{st}.json", data=json.dumps({"status": "done"}))
+        self._seed_r4_materials(wd, content="超限终审续修稿")
+        worker.safe_write(wd, "sota", "stages", "resume-r4.json",
+                          data=json.dumps({"status": "done", "report_file": "report/report-v1.0-r3.md"}))
+        final_text = "终审终稿内容\n"
+        rec = worker.save_report_snapshot(topic, "final-council", "final.md", final_text)
+        priv_review = self.state / "final-review" / wd.name
+        priv_review.mkdir(parents=True, exist_ok=True)
+        (priv_review / "2.json").write_text(json.dumps({
+            "topic": topic["publicId"], "seq": 2,
+            "identity": {"final": rec["sha256"]}, "message": "终审意见",
+        }), encoding="utf-8")
+
+        w_seed = self._new_worker(topic)
+        fc_state = {
+            "seq": 2, "queuedAt": "2027-01-02T09:00:00+00:00", "resumeQueuedAt": "2027-01-02T10:05:00+00:00",
+            "sha256": rec["sha256"], "prepared": True, "consumed": False,
+            "verdict": "REVISE", "reasons": ["需补充依据"],
+            "rejectedIds": ["obj-rej-99"], "reviewFile": "sota/final-review/2/review.md",
+            "resumeExecution": {"stage": "resume-r4"},
+        }
+        worker._private_state_dir("final-council")
+        worker._write_private_json_atomic(w_seed.final_council_path(), fc_state)
+        orig_items = [{"id": "b" * 64, "stage": "r4", "status": "OPEN"}]
+        w_seed.save_objections_ledger(wd, {"items": orig_items})
+
+        # 技术异常不得重置 prepared
+        w_tech = self._new_worker(topic)
+        w_tech.final_council = dict(fc_state)
+        with patch.object(worker, "api_retry", side_effect=worker.ApiError("HTTP 503", status=503)), \
+                patch.object(w_tech, "report"):
+            with self.assertRaises(worker.ReportLengthCheckError):
+                w_tech.prepare_r4_resume(wd, dict(topic["resumeGuidance"]))
+        self.assertTrue(json.loads(w_tech.final_council_path().read_text())["prepared"])
+
+        # 第一次领取：确认超限 -> 重置 prepared=False，保留绑定与异议
+        w1 = self._new_worker(topic)
+        with patch.object(worker, "api_retry", return_value={"bodyWords": 10076, "maxWords": 10000}), \
+                patch.object(w1, "bind_model_config"), \
+                patch.object(w1, "update_topic_host_scope"), \
+                patch.object(w1, "report"), \
+                patch.object(w1, "run_stage") as run_mock:
+            w1.run_topic(topic)
+        run_mock.assert_not_called()
+        saved_fc = json.loads(w_seed.final_council_path().read_text())
+        self.assertFalse(saved_fc["prepared"])
+        self.assertFalse(saved_fc["consumed"])
+        self.assertEqual(saved_fc["seq"], 2)
+        self.assertEqual(saved_fc["sha256"], rec["sha256"])
+        self.assertEqual(saved_fc["rejectedIds"], ["obj-rej-99"])
+        self.assertNotIn("resumeExecution", saved_fc)
+        self.assertEqual(w_seed.load_objections_ledger(wd)["items"], orig_items)
+
+        # 第二次领取：重排后进入 resume-r4，修订达标后派发 r4
+        called = []
+        w2 = self._new_worker(topic)
+
+        def fake_stage(_wd, st):
+            called.append(st)
+            if st == worker.RESUME_REVISION:
+                worker.safe_write(wd, "report", "report-v1.0-r3.md", data="压缩后终审续修稿")
+                worker.safe_write(wd, "sota", "stages", "resume-r4.json",
+                                  data=json.dumps({"status": "done", "report_file": "report/report-v1.0-r3.md"}))
+            elif st == "r4":
+                raise worker.Cancelled()
+
+        with patch.object(worker, "api_retry", return_value={"bodyWords": 9900, "maxWords": 10000}), \
+                patch.object(w2, "bind_model_config"), \
+                patch.object(w2, "update_topic_host_scope"), \
+                patch.object(w2, "report"), \
+                patch.object(w2, "run_stage", side_effect=fake_stage):
+            w2.run_topic({**topic, "queuedAt": "2027-01-02T10:10:00+00:00"})
+        self.assertEqual(called, [worker.RESUME_REVISION, "r4"])
+
+    def test_revision_summary_filters_untrusted_missing_fields_and_shows_truncation_total(self):
+        topic = self._make_topic(public_id="trust-filter-398", max_words=10000)
+        wd = worker.ensure_workdir(topic)
+        self._seed_r4_materials(wd)
+        (wd / "runs" / "r4-2").mkdir(parents=True, exist_ok=True)
+        rel = str(wd.relative_to(self.home))
+
+        mixed_ledger = {"items": [
+            {"blockerId": "TRUST-OPEN", "currentStatus": "OPEN",
+             "verdictTrust": "trusted_dispatch", "needsVerification": False, "evidenceQuality": "verified"},
+            {"blockerId": "TRUST-REOPEN", "currentStatus": "REOPENED",
+             "verdictTrust": "trusted_dispatch", "needsVerification": False, "evidenceQuality": "verified"},
+            {"blockerId": "UNTRUSTED-WS", "currentStatus": "OPEN",
+             "verdictTrust": "untrusted_workspace", "needsVerification": True, "evidenceQuality": "verified"},
+            {"blockerId": "NEEDS-VERIFY", "currentStatus": "OPEN",
+             "verdictTrust": "trusted_dispatch", "needsVerification": True, "evidenceQuality": "verified"},
+            {"blockerId": "UNVERIFIED-EV", "currentStatus": "OPEN",
+             "verdictTrust": "trusted_dispatch", "needsVerification": False, "evidenceQuality": "missing"},
+            {"blockerId": "WORKER-SUPP", "currentStatus": "OPEN", "origin": "worker_supplemented",
+             "verdictTrust": "trusted_dispatch", "needsVerification": False, "evidenceQuality": "verified"},
+            {"blockerId": "MISSING-TRUST", "currentStatus": "OPEN",
+             "needsVerification": False, "evidenceQuality": "verified"},
+            {"blockerId": "MISSING-NV", "currentStatus": "OPEN",
+             "verdictTrust": "trusted_dispatch", "evidenceQuality": "verified"},
+            {"blockerId": "MISSING-EQ", "currentStatus": "OPEN",
+             "verdictTrust": "trusted_dispatch", "needsVerification": False},
+            {"blockerId": "RESOLVED-TRUST", "currentStatus": "RESOLVED",
+             "verdictTrust": "trusted_dispatch", "needsVerification": False, "evidenceQuality": "verified"},
+        ]}
+        with patch.object(worker, "read_strong_blocker_ledger", return_value=mixed_ledger):
+            text = worker.build_revision_summary_header(wd, "resume-r4", topic)
+        self.assertIn("（2 项）：TRUST-OPEN、TRUST-REOPEN。", text)
+        for excluded in ("UNTRUSTED-WS", "NEEDS-VERIFY", "UNVERIFIED-EV", "WORKER-SUPP",
+                         "MISSING-TRUST", "MISSING-NV", "MISSING-EQ", "RESOLVED-TRUST"):
+            self.assertNotIn(excluded, text)
+        self.assertIn(f"{rel}/runs/r4-2/", text)
+
+        # 超过 20 项时显示总数与截断说明
+        many_ledger = {"items": [
+            {"blockerId": f"BLK-{i:02d}", "currentStatus": "OPEN",
+             "verdictTrust": "trusted_dispatch", "needsVerification": False, "evidenceQuality": "verified"}
+            for i in range(1, 24)
+        ]}
+        with patch.object(worker, "read_strong_blocker_ledger", return_value=many_ledger):
+            truncated_text = worker.build_revision_summary_header(wd, "resume-r4", topic)
+        self.assertIn("共 23 项，仅展示前 20 项", truncated_text)
+        self.assertIn("BLK-01", truncated_text)
+        self.assertIn("BLK-20", truncated_text)
+        self.assertNotIn("BLK-21", truncated_text)
+        self.assertIn("等。", truncated_text)
 
 
 if __name__ == "__main__":

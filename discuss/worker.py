@@ -16094,32 +16094,51 @@ def _revision_draft_path(wd, stage):
 
 
 def _revision_open_strong_blocker_ids(topic, max_ids=20):
-    """仅读取 #326 私有账本中未闭环强阻塞项 ID（不含原文、引文或凭据）。"""
+    """仅读取 #326 私有账本中可信派发、已核实且未闭环的强阻塞项 ID（不含原文、引文或凭据）。
+
+    返回 (展示 ID 列表, 可信未闭环总数)。缺少可信字段或来源不可信的记录一律排除。
+    """
     if not isinstance(topic, dict) or topic.get("id") is None or not topic.get("publicId"):
-        return []
+        return [], 0
     try:
         ledger = read_strong_blocker_ledger(topic)
     except Exception:
-        return []
-    ids = []
+        return [], 0
+    all_ids = []
+    seen = set()
     for item in ledger.get("items", []):
         if not isinstance(item, dict):
             continue
         if item.get("currentStatus") not in ("OPEN", "REOPENED"):
             continue
+        if item.get("verdictTrust") != "trusted_dispatch":
+            continue
+        if item.get("needsVerification") is not False:
+            continue
+        if item.get("evidenceQuality") != "verified":
+            continue
+        if item.get("origin") == "worker_supplemented":
+            continue
         bid = item.get("blockerId")
         if isinstance(bid, str) and bid.strip():
-            ids.append(bid.strip()[:80])
-            if len(ids) >= max_ids:
-                break
-    return ids
+            norm = bid.strip()[:80]
+            if norm not in seen:
+                seen.add(norm)
+                all_ids.append(norm)
+    return all_ids[:max_ids], len(all_ids)
 
 
 def _workspace_rel_exists(wd, rel_path):
     try:
-        parts = split_rel(rel_path)
+        if not isinstance(rel_path, str):
+            return False
+        expect_dir = rel_path.endswith("/")
+        cleaned = rel_path.rstrip("/")
+        if not cleaned:
+            return False
+        parts = split_rel(cleaned)
         target = wd.joinpath(*parts)
-        return target.is_file() or (rel_path.endswith("/") and target.is_dir())
+        return target.is_dir() if expect_dir else target.is_file()
     except Exception:
         return False
 
@@ -16143,9 +16162,15 @@ def build_revision_summary_header(wd, stage, topic=None, *, length_info=None,
             lines.append(f"- 当前工作稿正文字数{draft_label}：实测 {words} / 上限 {limit} 字（{delta}，附录不计）。")
         else:
             lines.append(f"- 当前工作稿正文字数：上限 {limit} 字，当前实测字数未取得（计数服务暂不可用或稿件待读取），请按篇幅上限谨慎控制正文，继续正常起草。")
-    blocker_ids = _revision_open_strong_blocker_ids(topic)
+    blocker_ids, blocker_total = _revision_open_strong_blocker_ids(topic)
     if blocker_ids:
-        lines.append(f"- 上一轮未闭环可信强阻塞 ID（{len(blocker_ids)} 项）：{'、'.join(blocker_ids)}。")
+        if blocker_total > len(blocker_ids):
+            lines.append(
+                f"- 上一轮未闭环可信强阻塞 ID（共 {blocker_total} 项，仅展示前 {len(blocker_ids)} 项）："
+                f"{'、'.join(blocker_ids)} 等。"
+            )
+        else:
+            lines.append(f"- 上一轮未闭环可信强阻塞 ID（{blocker_total} 项）：{'、'.join(blocker_ids)}。")
     guidance = (topic or {}).get("resumeGuidance") or {}
     final_review_seq = guidance.get("finalReview")
     if (isinstance(active_final_council, dict)
@@ -21478,20 +21503,24 @@ class Worker:
             raise ReportLengthCheckError("站点报告字数检查结果无效或上限与领取任务不一致，不能跳过篇幅检查")
         return counted["bodyWords"]
 
-    def report_length_problem(self, wd, result, *, text=None, stage="final", report_event=True):
+    def _measure_report_length(self, wd, result, *, text=None, stage="final"):
+        """统一测量正文篇幅并按实际阶段上报事件；返回 (words, limit, problem)。"""
         limit = (self.topic or {}).get("reportBodyMaxWords")
         if limit is None:
-            return None
+            return None, None, None
         if text is None:
             text = safe_read(wd, *split_rel(result.get("report_file")))
         words = self.count_report_body(text)
         delta = f"余量 {limit - words} 字" if words <= limit else f"超出 {words - limit} 字"
-        if report_event:
-            if stage == "final":
-                self.report("info", f"终稿正文实测 {words} 字，上限 {limit} 字（{delta}，附录不计）", stage="final", internal=True)
-            else:
-                self.report("info", f"{STAGE_NAME[stage]}工作稿正文实测 {words} 字，上限 {limit} 字（{delta}，附录不计）", stage=stage, internal=True)
-        return f"报告正文 {words} 字，超过上限 {limit} 字（超出 {words - limit} 字，附录不计）" if words > limit else None
+        if stage == "final":
+            self.report("info", f"终稿正文实测 {words} 字，上限 {limit} 字（{delta}，附录不计）", stage="final", internal=True)
+        else:
+            self.report("info", f"{STAGE_NAME[stage]}工作稿正文实测 {words} 字，上限 {limit} 字（{delta}，附录不计）", stage=stage, internal=True)
+        problem = f"报告正文 {words} 字，超过上限 {limit} 字（超出 {words - limit} 字，附录不计）" if words > limit else None
+        return words, limit, problem
+
+    def report_length_problem(self, wd, result, *, text=None, stage="final"):
+        return self._measure_report_length(wd, result, text=text, stage=stage)[2]
 
     def _measure_draft_length_for_summary(self, wd, stage):
         """为修订提示词摘要预检当前工作稿字数；失败仅降级为未取得，不阻断起草。"""
@@ -21550,8 +21579,8 @@ class Worker:
             self.report("info", f"{STAGE_NAME[stage]}正文篇幅计数未取得（{exc}），将在后续门禁复核", stage=stage, internal=True)
         return None
 
-    def _enforce_saved_r4_draft_length(self, wd, stage, result):
-        """恢复已有修订结果或进入 r4 前强制校验正文篇幅，防止超限稿绕过。"""
+    def _enforce_saved_r4_draft_length(self, wd, stage, result, *, resume_marker=None, final_review=None):
+        """恢复已有修订结果或进入 r4 前强制校验正文篇幅，防止超限稿绕过并在确认超限时持久化待重修状态。"""
         limit = (self.topic or {}).get("reportBodyMaxWords")
         if limit is None:
             return
@@ -21565,12 +21594,35 @@ class Worker:
         digest = _sha256_text(text)
         if digest == getattr(self, "_verified_r4_report_sha256", None):
             return
-        problem = self.report_length_problem(wd, result, text=text, stage=stage)
+        words, limit, problem = self._measure_report_length(wd, result, text=text, stage=stage)
         if problem:
             self._verified_r4_report_sha256 = None
+            self.stage = stage
+            if stage == "rev3":
+                affected = stages_from("rev3")
+                self.invalid |= affected
+                save_invalid_stages(self.topic, self.invalid)
+                stale = {k: v for k, v in self.quorum.items() if k not in affected}
+                if stale != self.quorum:
+                    save_review_quorum(self.topic, stale)
+                    self.quorum = stale
+            elif stage == RESUME_REVISION:
+                affected = stages_from("r4")
+                self.invalid |= affected
+                save_invalid_stages(self.topic, self.invalid)
+                if type(final_review) is int and final_review > 0 and isinstance(getattr(self, "final_council", None), dict):
+                    updated = dict(self.final_council)
+                    updated["prepared"] = False
+                    updated.pop("resumeExecution", None)
+                    _private_state_dir("final-council")
+                    _write_private_json_atomic(self.final_council_path(), updated)
+                    self.final_council = updated
+                elif resume_marker is not None:
+                    resume_marker.unlink(missing_ok=True)
+                    self._r4_resume_sidecar(resume_marker).unlink(missing_ok=True)
             msg = f"{STAGE_NAME[stage]}{problem}，已拦截进入第 4 轮复审"
             self.report("error", msg, stage=stage, internal=True, progress=self.progress(wd, failed=stage))
-            raise ReportLengthExceededError(msg, limit=limit, stage=stage, report_file=rel_file)
+            raise ReportLengthExceededError(msg, words=words, limit=limit, stage=stage, report_file=rel_file)
         self._verified_r4_report_sha256 = digest
 
     def site_rule_problems(self, wd, result):
@@ -23230,7 +23282,10 @@ class Worker:
         if already_prepared:
             prepared_result = load_result(wd, RESUME_REVISION) or {}
             self.check_resume_revision(wd, prepared_result)
-            self._enforce_saved_r4_draft_length(wd, RESUME_REVISION, prepared_result)
+            self._enforce_saved_r4_draft_length(
+                wd, RESUME_REVISION, prepared_result,
+                resume_marker=marker, final_review=final_review,
+            )
             self._restore_prepared_revision_execution(wd, prepared_result, guidance, marker)
             guidance["revise"] = True
             return
