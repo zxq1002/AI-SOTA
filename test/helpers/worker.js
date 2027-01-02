@@ -206,6 +206,7 @@ if stage in ("r2", "r3", "r4"):
 if stage in ("draft", "rev2", "rev3"):
     os.makedirs(os.path.join(d, "report"), exist_ok=True)
     res["report_file"] = "report/测试报告-v0.1.md"
+    open(os.path.join(d, res["report_file"]), "w").write("工作稿内容\\n")
     res["need_next_round"] = stage == "rev2" or (stage == "rev3" and os.environ.get("FAKE_R4_BLOCK") == "1")
 if stage == "resume-r4":
     assert "补齐 E01" in prompt and "删去旧前提" in prompt

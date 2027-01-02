@@ -79,7 +79,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.26.3"
+VERSION = "1.27.0"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -16066,7 +16066,135 @@ def research_verification_prompt(stage, rel, exa_research=False):
     ).format(dir=rel)
 
 
-def build_prompt(wd, stage, topic=None, feedback=None, exa_research=False, site_reports=False):
+def _revision_latest_r4_run(wd):
+    runs = sorted(((int(m.group(1)), name) for name in safe_subdirs(wd, "runs")
+                   if (m := re.fullmatch(r"r4-(\d+)", name))), reverse=True)
+    return f"runs/{runs[0][1]}/" if runs else None
+
+
+def _revision_draft_path(wd, stage):
+    """按阶段定位当前应修订的工作稿相对路径（不抛异常）。"""
+    try:
+        if stage in ("rev3", RESUME_REVISION):
+            target = (load_result(wd, "rev3") or {}).get("report_file")
+            if isinstance(target, str) and target.strip():
+                return target.strip()
+            if stage == "rev3":
+                fallback = (load_result(wd, "rev2") or {}).get("report_file")
+                if isinstance(fallback, str) and fallback.strip():
+                    return fallback.strip()
+        elif stage == "rev4":
+            for key in ("rev4", "rev3"):
+                target = (load_result(wd, key) or {}).get("report_file")
+                if isinstance(target, str) and target.strip():
+                    return target.strip()
+    except Exception:
+        return None
+    return None
+
+
+def _revision_open_strong_blocker_ids(topic, max_ids=20):
+    """仅读取 #326 私有账本中未闭环强阻塞项 ID（不含原文、引文或凭据）。"""
+    if not isinstance(topic, dict) or topic.get("id") is None or not topic.get("publicId"):
+        return []
+    try:
+        ledger = read_strong_blocker_ledger(topic)
+    except Exception:
+        return []
+    ids = []
+    for item in ledger.get("items", []):
+        if not isinstance(item, dict):
+            continue
+        if item.get("currentStatus") not in ("OPEN", "REOPENED"):
+            continue
+        bid = item.get("blockerId")
+        if isinstance(bid, str) and bid.strip():
+            ids.append(bid.strip()[:80])
+            if len(ids) >= max_ids:
+                break
+    return ids
+
+
+def _workspace_rel_exists(wd, rel_path):
+    try:
+        parts = split_rel(rel_path)
+        target = wd.joinpath(*parts)
+        return target.is_file() or (rel_path.endswith("/") and target.is_dir())
+    except Exception:
+        return False
+
+
+def build_revision_summary_header(wd, stage, topic=None, *, length_info=None,
+                                  active_final_council=None, length_feedback=None):
+    """为 rev3/rev4/resume-r4 生成精简的顶部关键信息摘要（复用 #326/#381/#382 既有数据）。"""
+    if stage not in ("rev3", "rev4", RESUME_REVISION):
+        return ""
+    rel = str(wd.relative_to(HOME)) if wd is not None else ""
+    lines = ["修订关键信息摘要（调度器自动汇总，仅供定位，不含私有原文与凭据）："]
+    if length_feedback:
+        lines.append(f"- 上次修订因篇幅超限退修：{length_feedback}；本次请先局部压缩冗余，保留结论、必要证据、少数意见与异议处置。")
+    limit = (topic or {}).get("reportBodyMaxWords")
+    if limit is not None:
+        if (isinstance(length_info, dict) and type(length_info.get("words")) is int
+                and not isinstance(length_info.get("words"), bool)):
+            words = length_info["words"]
+            delta = f"余量 {limit - words} 字" if words <= limit else f"超出 {words - limit} 字"
+            draft_label = f"（{length_info['report_file']}）" if length_info.get("report_file") else ""
+            lines.append(f"- 当前工作稿正文字数{draft_label}：实测 {words} / 上限 {limit} 字（{delta}，附录不计）。")
+        else:
+            lines.append(f"- 当前工作稿正文字数：上限 {limit} 字，当前实测字数未取得（计数服务暂不可用或稿件待读取），请按篇幅上限谨慎控制正文，继续正常起草。")
+    blocker_ids = _revision_open_strong_blocker_ids(topic)
+    if blocker_ids:
+        lines.append(f"- 上一轮未闭环可信强阻塞 ID（{len(blocker_ids)} 项）：{'、'.join(blocker_ids)}。")
+    guidance = (topic or {}).get("resumeGuidance") or {}
+    final_review_seq = guidance.get("finalReview")
+    if (isinstance(active_final_council, dict)
+            and active_final_council.get("consumed") is False):
+        seq = active_final_council.get("seq")
+        if stage != RESUME_REVISION or (type(final_review_seq) is int and final_review_seq == seq):
+            rejected = [str(oid).strip()[:128] for oid in (active_final_council.get("rejectedIds") or [])
+                        if isinstance(oid, str) and str(oid).strip()]
+            review_file = active_final_council.get("reviewFile")
+            review_file = review_file.strip() if isinstance(review_file, str) and review_file.strip() else (
+                f"sota/final-review/{seq}/review.md" if type(seq) is int and seq > 0 else "")
+            if rejected:
+                lines.append(f"- 当前有效终审驳回异议 ID（第 {seq} 次终审）：{'、'.join(rejected)}"
+                             + (f"（展示副本：{rel}/{review_file}）" if review_file and rel else "") + "。")
+            elif review_file and rel:
+                lines.append(f"- 当前有效终审反馈（第 {seq} 次终审，尚未消费）：{rel}/{review_file}。")
+    materials = []
+    draft_rel = _revision_draft_path(wd, stage)
+    if draft_rel:
+        materials.append(draft_rel)
+    if stage == "rev3":
+        candidates = ("sota/stages/r3.json", "review-r3/verdict.json", "sota/research.md", "objections.json")
+    elif stage == "rev4":
+        candidates = ("sota/stages/r4.json", "review-r4/verdict.json", "sota/research.md", "objections.json")
+    else:
+        base_candidates = ["sota/r4-body.md", "sota/r4-evidence.md", "sota/r4-brief.md",
+                           "sota/research.md", "objections.json"]
+        if (isinstance(active_final_council, dict)
+                and active_final_council.get("consumed") is False
+                and type(final_review_seq) is int and final_review_seq == active_final_council.get("seq")):
+            base_candidates += [f"sota/final-review/{final_review_seq}/review.md",
+                                f"sota/final-review/{final_review_seq}/final.md"]
+        else:
+            base_candidates += ["sota/stages/r4.json", "review-r4/verdict.json"]
+            latest_r4 = _revision_latest_r4_run(wd)
+            if latest_r4:
+                base_candidates.append(latest_r4)
+        candidates = tuple(base_candidates)
+    for item in candidates:
+        if item not in materials and _workspace_rel_exists(wd, item):
+            materials.append(item)
+    if materials:
+        formatted = [f"{rel}/{m}" if rel else m for m in materials]
+        lines.append(f"- 可读材料位置：{'、'.join(formatted)}。")
+    return "\n".join(lines) + "\n\n"
+
+
+def build_prompt(wd, stage, topic=None, feedback=None, exa_research=False, site_reports=False,
+                 *, length_info=None, active_final_council=None, length_feedback=None):
     rel = str(wd.relative_to(HOME))
     common = COMMON_PROMPT.format(dir=rel, stage=stage)
     plan = version_plan(topic)
@@ -16304,7 +16432,13 @@ r4 送审总预算为 64 KiB（含入口命令文本及全部 --context-file，�
             reference = ""
         if reference:
             body += "\n" + reference
-    return (common + review_hint + body + report_type_prompt(topic, stage) + report_length_prompt(topic) + pre_research)
+    summary_header = build_revision_summary_header(
+        wd, stage, topic,
+        length_info=length_info,
+        active_final_council=active_final_council,
+        length_feedback=length_feedback,
+    )
+    return (common + review_hint + summary_header + body + report_type_prompt(topic, stage) + report_length_prompt(topic) + pre_research)
 
 
 def parse_claude_output(stdout):
@@ -16365,6 +16499,22 @@ class Cancelled(Exception):
 
 class QuotaExhaustedError(RuntimeError):
     """执行期明确额度耗尽；任务层据此进入有界等待，而不是普通失败预算。"""
+
+
+class ReportLengthExceededError(RuntimeError):
+    """报告正文实测超过任务上限。"""
+
+    def __init__(self, message, *, words=None, limit=None, stage=None, report_file=None):
+        self.words = words
+        self.limit = limit
+        self.excess = (words - limit) if (isinstance(words, int) and isinstance(limit, int) and words > limit) else None
+        self.stage = stage
+        self.report_file = report_file
+        super().__init__(message)
+
+
+class ReportLengthCheckError(RuntimeError):
+    """站点正文篇幅计数接口技术异常（超时、5xx、畸形响应或上限不一致）。"""
 
 
 class FinalCouncilRequired(RuntimeError):
@@ -20574,8 +20724,19 @@ class Worker:
                 extra_settings_env["ANTHROPIC_BASE_URL"] = self.proxy.base_url
                 api_key_helper = shlex.join(["/bin/cat", str(host_key_file)])
             feedback = self.final_feedback if stage == "final" else None
+            length_info = None
+            active_final_council = None
+            length_feedback = getattr(self, "_stage_length_feedback", None)
+            if stage in ("rev3", "rev4", RESUME_REVISION):
+                length_info = self._measure_draft_length_for_summary(wd, stage)
+                fc = getattr(self, "final_council", None)
+                if isinstance(fc, dict) and fc.get("consumed") is False:
+                    active_final_council = fc
             prompt = build_prompt(wd, stage, self.topic, feedback,
-                                  exa_research=bool(research), site_reports=site_reports_enabled)
+                                  exa_research=bool(research), site_reports=site_reports_enabled,
+                                  length_info=length_info,
+                                  active_final_council=active_final_council,
+                                  length_feedback=length_feedback)
             record = getattr(self, "locked_clauses", None)
             if record:
                 prompt += "\n" + locked_clause_guidance(record, stage)
@@ -21302,25 +21463,115 @@ class Worker:
         return delta
 
     def count_report_body(self, text):
-        """复用站点唯一计数器；历史无上限任务沿用原流程。"""
-        if (self.topic or {}).get("reportBodyMaxWords") is None:
+        """复用站点唯一计数器；历史无上限任务沿用原流程。接口或响应异常统一抛 ReportLengthCheckError。"""
+        limit = (self.topic or {}).get("reportBodyMaxWords")
+        if limit is None:
             return None
         report_length_prompt(self.topic)  # 非法任务参数明确报错，不能跳过检查。
-        counted = api_retry("POST", f"/internal/worker/topics/{self.topic['id']}/report-length", {"markdown": text})
-        if (not isinstance(counted, dict) or type(counted.get("bodyWords")) is not int or counted["bodyWords"] < 0
-                or counted.get("maxWords") != self.topic["reportBodyMaxWords"]):
-            raise RuntimeError("站点报告字数检查结果无效或上限与领取任务不一致，不能跳过篇幅检查")
+        try:
+            counted = api_retry("POST", f"/internal/worker/topics/{self.topic['id']}/report-length", {"markdown": text})
+        except (ApiError, OSError, TimeoutError, ValueError) as exc:
+            raise ReportLengthCheckError(f"站点报告字数检查服务异常：{exc}") from exc
+        if (not isinstance(counted, dict) or type(counted.get("bodyWords")) is not int
+                or isinstance(counted.get("bodyWords"), bool) or counted["bodyWords"] < 0
+                or counted.get("maxWords") != limit):
+            raise ReportLengthCheckError("站点报告字数检查结果无效或上限与领取任务不一致，不能跳过篇幅检查")
         return counted["bodyWords"]
 
-    def report_length_problem(self, wd, result, *, text=None):
+    def report_length_problem(self, wd, result, *, text=None, stage="final", report_event=True):
         limit = (self.topic or {}).get("reportBodyMaxWords")
         if limit is None:
             return None
         if text is None:
             text = safe_read(wd, *split_rel(result.get("report_file")))
         words = self.count_report_body(text)
-        self.report("info", f"终稿正文实测 {words} 字，上限 {limit} 字（附录不计）", stage="final", internal=True)
-        return f"报告正文 {words} 字，超过上限 {limit} 字（附录不计）" if words > limit else None
+        delta = f"余量 {limit - words} 字" if words <= limit else f"超出 {words - limit} 字"
+        if report_event:
+            if stage == "final":
+                self.report("info", f"终稿正文实测 {words} 字，上限 {limit} 字（{delta}，附录不计）", stage="final", internal=True)
+            else:
+                self.report("info", f"{STAGE_NAME[stage]}工作稿正文实测 {words} 字，上限 {limit} 字（{delta}，附录不计）", stage=stage, internal=True)
+        return f"报告正文 {words} 字，超过上限 {limit} 字（超出 {words - limit} 字，附录不计）" if words > limit else None
+
+    def _measure_draft_length_for_summary(self, wd, stage):
+        """为修订提示词摘要预检当前工作稿字数；失败仅降级为未取得，不阻断起草。"""
+        limit = (self.topic or {}).get("reportBodyMaxWords")
+        if limit is None:
+            return None
+        preferred = getattr(self, "_stage_length_report_file", None)
+        rel_file = preferred.strip() if isinstance(preferred, str) and preferred.strip() else _revision_draft_path(wd, stage)
+        if not rel_file:
+            return {"limit": limit, "words": None, "report_file": None, "unavailable": True}
+        try:
+            text = safe_read(wd, *split_rel(rel_file))
+            words = self.count_report_body(text)
+            return {"limit": limit, "words": words, "report_file": rel_file, "unavailable": False}
+        except (ReportLengthCheckError, OSError, UnsafePath, TypeError, ValueError):
+            return {"limit": limit, "words": None, "report_file": rel_file, "unavailable": True}
+
+    def _rev3_enters_r4(self, wd):
+        """按实际调度跳轮判定确定 rev3 完成后是否进入 r4（剥离尚在 invalid 中的 rev3 自身）。"""
+        force_r4 = self.final_council is not None or bool(getattr(self, "has_final_council_history", False))
+        skip = skipped_stages(
+            wd,
+            self.invalid - {"rev3"},
+            self.quorum,
+            compat=self.trusted_verdicts is not None,
+            trusted=self.trusted_verdicts,
+            force_r4=force_r4,
+        )
+        return "r4" not in skip
+
+    def _verify_revision_stage_length(self, wd, stage, result):
+        """修订阶段分级篇幅校验；强制分支遇到技术异常直接上抛，不转成超限退修。"""
+        if stage not in ("rev2", "rev3", "rev4", RESUME_REVISION):
+            return None
+        if (self.topic or {}).get("reportBodyMaxWords") is None:
+            return None
+        enforce = (stage == RESUME_REVISION) or (stage == "rev3" and self._rev3_enters_r4(wd))
+        try:
+            text = safe_read(wd, *split_rel(result.get("report_file")))
+        except (OSError, UnsafePath, TypeError, ValueError) as exc:
+            if enforce:
+                raise ReportLengthCheckError(f"{STAGE_NAME[stage]}工作稿不可读，无法完成篇幅检查：{exc}") from exc
+            self.report("info", f"{STAGE_NAME[stage]}工作稿不可读，正文篇幅未取得，将在后续门禁复核", stage=stage, internal=True)
+            return None
+        if enforce:
+            problem = self.report_length_problem(wd, result, text=text, stage=stage)
+            if problem:
+                self._verified_r4_report_sha256 = None
+                return problem
+            self._verified_r4_report_sha256 = _sha256_text(text)
+            return None
+        try:
+            self.report_length_problem(wd, result, text=text, stage=stage)
+        except ReportLengthCheckError as exc:
+            log(f"{STAGE_NAME[stage]}正文篇幅计数未取得（降级仅提示）：{exc}")
+            self.report("info", f"{STAGE_NAME[stage]}正文篇幅计数未取得（{exc}），将在后续门禁复核", stage=stage, internal=True)
+        return None
+
+    def _enforce_saved_r4_draft_length(self, wd, stage, result):
+        """恢复已有修订结果或进入 r4 前强制校验正文篇幅，防止超限稿绕过。"""
+        limit = (self.topic or {}).get("reportBodyMaxWords")
+        if limit is None:
+            return
+        rel_file = (result or {}).get("report_file") if isinstance(result, dict) else None
+        if not rel_file:
+            raise ReportLengthCheckError(f"{STAGE_NAME[stage]}缺少工作稿路径，无法完成篇幅检查")
+        try:
+            text = safe_read(wd, *split_rel(rel_file))
+        except (OSError, UnsafePath, TypeError, ValueError) as exc:
+            raise ReportLengthCheckError(f"{STAGE_NAME[stage]}工作稿不可读，无法完成篇幅检查：{exc}") from exc
+        digest = _sha256_text(text)
+        if digest == getattr(self, "_verified_r4_report_sha256", None):
+            return
+        problem = self.report_length_problem(wd, result, text=text, stage=stage)
+        if problem:
+            self._verified_r4_report_sha256 = None
+            msg = f"{STAGE_NAME[stage]}{problem}，已拦截进入第 4 轮复审"
+            self.report("error", msg, stage=stage, internal=True, progress=self.progress(wd, failed=stage))
+            raise ReportLengthExceededError(msg, limit=limit, stage=stage, report_file=rel_file)
+        self._verified_r4_report_sha256 = digest
 
     def site_rule_problems(self, wd, result):
         """按站点附加规约核对终稿；读不到终稿时交给终审材料核对报错，这里不重复判断"""
@@ -22474,6 +22725,15 @@ class Worker:
     def run_stage(self, wd, stage):
         # 额度暂停会回退 attempt，故只在进入新阶段时重置补证配额。
         self.revision_research = None
+        self._stage_length_feedback = None
+        self._stage_length_report_file = None
+        try:
+            return self._run_stage_inner(wd, stage)
+        finally:
+            self._stage_length_feedback = None
+            self._stage_length_report_file = None
+
+    def _run_stage_inner(self, wd, stage):
         attempt = 0
         self.stage = stage
         # 续做前修订与 r4 共用恢复边界，但此时仍需保留上次意见供修订参考。
@@ -22592,6 +22852,17 @@ class Worker:
                         self.check_resume_revision(wd, result)
                     except (OSError, RuntimeError) as exc:
                         result = {"status": "failed", "notes": str(exc)}
+                if result and result.get("status") == "done" and not res.get("timed_out"):
+                    if stage in ("rev2", "rev3", "rev4", RESUME_REVISION):
+                        # 字数接口技术异常（ReportLengthCheckError）必须直接上抛，不进入模型改稿重试。
+                        length_problem = self._verify_revision_stage_length(wd, stage, result)
+                        if length_problem:
+                            self._stage_length_feedback = length_problem
+                            self._stage_length_report_file = result.get("report_file")
+                            result = {"status": "failed", "notes": length_problem}
+                        else:
+                            self._stage_length_feedback = None
+                            self._stage_length_report_file = None
                 if result and result.get("status") == "done" and not res.get("timed_out"):
                     if stage in ("r1", "r2", "r3", "r4") and self.model_config:
                         self.verify_model_archive(wd, stage, result)
@@ -22959,6 +23230,7 @@ class Worker:
         if already_prepared:
             prepared_result = load_result(wd, RESUME_REVISION) or {}
             self.check_resume_revision(wd, prepared_result)
+            self._enforce_saved_r4_draft_length(wd, RESUME_REVISION, prepared_result)
             self._restore_prepared_revision_execution(wd, prepared_result, guidance, marker)
             guidance["revise"] = True
             return
@@ -23064,6 +23336,9 @@ class Worker:
         self._r4_blocked_payload = None
         self._r4_failure_sub_reason = None
         self._last_report_response = None
+        self._verified_r4_report_sha256 = None
+        self._stage_length_feedback = None
+        self._stage_length_report_file = None
         self.reset_host_runtime()
         if t.get("kind") == "interpretation":
             self.interpretation = t.get("interpretation") or {}
@@ -23259,6 +23534,7 @@ class Worker:
                 if key == "r4":
                     if guidance and guidance.get("stage") == "r4":
                         self.prepare_r4_resume(wd, guidance)
+                    self._enforce_saved_r4_draft_length(wd, "rev3", load_result(wd, "rev3") or {})
                     if force_r4:
                         draft = (load_result(wd, "rev3") or {}).get("report_file")
                         reject_pre_research_artifact(wd, draft, "第 4 轮送审快照报告",

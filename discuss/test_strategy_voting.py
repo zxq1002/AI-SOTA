@@ -326,6 +326,7 @@ class StrategyVotingTests(unittest.TestCase):
     def test_reclaim_same_strategy_switch_reuses_r4_and_still_checks_clause_version(self):
         record = self.register()
         topic = {**self.topic, "title": "务虚研讨", "body": "",
+                 "reportBodyMaxWords": None,
                  "resumeGuidance": {"id": 17, "stage": "r4", "strategySwitch": True}}
         complete = '{"status":"done","need_next_round":true}'
         for stage, _, _ in worker.STAGES:
